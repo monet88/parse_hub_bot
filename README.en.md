@@ -33,13 +33,20 @@
 
 ## ✨ Features
 
-- 🎬 **Multi-platform parsing** — Parse content from 20+ major platforms, including Douyin, Bilibili, YouTube,
-  Xiaohongshu, and Twitter
-- ⚡ **Inline mode** — Parse a link from any chat by typing `@BotUsername <link>`
+- 🎬 **Multi-platform parsing** — Parse content from 20+ major platforms including Douyin, TikTok, Xiaohongshu,
+  Facebook video/Reels, Instagram, Threads, Bilibili, and YouTube, with a dedicated `yt-dlp` adapter for Facebook
+  videos/Reels (short/share link resolution, `.facebook.com`-scoped cookies, H.264/MP4 output)
+- 🔐 **Private allowlist & per-user cache isolation** — Manage allowed Telegram users via `ALLOWED_USER_IDS` and
+  `/admin` live (numeric IDs or forwarded messages, no restart required), with persistent cache and single-flight scoped
+  by `(user_id, canonical_url)`
+- ⚡ **Inline mode** — Parse a link from any chat by typing `@BotUsername <link>` (all inline answers set
+  `is_personal=True`; enable `/setinline` and `/setinlinefeedback` in `@BotFather`)
 - 👥 **Guest mode** — Mention `@BotUsername` in any chat to parse, no need to add the bot first
-- 🖼️ **Telegram-ready media** — Automatic transcoding, long-image splitting, and large-video segmentation
-- 📦 **Multiple delivery modes** — Online preview, original file, or packaged download
-- 🐳 **Docker deployment** — Ready to use out of the box
+- 🖼️ **Telegram-ready media & clean result UX** — Automatic transcoding, long-image splitting, large-video
+  segmentation; clean chat defaults (auto-delete shared URL, hide source/title/description, direct send) with inline
+  `Tải chất lượng cao nhất` (expiry-checked direct download) and `URL gốc` action buttons
+- 📦 **Multiple delivery modes** — Online preview, original file (`/raw`), packaged download (`/zip`), cache bypass (`/jxjx`)
+- 🐳 **Docker deployment** — Local `docker compose up -d --build` or GHCR image ready to use out of the box
 
 ## 📦 Supported Platforms
 
@@ -76,6 +83,15 @@
 ## 🚀 Quick Start
 
 ### 🐳 Run with Docker (recommended)
+
+Build and run locally with the repository's `docker-compose.yaml` (recommended):
+
+```bash
+cp .env.exa .env   # Fill in API_ID, API_HASH, BOT_TOKEN, ADMIN_IDS
+docker compose up -d --build
+```
+
+Or run the published container image directly:
 
 ```bash
 mkdir parse_hub_bot && cd parse_hub_bot
@@ -117,31 +133,37 @@ BOT_TOKEN=     # Bot token; create one via @BotFather
 # 🔲 Optional
 BOT_PROXY=     # Proxy for the bot's Telegram connection, e.g. http://127.0.0.1:7890
 ADMIN_IDS=     # Telegram user IDs of admins, comma-separated, e.g. 123456789,987654321
-               # Admins can use /admin in private chat to manage platform config and receive cookie failure alerts
+               # Admins can use /admin in private chat to manage platform config and allowed users, and receive cookie failure alerts
 ALLOWED_USER_IDS= # Telegram user IDs allowed to use parsing, inline, guest and user settings, comma-separated, e.g. 123456789,987654321
-                  # Falls back to ADMIN_IDS when empty; when both lists are empty every parse request is denied
-                  # Administrator status only controls /admin and does not bypass a non-empty ALLOWED_USER_IDS
+                  # Merged with panel-managed IDs stored in data/config/access.yaml via /admin
+                  # Falls back to ADMIN_IDS when both are empty; when all lists are empty every parse request is denied
+                  # Administrator status only controls /admin and does not bypass a non-empty allowlist
 ```
 
-### 🌐 Platform Configuration
+> 💡 For inline mode (`@BotUsername <link>`), enable both `/setinline` and `/setinlinefeedback` (`Enabled`) for your bot in `@BotFather` so uncached video downloads can edit inline results in place.
 
-Configure **proxies** and **cookies** for each parser platform. Managing them online with `/admin` is recommended —
-changes take effect immediately, no restart required.
+### 🌐 Platform & Access Configuration
+
+Configure per-platform **proxies** and **cookies**, and manage **allowed users** online via `/admin` — changes take
+effect immediately, no restart required.
 
 #### 🛠️ Online Management
 
 1. Set `ADMIN_IDS` in `.env`
 2. Send `/admin` to the bot in a private chat to open the config panel
 
+- **Allowed users (`👥 Allowed Users`)** — View allowed users, add IDs in batches (comma/space/newline-separated) or forward
+  a message from the target user to extract their ID, and remove panel-managed IDs immediately (persisted atomically to
+  `data/config/access.yaml`)
 - **Global default proxies** — Set the default parser / downloader proxy pools
 - **Platform config** — Choose a proxy mode per platform (global / dedicated / direct) and manage dedicated proxy pools
   and cookies
 - **One-click testing** — Test proxy connectivity; send a link to parse it with each selected cookie and check whether
-  it works
+  it works (including Facebook short/share links)
 - **Failure alerts** — Admins are notified when a cookie fails to parse 3 times in a row, with shortcuts to replace it
-  and retry the original link
-- **Import / Export** — Export a full config backup, or import a file / YAML to replace the whole config; after editing
-  the file manually, tap "Reload Configuration" to apply it
+  and retry the original link (cookies and proxy credentials are redacted from logs and error replies)
+- **Import / Export** — Export a full platform config backup, or import a file / YAML to replace the whole config; after
+  editing `platform_config.yaml` or `access.yaml` manually, tap "Reload Configuration" to apply it
 
 ### 🔀 Proxy Priority
 
@@ -161,6 +183,7 @@ Direct connection (no proxy)
 
 ### 🍪 Platforms Supporting Cookies
 
+- `Facebook` (video / Reels via the dedicated `yt-dlp` adapter with `.facebook.com`-scoped cookies)
 - `Twitter / X`
 - `Instagram`
 - `Threads`
@@ -177,8 +200,9 @@ Direct connection (no proxy)
 <details>
 <summary>📄 Edit the config file manually</summary>
 
-The config file is located at `data/config/platform_config.yaml` and can also be edited directly. After editing, tap
-"Reload Configuration" in `/admin` or restart the bot to apply the changes.
+The platform config file is located at `data/config/platform_config.yaml` (and panel-managed allowed user IDs are stored
+in `data/config/access.yaml` as `allowed_user_ids: [123456789]`). Both can be edited directly; tap "Reload Configuration"
+in `/admin` or restart the bot to apply manual edits.
 
 ```yaml
 # ═══════════════════════ Global default proxies ═══════════════════════

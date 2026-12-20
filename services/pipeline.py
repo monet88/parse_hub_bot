@@ -184,7 +184,7 @@ class ParsePipeline:
             parse_result = self._parse_result
         else:
             await self._reporter.report(self._t("解 析 中..."))
-            parse_result = await self._step("解析", lambda: ps.parse(self._url))
+            parse_result = await self._step(self._t("解析"), lambda: ps.parse(self._url))
             if parse_result is None:
                 return None
 
@@ -231,7 +231,7 @@ class ParsePipeline:
                 cookie_health.record_failure("facebook", selected_cookie, error, self._raw_url or self._url)
 
         download_result = await self._step(
-            "下载",
+            self._t("下载"),
             lambda: fn(),
             timeout=60 * 30,  # 30分钟
             retries=2,
@@ -253,7 +253,7 @@ class ParsePipeline:
                 parse_result=parse_result, processed_list=processed_list, output_dir=download_result.output_dir
             )
         maybe_processed_list = await self._step(
-            "媒体处理",
+            self._t("媒体处理"),
             lambda: process_media_files(download_result),
             cleanup=lambda: shutil.rmtree(download_result.output_dir, ignore_errors=True),
         )

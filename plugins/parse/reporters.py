@@ -146,7 +146,8 @@ class InlineStatusReporter(StatusReporter):
         if self._user_config.hide_error:
             return
 
-        text = self._t(f"{format_label(f'{stage}错误:')} \n```\n{redact_error(error)}```")
+        t = format_label(self._t(f"{stage}错误:"))
+        text = self._t(f"{t} \n```\n{redact_error(error)}```")
         if bs.demo_mode:
             text += self._t("\n\n<b>问题反馈: @MisakaSisters</b>")
         await self._edit_inline_text(

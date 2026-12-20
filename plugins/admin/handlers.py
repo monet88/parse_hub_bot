@@ -9,18 +9,21 @@ from parsehub import Platform as ParsePlatform
 from pydantic import AnyUrl
 from pyrogram import Client, filters
 from pyrogram.errors import MessageNotModified, RPCError
-from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginUser
 from yaml import safe_dump
 
 from core import PlatformConfigError, PlatformsConfig, bs, pl_cfg
+from core.access import AccessConfigError, add_allowed_users, reload_access_config, remove_allowed_users
 from core.platform_config import MaskedSecretStr, Platform, url_str
 from db import get_session
 from i18n import t_
-from plugins.admin.inputs import InputError, parse_cookies, parse_proxies
+from plugins.admin.inputs import InputError, parse_cookies, parse_proxies, parse_user_ids
 from plugins.admin.render import (
     COOKIES,
     GLOBAL,
     HOME,
+    USER_LIST,
+    USERS,
     Selection,
     build_page,
     cb,
@@ -151,16 +154,19 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 pid, key = args[0], args[1]
                 page = pid
                 selected = _selection(chat_id, cq.message.id, pid).get(key, set())
+                if pid == USERS and key == USER_LIST:
+                    await remove_allowed_users(int(v) for v in selected)
+                else:
 
-                def delete_selected(cfg: PlatformsConfig) -> None:
-                    if key == COOKIES:
-                        pc = cfg.platforms.setdefault(pid, Platform())
-                        pc.cookies = [c for c in pc.cookies or [] if c.get_secret_value() not in selected] or None
-                    else:
-                        urls = [u for u in get_proxies(cfg, pid, key) or [] if url_str(u) not in selected]
-                        _set_proxies(cfg, pid, key, urls)
+                    def delete_selected(cfg: PlatformsConfig) -> None:
+                        if key == COOKIES:
+                            pc = cfg.platforms.setdefault(pid, Platform())
+                            pc.cookies = [c for c in pc.cookies or [] if c.get_secret_value() not in selected] or None
+                        else:
+                            urls = [u for u in get_proxies(cfg, pid, key) or [] if url_str(u) not in selected]
+                            _set_proxies(cfg, pid, key, urls)
 
-                await platform_config_service.edit(delete_selected)
+                    await platform_config_service.edit(delete_selected)
                 selected.clear()
             case "delpf":
                 pid = args[0]
@@ -171,6 +177,7 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 await platform_config_service.edit(delete_platform)
             case "reload":
                 await platform_config_service.reload()
+                await reload_access_config()
             case "test":
                 await _answer_proxy_test(cq, _t, args[0], args[1], int(args[2]))
                 return
@@ -184,7 +191,7 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 await _export_config(cli, cq.message)
                 await cq.answer()
                 return
-            case "addp" | "addc" | "repc" | "testc" | "testsel" | "import":
+            case "addp" | "addc" | "repc" | "testc" | "testsel" | "import" | "addu":
                 await _send_prompt(cli, cq, _t, act, args)
                 await cq.answer()
                 return
@@ -198,13 +205,17 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 return
             case "done":
                 SELECTIONS.pop((chat_id, cq.message.id), None)
+                for pending_key in [
+                    k for k, v in PENDING.items() if v.panel_chat_id == chat_id and v.panel_message_id == cq.message.id
+                ]:
+                    PENDING.pop(pending_key, None)
                 await _close_panel(cq.message)
                 await cq.answer()
                 return
             case _:
                 await cq.answer()
                 return
-    except (InputError, PlatformConfigError) as e:
+    except (InputError, PlatformConfigError, AccessConfigError) as e:
         await cq.answer(redact_error(e)[:200], show_alert=True)
         return
 
@@ -265,6 +276,15 @@ async def _send_prompt(cli: Client, cq: CallbackQuery, _t: PreLocaleSelector, ac
             ]
         )
         await _prompt(cli, _t, PendingInput("import", HOME, _chat_id(cq.message), cq.message.id, prompt))
+        return
+    if act == "addu":
+        prompt = "\n\n".join(
+            [
+                format_label(_t("添加允许用户")),
+                _t("发送数字用户 ID（支持逗号、空格或换行批量输入），或直接转发该用户的消息"),
+            ]
+        )
+        await _prompt(cli, _t, PendingInput("users", USERS, _chat_id(cq.message), cq.message.id, prompt))
         return
     pid = args[0]
     name = _t("全局默认") if pid == GLOBAL else platform_name(pid)
@@ -331,8 +351,19 @@ async def _prompt(cli: Client, _t: PreLocaleSelector, pending: PendingInput, err
         PENDING[(_chat_id(m), m.id)] = pending
 
 
+def _find_pending_key(msg: Message) -> tuple[int, int] | None:
+    chat_id = _chat_id(msg)
+    if msg.reply_to_message_id and (chat_id, msg.reply_to_message_id) in PENDING:
+        return (chat_id, msg.reply_to_message_id)
+    if getattr(msg, "forward_origin", None) is not None:
+        user_keys = [k for k, v in PENDING.items() if k[0] == chat_id and v.kind == "users"]
+        if user_keys:
+            return max(user_keys, key=lambda k: k[1])
+    return None
+
+
 async def _pending_input(_: object, __: Client, msg: Message) -> bool:
-    return bool(msg.reply_to_message_id and (_chat_id(msg), msg.reply_to_message_id) in PENDING)
+    return _find_pending_key(msg) is not None
 
 
 pending_input_filter = filters.create(_pending_input)
@@ -347,23 +378,27 @@ async def admin_input(cli: Client, msg: Message) -> None:
 
 
 async def _handle_input(cli: Client, msg: Message) -> None:
-    if not msg.from_user or not msg.reply_to_message_id:
+    key = _find_pending_key(msg)
+    if not msg.from_user or key is None:
         return
-    chat_id = _chat_id(msg)
-    pending = PENDING.pop((chat_id, msg.reply_to_message_id))
+    chat_id, prompt_msg_id = key
+    pending = PENDING.pop(key)
     _t = await _get_t(msg.from_user.id)
 
     notice = error = test_url = None
     try:
-        raw = await _read_input(_t, msg)
-        if pending.kind == "cookie_test":
-            test_url = _parse_test_url(_t, pending.pid, raw)
+        if pending.kind == "users":
+            notice = await _apply_users_input(_t, msg)
         else:
-            notice = await _apply_input(_t, pending, raw)
-    except (InputError, PlatformConfigError) as e:
+            raw = await _read_input(_t, msg)
+            if pending.kind == "cookie_test":
+                test_url = _parse_test_url(_t, pending.pid, raw)
+            else:
+                notice = await _apply_input(_t, pending, raw)
+    except (InputError, PlatformConfigError, AccessConfigError) as e:
         error = redact_error(e, pending.test_cookies or ())[:1000]
     finally:
-        for message_id in (msg.id, msg.reply_to_message_id):
+        for message_id in (msg.id, prompt_msg_id):
             try:
                 await cli.delete_messages(chat_id, message_id)
             except RPCError:
@@ -380,6 +415,21 @@ async def _handle_input(cli: Client, msg: Message) -> None:
         finally:
             cookie_health.set_testing(pending.test_cookies, False)
     await _refresh_panel(cli, _t, pending, notice)
+
+
+async def _apply_users_input(_t: PreLocaleSelector, msg: Message) -> str:
+    origin = getattr(msg, "forward_origin", None)
+    if origin is not None:
+        if isinstance(origin, MessageOriginUser) and origin.sender_user and origin.sender_user.id:
+            user_ids = [origin.sender_user.id]
+        else:
+            raise InputError(_t("无法从转发消息获取用户 ID（对方可能隐藏了转发来源），请直接发送数字 ID"))
+    else:
+        user_ids = parse_user_ids(_t, await _read_input(_t, msg))
+    added = await add_allowed_users(user_ids)
+    if not added:
+        return f"ℹ️ {_t('都已存在，没有新增')}"
+    return f"✅ {_t(f'已添加 {len(added)} 位用户，立即生效')}"
 
 
 async def _refresh_panel(cli: Client, _t: PreLocaleSelector, pending: PendingInput, notice: str | None) -> None:

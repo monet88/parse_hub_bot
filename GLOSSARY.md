@@ -11,11 +11,11 @@ The person who operates the bot and controls its **Shared platform credentials**
 _Avoid_: operator, maintainer
 
 **Administrator**:
-A Telegram user authorized to run administrative commands and manage **Shared platform credentials**, without that role implying membership in the **Parse allowlist**.
+A Telegram user authorized to run administrative commands and manage **Shared platform credentials** and the **Parse allowlist**, without that role implying membership in the **Parse allowlist**.
 _Avoid_: admin, superuser
 
 **Parse allowlist**:
-The set of Telegram users permitted to submit media requests; it is independent of administrative access.
+The set of Telegram users permitted to submit media requests (the union of `.env` `ALLOWED_USER_IDS` and panel-managed `data/config/access.yaml`, falling back to `ADMIN_IDS` when both are empty); it is independent of administrative access.
 _Avoid_: whitelist, user list, ACL
 
 **Team member**:

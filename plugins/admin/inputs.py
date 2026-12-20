@@ -1,4 +1,6 @@
-"""解析管理员在面板里输入的代理和 cookie"""
+"""解析管理员在面板里输入的代理、cookie 和允许用户 ID"""
+
+import re
 
 from easy_ai18n import PreLocaleSelector
 from pydantic import AnyUrl, TypeAdapter, ValidationError
@@ -38,3 +40,17 @@ def parse_cookies(_t: PreLocaleSelector, raw: str) -> list[str]:
     if not cookies:
         raise InputError(_t("没有收到 Cookie"))
     return cookies
+
+
+def parse_user_ids(_t: PreLocaleSelector, raw: str) -> list[int]:
+    """解析逗号、空格或换行分隔的正整数 Telegram 用户 ID"""
+    tokens = [t for t in re.split(r"[\s,，]+", raw.lstrip("\ufeff").strip()) if t]
+    if not tokens:
+        raise InputError(_t("没有收到用户 ID"))
+    ids: list[int] = []
+    for token in tokens:
+        if not token.isascii() or not token.isdigit() or (uid := int(token)) <= 0:
+            raise InputError(_t(f"无效的用户 ID: {token}"))
+        if uid not in ids:
+            ids.append(uid)
+    return ids

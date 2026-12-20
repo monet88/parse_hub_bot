@@ -34,12 +34,13 @@
 
 ## ✨ 功能特性
 
-- 🎬 **多平台解析** — 抖音、B站、YouTube、小红书、Twitter 等 20+ 主流平台一站搞定
-- ⚡ **内联模式** — 在任意聊天窗口输入 `@BotUsername <链接>` 即可解析
+- 🎬 **多平台解析** — 抖音、TikTok、小红书、Facebook 视频/Reels、Instagram、Threads、B站、YouTube 等 20+ 主流平台一站搞定；Facebook 采用独立 `yt-dlp` 适配器（支持短链/分享链接、Cookie 作用域隔离与 H.264/MP4 输出）
+- 🔐 **私密白名单与按用户缓存隔离** — 支持 `ALLOWED_USER_IDS` 与 `/admin` 在线增删允许用户（支持数字 ID 与直接转发消息，立即生效），缓存与并发去重按 `(user_id, canonical_url)` 隔离
+- ⚡ **内联模式** — 在任意聊天窗口输入 `@BotUsername <链接>` 即可解析（内联结果均设为 `is_personal=True`；需在 `@BotFather` 开启 `/setinline` 与 `/setinlinefeedback`）
 - 👥 **访客模式** — 在任意聊天内 `@BotUsername` 即可解析
-- 🖼️ **Tg 兼容** — 自动转码、长图切割、大视频分段
-- 📦 **多种模式** — 在线预览, 原始文件, 打包下载
-- 🐳 **Docker 部署** — 开箱即用
+- 🖼️ **Tg 兼容与简洁结果体验** — 自动转码、长图切割、大视频分段；默认自动删除原链接并精简文案，单条媒体附带「Tải chất lượng cao nhất」（含直链过期校验）与「URL gốc」快捷按钮
+- 📦 **多种模式** — 在线预览, 原始文件 (`/raw`), 打包下载 (`/zip`), 绕过缓存 (`/jxjx`)
+- 🐳 **Docker 部署** — 支持本地 `docker compose up -d --build` 与 GHCR 镜像开箱即用
 
 ## 📦 支持平台一览
 
@@ -76,6 +77,15 @@
 ## 🚀 快速开始
 
 ### 🐳 Docker 运行 (推荐)
+
+使用仓库自带 `docker-compose.yaml` 本地构建运行（推荐）：
+
+```bash
+cp .env.exa .env   # 填入 API_ID / API_HASH / BOT_TOKEN / ADMIN_IDS
+docker compose up -d --build
+```
+
+或直接拉取镜像运行：
 
 ```bash
 mkdir parse_hub_bot && cd parse_hub_bot
@@ -117,26 +127,30 @@ BOT_TOKEN=     # 机器人 Token，向 @BotFather 申请
 # 🔲 可选
 BOT_PROXY=     # Bot 连接 TG 使用的代理，例：http://127.0.0.1:7890
 ADMIN_IDS=     # 管理员的 TG 用户 ID，逗号分隔，例：123456789,987654321
-               # 管理员可私聊使用 /admin 管理平台配置，并接收 Cookie 失效告警
+               # 管理员可私聊使用 /admin 管理平台配置与允许用户，并接收 Cookie 失效告警
 ALLOWED_USER_IDS= # 允许使用解析、内联、游客和用户设置的 TG 用户 ID，逗号分隔，例：123456789,987654321
-                  # 留空时回退到 ADMIN_IDS；两者都为空时拒绝所有解析请求
-                  # 管理员身份只控制 /admin 管理面板，不会绕过非空的 ALLOWED_USER_IDS
+                  # 会与 /admin 面板写入的 data/config/access.yaml 合并生效
+                  # 两者都为空时回退到 ADMIN_IDS；全部为空时拒绝所有解析请求
+                  # 管理员身份只控制 /admin 管理面板，不会绕过非空的允许用户列表
 ```
 
-### 🌐 平台配置
+> 💡 如需使用内联模式（`@BotUsername <链接>`），请在 `@BotFather` 中对机器人依次开启 `/setinline` 和 `/setinlinefeedback`（设为 `Enabled`，用于未命中缓存时的视频下载与替换）。
 
-用于为各解析平台单独配置 **代理** 和 **Cookie**，推荐通过 `/admin` 在线管理，修改后立即生效，无需重启。
+### 🌐 平台与访问管理
+
+用于为各解析平台单独配置 **代理**、**Cookie**，以及在线管理 **允许用户**，推荐通过 `/admin` 在线操作，修改后立即生效，无需重启。
 
 #### 🛠️ 在线管理
 
 1. 在 `.env` 中填写 `ADMIN_IDS`
 2. 私聊 Bot 发送 `/admin` 打开配置面板
 
+- **允许用户 (`👥 允许用户`)** — 查看当前允许使用的用户，支持直接输入数字 ID（逗号/空格/换行批量添加）或转发目标用户消息自动提取 ID，支持勾选删除并持久化到 `data/config/access.yaml`（立即生效，无需重启）
 - **全局默认代理** — 设置解析 / 下载的默认代理池
 - **平台配置** — 按平台选择代理模式（全局 / 专用 / 直连），管理专用代理池和 Cookie
-- **一键测试** — 测试代理连通性；发送链接，用所选 Cookie 逐条解析验证是否可用
-- **失效告警** — Cookie 连续解析失败 3 次时通知管理员，可直接跳转更换并用原链接重试
-- **导入 / 导出** — 导出完整配置备份，导入文件或 YAML 整份替换；手动改过文件后点「重载配置」生效
+- **一键测试** — 测试代理连通性；发送链接，用所选 Cookie 逐条解析验证是否可用（支持 Facebook 短链与分享链接）
+- **失效告警** — Cookie 连续解析失败 3 次时通知管理员，可直接跳转更换并用原链接重试（所有错误日志与回复自动脱敏 Cookie 与代理密码）
+- **导入 / 导出** — 导出完整平台配置备份，导入文件或 YAML 整份替换；手动改过 `platform_config.yaml` 或 `access.yaml` 后点「重载配置」生效
 
 ### 🔀 代理优先级
 
@@ -156,6 +170,7 @@ ALLOWED_USER_IDS= # 允许使用解析、内联、游客和用户设置的 TG �
 
 ### 🍪 支持 Cookie 的平台
 
+- `Facebook`（仅视频 / Reels，通过独立 `yt-dlp` 适配器使用 `.facebook.com` 作用域 Cookie）
 - `Twitter / X`
 - `Instagram`
 - `Threads`
@@ -172,7 +187,7 @@ ALLOWED_USER_IDS= # 允许使用解析、内联、游客和用户设置的 TG �
 <details>
 <summary>📄 手动编辑配置文件</summary>
 
-配置文件位于 `data/config/platform_config.yaml`，也可以直接编辑，修改后在 `/admin` 点「重载配置」或重启 Bot 生效。
+配置文件位于 `data/config/platform_config.yaml`（动态允许用户位于 `data/config/access.yaml`，格式为 `allowed_user_ids: [123456789]`），也可以直接编辑，修改后在 `/admin` 点「重载配置」或重启 Bot 生效。
 
 ```yaml
 # ═══════════════════════ 全局默认代理 ═══════════════════════

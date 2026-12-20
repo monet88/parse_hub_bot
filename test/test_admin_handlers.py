@@ -1,4 +1,6 @@
 import asyncio
+from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -7,8 +9,13 @@ from parsehub import Platform
 from parsehub.errors import ParseHubError
 from parsehub.utils.helpers import SecretCookie
 from pydantic import SecretStr
+from pyrogram.types import MessageOriginHiddenUser, MessageOriginUser, User
 
+from core.access import is_parse_allowed
+from i18n import t_
 from plugins.admin import handlers as admin
+from plugins.admin.inputs import InputError, parse_user_ids
+from plugins.admin.render import USER_LIST, USERS, build_page
 
 
 @pytest.mark.parametrize(
@@ -118,3 +125,152 @@ def test_answer_proxy_test_redacts_proxy_failure(monkeypatch: pytest.MonkeyPatch
     assert "supersecret" not in text
     assert "http://[REDACTED]@proxy.example:8080" in text
     assert kwargs.get("show_alert") is True
+
+
+def test_parse_user_ids_accepts_batch_and_rejects_invalid() -> None:
+    assert parse_user_ids(lambda s: s, " 111, 222\n333，111 444 ") == [111, 222, 333, 444]  # type: ignore[arg-type]
+    for bad in ("", "   ", "@username", "-123", "0", "12²", "111, abc"):
+        with pytest.raises(InputError):
+            parse_user_ids(lambda s: s, bad)  # type: ignore[arg-type]
+
+
+def test_admin_users_panel_add_by_text_forward_and_delete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("core.access.bs", SimpleNamespace(allowed_user_ids=[10], admin_ids=[10]))
+    monkeypatch.setattr("plugins.admin.render.bs", SimpleNamespace(allowed_user_ids=[10], admin_ids=[10]))
+
+    async def fake_get_t(user_id: int) -> Any:
+        return t_["en-us"]
+
+    monkeypatch.setattr(admin, "_get_t", fake_get_t)
+    deleted: list[tuple[int, int]] = []
+    edited_pages: list[object] = []
+    prompts: list[str] = []
+
+    class FakeClient:
+        async def delete_messages(self, chat_id: int, message_id: int) -> None:
+            deleted.append((chat_id, message_id))
+
+        async def edit_message_text(self, chat_id: int, message_id: int, *, rich_message: object) -> None:
+            edited_pages.append(rich_message)
+
+        async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> SimpleNamespace:
+            prompts.append(text)
+            return SimpleNamespace(chat=SimpleNamespace(id=chat_id), id=999)
+
+    cli = FakeClient()
+    admin.PENDING.clear()
+    admin.SELECTIONS.clear()
+
+    # 1. Add by numeric reply text
+    pending = admin.PendingInput("users", USERS, 10, 50, "prompt")
+    admin.PENDING[(10, 100)] = pending
+    msg_text = SimpleNamespace(
+        id=101,
+        chat=SimpleNamespace(id=10),
+        from_user=SimpleNamespace(id=10),
+        reply_to_message_id=100,
+        forward_origin=None,
+        document=None,
+        text="201, 202",
+        caption=None,
+    )
+    asyncio.run(admin._handle_input(cli, msg_text))  # type: ignore[arg-type]
+    assert is_parse_allowed(201) is True
+    assert is_parse_allowed(202) is True
+    assert (10, 101) in deleted and (10, 100) in deleted
+    assert len(edited_pages) == 1
+
+    # 2. Add by forwarded message WITHOUT reply_to_message_id
+    admin.PENDING[(10, 200)] = pending
+    msg_fwd = SimpleNamespace(
+        id=201,
+        chat=SimpleNamespace(id=10),
+        from_user=SimpleNamespace(id=10),
+        reply_to_message_id=None,
+        forward_origin=MessageOriginUser(date=datetime.now(), sender_user=User(id=303, is_self=False, first_name="F")),
+        document=None,
+        text="hello from friend",
+        caption=None,
+    )
+    assert asyncio.run(admin._pending_input(None, cli, msg_fwd)) is True  # type: ignore[arg-type]
+    asyncio.run(admin._handle_input(cli, msg_fwd))  # type: ignore[arg-type]
+    assert is_parse_allowed(303) is True
+    assert (10, 201) in deleted and (10, 200) in deleted
+
+    # 3. Forwarded message with hidden sender re-prompts with clear error
+    admin.PENDING[(10, 300)] = pending
+    msg_hidden = SimpleNamespace(
+        id=301,
+        chat=SimpleNamespace(id=10),
+        from_user=SimpleNamespace(id=10),
+        reply_to_message_id=None,
+        forward_origin=MessageOriginHiddenUser(date=datetime.now(), sender_user_name="Hidden"),
+        document=None,
+        text="hidden",
+        caption=None,
+    )
+    asyncio.run(admin._handle_input(cli, msg_hidden))  # type: ignore[arg-type]
+    assert prompts and "forwarded message" in prompts[-1]
+    assert (10, 999) in admin.PENDING
+    admin.PENDING.clear()
+
+    # 4. Select and delete via admin_callback
+    answers: list[str] = []
+
+    async def answer(text: str = "", **kwargs: Any) -> None:
+        answers.append(text)
+
+    panel_edits: list[object] = []
+
+    async def edit_text(*, rich_message: object) -> None:
+        panel_edits.append(rich_message)
+
+    panel_msg = SimpleNamespace(id=50, chat=SimpleNamespace(id=10), edit_text=edit_text)
+    cq_sel = SimpleNamespace(
+        data=f"adm|sel|{USERS}|{USER_LIST}|0", from_user=SimpleNamespace(id=10), message=panel_msg, answer=answer
+    )
+    asyncio.run(admin.admin_callback(cli, cq_sel))  # type: ignore[arg-type]
+    cq_del = SimpleNamespace(
+        data=f"adm|delsel|{USERS}|{USER_LIST}", from_user=SimpleNamespace(id=10), message=panel_msg, answer=answer
+    )
+    asyncio.run(admin.admin_callback(cli, cq_del))  # type: ignore[arg-type]
+    assert is_parse_allowed(201) is False
+    assert is_parse_allowed(202) is True
+    assert is_parse_allowed(303) is True
+    assert build_page(t_["en-us"], USERS) is not None
+
+    # 5. Closing panel with Done clears lingering prompts so later forwards are not intercepted
+    admin.PENDING[(10, 400)] = pending
+    panel_msg.reply_to_message = None
+    panel_msg.delete = answer
+    cq_done = SimpleNamespace(data="adm|done", from_user=SimpleNamespace(id=10), message=panel_msg, answer=answer)
+    asyncio.run(admin.admin_callback(cli, cq_done))  # type: ignore[arg-type]
+    assert (10, 400) not in admin.PENDING
+    assert asyncio.run(admin._pending_input(None, cli, msg_fwd)) is False  # type: ignore[arg-type]
+
+
+def test_en_us_translations_cover_all_ui_strings_without_cjk_or_broken_placeholders() -> None:
+    import ast
+    import re
+
+    from easy_ai18n._parser import ASTParser
+    from yaml import safe_load
+
+    repo_root = Path(__file__).resolve().parents[1]
+    en_map = safe_load((repo_root / "i18n" / "en-us.yaml").read_text(encoding="utf-8")) or {}
+    parser = ASTParser(func_names=["t_", "_t"], sep=" ")
+    cjk_re = re.compile(r"[\u4e00-\u9fff]")
+
+    for py in sorted(repo_root.rglob("*.py")):
+        if any(part in (".venv", ".git", "test", "__pycache__") for part in py.parts):
+            continue
+        src = py.read_text(encoding="utf-8")
+        for item in parser.extract_all(node=ast.parse(src), source_path=py, source=src):
+            key = item.string.id
+            assert key in en_map, f"Missing en-us translation for {py}: {item.string!r} ({key})"
+            translated = str(en_map[key])
+            assert not cjk_re.search(translated), f"Chinese leftover in en-us {key}: {translated!r}"
+            for placeholder in item.variables:
+                assert placeholder in translated, f"Placeholder {placeholder} missing in en-us {key}: {translated!r}"

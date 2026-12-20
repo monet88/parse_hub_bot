@@ -24,7 +24,8 @@ from pyrogram.types import (
     RichTextUrl,
 )
 
-from core import PlatformsConfig, pl_cfg
+from core import PlatformsConfig, bs, pl_cfg
+from core.access import access_cfg, effective_allowed_user_ids
 from core.platform_config import Platform, url_str
 from plugins.helpers import _r
 from services import CookieAlert, cookie_health
@@ -34,6 +35,7 @@ GLOBAL = "_"
 """全局默认代理页的 pid"""
 HOME = "home"
 ADD_PLATFORM = "add"
+USERS = "users"
 KINDS = ("p", "d")
 MODES = ("direct", "global", "own")
 
@@ -41,7 +43,8 @@ _PLATFORMS = {p.id: p for p in PPlatform}
 
 CHECK_OFF, CHECK_ON = "▢", "▣"
 COOKIES = "c"
-"""多选时 cookie 列表的 key, 代理列表用 KINDS"""
+USER_LIST = "u"
+"""多选时 cookie/用户列表的 key, 代理列表用 KINDS"""
 type Selection = dict[str, set[str]]
 """列表 key -> 已选中的值"""
 
@@ -105,6 +108,8 @@ def get_proxies(cfg: PlatformsConfig, pid: str, kind: str) -> list[AnyUrl] | Non
 
 
 def list_values(cfg: PlatformsConfig, pid: str, key: str) -> list[str]:
+    if pid == USERS and key == USER_LIST:
+        return [str(uid) for uid in access_cfg.allowed_user_ids]
     if key == COOKIES:
         return [c.get_secret_value() for c in (cfg.get(pid) or Platform()).cookies or []]
     return [url_str(u) for u in get_proxies(cfg, pid, key) or []]
@@ -240,6 +245,8 @@ def build_page(
             return build_home(_t, notice)
         case "add":
             return build_add_platform(_t)
+        case "users":
+            return build_users(_t, notice, selection)
         case "_":
             return build_global(_t, notice, selection)
     return build_platform(_t, page, notice, selection)
@@ -295,6 +302,7 @@ def build_home(_t: PreLocaleSelector, notice: str | None = None) -> InputRichMes
         ),
         InputRichBlockButtons(
             buttons=[
+                _button(f"👥 {_t('允许用户')} ({len(effective_allowed_user_ids())})", cb("open", USERS)),
                 _button(f"＋ {_t('添加平台')}", cb("open", ADD_PLATFORM), ButtonStyle.SUCCESS),
                 _button(_t("完成"), cb("done"), ButtonStyle.PRIMARY),
             ],
@@ -496,6 +504,66 @@ def build_add_platform(_t: PreLocaleSelector) -> InputRichMessage:
         InputRichBlockButtons(buttons=[_button(p.display_name, cb("open", p.id)) for p in row])
         for row in batched(unconfigured, 3)
     )
+    blocks += [
+        InputRichBlockButtons(buttons=[_button(f"‹ {_t('返回')}", cb("open", HOME))], align="center"),
+    ]
+    return InputRichMessage(blocks=blocks)
+
+
+def build_users(_t: PreLocaleSelector, notice: str | None, selection: Selection) -> InputRichMessage:
+    blocks: list[InputRichBlock] = [_heading(f"👥 {_t('允许用户')}")]
+    blocks.append(_italic(_t("修改后立即生效，无需重启；.env 中的 ID 需在环境变量中修改。")))
+
+    values = list_values(pl_cfg, USERS, USER_LIST)
+    selected = selection.get(USER_LIST, set()) & set(values)
+    admin_set = set(bs.admin_ids)
+
+    if values:
+        blocks.append(
+            InputRichBlockTable(
+                cells=[
+                    _select_all_header(
+                        _t, USERS, USER_LIST, values, selected, [_t("用户 ID"), _t("来源")], 0, align="center"
+                    ),
+                    *[
+                        [
+                            _check_cell(v in selected, cb("sel", USERS, USER_LIST, i)),
+                            _cell(RichTextCode(_r(v)), align="center"),
+                            _cell(_t("管理员") if int(v) in admin_set else _t("面板"), align="center"),
+                        ]
+                        for i, v in enumerate(values)
+                    ],
+                ],
+                is_bordered=False,
+                is_compact=True,
+            )
+        )
+    else:
+        blocks.append(_italic(_t("暂未通过面板添加用户。")))
+
+    blocks.append(
+        _bulk_buttons(
+            _t,
+            USERS,
+            USER_LIST,
+            values,
+            selected,
+            _button(f"＋ {_t('添加用户')}", cb("addu", USERS), ButtonStyle.SUCCESS),
+        )
+    )
+
+    if bs.allowed_user_ids:
+        env_ids = _lines([RichTextCode(_r(str(uid))) for uid in dict.fromkeys(bs.allowed_user_ids)])
+        blocks.append(_heading(_t("环境变量 ALLOWED_USER_IDS"), 4))
+        blocks.append(InputRichBlockParagraph(text=env_ids))
+    elif not values and bs.admin_ids:
+        fallback_ids = _lines([RichTextCode(_r(str(uid))) for uid in dict.fromkeys(bs.admin_ids)])
+        blocks.append(_heading(_t("当前回退 ADMIN_IDS"), 4))
+        blocks.append(InputRichBlockParagraph(text=fallback_ids))
+    elif not values:
+        blocks.append(_italic(_t("当前未配置任何允许用户，所有解析请求将被拒绝。")))
+
+    blocks += _notice(notice)
     blocks += [
         InputRichBlockButtons(buttons=[_button(f"‹ {_t('返回')}", cb("open", HOME))], align="center"),
     ]

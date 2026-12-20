@@ -1,10 +1,19 @@
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from core.access import is_parse_allowed
+from core.access import (
+    AccessConfig,
+    AccessConfigError,
+    add_allowed_users,
+    effective_allowed_user_ids,
+    is_parse_allowed,
+    reload_access_config,
+    remove_allowed_users,
+)
 from core.config import BotSettings
 
 
@@ -292,3 +301,61 @@ def test_authorized_inline_answers_always_set_is_personal_true(monkeypatch: pyte
 
     assert len(answers) == 3
     assert all(call.get("is_personal") is True for call in answers)
+
+
+def test_dynamic_access_config_add_remove_reload_and_admin_seed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    access_file = tmp_path / "access.yaml"
+    monkeypatch.setattr("core.access.bs", SimpleNamespace(allowed_user_ids=[], admin_ids=[99]))
+
+    # Adding the first panel user when ALLOWED_USER_IDS is empty seeds ADMIN_IDS to prevent self-lockout.
+    added = asyncio.run(add_allowed_users([200, 200, 300], file=access_file))
+    assert added == [200, 300]
+    assert effective_allowed_user_ids() == [99, 200, 300]
+    assert is_parse_allowed(99) is True
+    assert is_parse_allowed(200) is True
+    assert is_parse_allowed(300) is True
+    assert is_parse_allowed(400) is False
+    assert AccessConfig.read_file(access_file).allowed_user_ids == [99, 200, 300]
+
+    # Duplicate add is a no-op.
+    assert asyncio.run(add_allowed_users([200, 99], file=access_file)) == []
+
+    # Removing a panel user takes effect immediately and persists.
+    assert asyncio.run(remove_allowed_users([200], file=access_file)) == 1
+    assert is_parse_allowed(200) is False
+    assert AccessConfig.read_file(access_file).allowed_user_ids == [99, 300]
+
+    # External edit is picked up by reload_access_config.
+    access_file.write_text("allowed_user_ids:\n  - 777\n", encoding="utf-8")
+    asyncio.run(reload_access_config(file=access_file))
+    assert is_parse_allowed(777) is True
+    assert is_parse_allowed(300) is False
+
+
+def test_dynamic_access_config_merges_with_env_without_duplicating(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    access_file = tmp_path / "access.yaml"
+    monkeypatch.setattr("core.access.bs", SimpleNamespace(allowed_user_ids=[10], admin_ids=[99]))
+
+    assert asyncio.run(add_allowed_users([10], file=access_file)) == []
+    assert not access_file.exists()
+
+    assert asyncio.run(add_allowed_users([10, 20], file=access_file)) == [20]
+    assert effective_allowed_user_ids() == [10, 20]
+    assert is_parse_allowed(99) is False
+    assert AccessConfig.read_file(access_file).allowed_user_ids == [20]
+
+
+def test_access_config_rejects_invalid_yaml_and_non_positive_ids(tmp_path: Path) -> None:
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text("allowed_user_ids: [true]\n", encoding="utf-8")
+    with pytest.raises(AccessConfigError):
+        AccessConfig.read_file(bad_yaml)
+
+    bad_neg = tmp_path / "neg.yaml"
+    bad_neg.write_text("allowed_user_ids:\n  - -5\n", encoding="utf-8")
+    with pytest.raises(AccessConfigError):
+        AccessConfig.read_file(bad_neg)

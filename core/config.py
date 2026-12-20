@@ -21,7 +21,7 @@ class BotSettings(BaseSettings):
     api_hash: str = Field(...)
     bot_proxy: str | None = Field(default=None)
     data_path: Path = Field(default=Path("data"))
-    language: str = Field(default="zh-hans")
+    language: str = Field(default="en-us")
     admin_ids: Annotated[list[int], NoDecode] = Field(default=[], description="Bot 管理员 ID, 逗号分隔")
     allowed_user_ids: Annotated[list[int], NoDecode] = Field(
         default=[], description="允许使用解析功能的 Telegram 用户 ID, 逗号分隔"

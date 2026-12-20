@@ -3,6 +3,12 @@ name: Docker Image CI
 on:
   release:
     types: [ published ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional image tag (e.g. v2.3.0; defaults to sha-<short>)'
+        required: false
+        type: string
 
 jobs:
   build:
@@ -19,13 +25,23 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 构建&推送镜像
+      - name: Build & Push Image
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          # 获取release标签版本
-          VERSION=${GITHUB_REF#refs/tags/}
-          IMAGE="ghcr.io/${{ github.repository }}"
+          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            VERSION="${INPUT_TAG}"
+          else
+            VERSION="sha-${GITHUB_SHA::7}"
+          fi
+          if [[ ! "${VERSION}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "Invalid image tag: ${VERSION}" >&2
+            exit 1
+          fi
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
 
-          # 构建并推送带版本号的镜像
           docker build . --file Dockerfile \
             --tag "${IMAGE}:${VERSION}" \
             --tag "${IMAGE}:latest"

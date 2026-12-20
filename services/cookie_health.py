@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from log import logger
+from utils.redaction import redact_error
 
 logger = logger.bind(name="CookieHealth")
 
@@ -76,7 +77,7 @@ class CookieHealth:
         stat = self._stats.setdefault(self._key(cookie), CookieStat())
         stat.fail_streak += 1
         stat.last_failure_at = time.time()
-        stat.last_error = str(error) or type(error).__name__
+        stat.last_error = redact_error(error, (cookie,) if cookie else ())
         self._last_failed_url[platform_id] = url
 
         if not alert or stat.fail_streak < ALERT_FAIL_STREAK or stat.alerted or not self._notifier:
@@ -89,7 +90,7 @@ class CookieHealth:
     def _on_done(self, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)
         if not task.cancelled() and (exc := task.exception()) is not None:
-            logger.opt(exception=exc).error("cookie 失效通知发送失败")
+            logger.error(f"cookie 失效通知发送失败: {redact_error(exc)}")
 
     def prune(self, cookies: set[str]) -> None:
         """丢弃已不在配置中的 cookie 的统计"""

@@ -1,0 +1,3 @@
+# Video-first Facebook scope
+
+The Facebook milestone is video-first: Facebook videos and Reels are supported, with a Reel playlist response allowed to select its first usable video entry. Mixed photo/video posts and multi-video posts on non-Reel URLs are rejected as unsupported instead of returning one video from a mixed post. Photo-only posts, photo albums, profile-photo browsing, stories, live broadcasts, private groups, and Marketplace are excluded. Photo support can be added later behind the Facebook adapter seam without disturbing the video path, and `gallery-dl` is deliberately left out for now.

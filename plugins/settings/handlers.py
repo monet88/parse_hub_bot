@@ -4,6 +4,7 @@ from pyrogram.enums import ChatType
 from pyrogram.errors import RPCError
 from pyrogram.types import CallbackQuery, InputRichBlockSectionHeading, InputRichMessage, Message
 
+from core.access import is_parse_allowed
 from db import get_session
 from i18n import t_
 from plugins.helpers import _r, format_label
@@ -42,7 +43,7 @@ async def ocfg(cli: Client, msg: Message) -> None:
 
 
 async def cfg_command(cli: Client, msg: Message, *, legacy: bool) -> None:
-    if not msg.from_user:
+    if not msg.from_user or not is_parse_allowed(msg.from_user.id):
         return
 
     async with get_session() as session:
@@ -90,6 +91,8 @@ async def reply_cfg_panel(msg: Message, _t: PreLocaleSelector, vm: SettingsViewM
 
 @Client.on_callback_query(filters.regex(r"^cfg"))
 async def cfg_callback(cli: Client, cq: CallbackQuery) -> None:
+    if not getattr(cq, "from_user", None) or not is_parse_allowed(cq.from_user.id):
+        return
     if not cq.data or not cq.message:
         return
 
@@ -172,6 +175,8 @@ async def cfg_callback(cli: Client, cq: CallbackQuery) -> None:
 
 
 async def finish_cfg_panel(cli: Client, cq: CallbackQuery, _t: PreLocaleSelector, data: CfgCQData) -> None:
+    if not getattr(cq, "from_user", None) or not is_parse_allowed(cq.from_user.id):
+        return
     if not cq.message:
         return
 

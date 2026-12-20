@@ -8,6 +8,7 @@ from pyrogram import Client, filters
 from pyrogram.types import InputRichMessage, Message
 
 from core import bs
+from core.access import is_parse_allowed
 from db import get_session
 from i18n import t_
 from log import logger
@@ -32,10 +33,19 @@ from plugins.parse.sender import (
     send_zip,
 )
 from repo.settings import ParseMode
-from services import CacheEntry, CacheParseResult, ParsePipeline, ParseService, SettingsService, UserService
+from services import (
+    CacheEntry,
+    CacheParseResult,
+    ParsePipeline,
+    ParseService,
+    SettingsService,
+    UserService,
+    cache_scope_key,
+)
 from services.cache import parse_cache, persistent_cache
-from utils.helpers import to_list, with_request_id
+from utils.helpers import is_private_chat_type, to_list, with_request_id
 from utils.rate_limit import ParseRateLimitExceeded, parse_rate_limit
+from utils.redaction import redact_error
 
 logger = logger.bind(name="Parse")
 
@@ -45,7 +55,7 @@ _bg: set[asyncio.Task[None]] = set()
 def _on_done(task: asyncio.Task[None]) -> None:
     _bg.discard(task)
     if not task.cancelled() and (exc := task.exception()) is not None:
-        logger.opt(exception=exc).error("后台解析任务异常")
+        logger.error(f"后台解析任务异常: {redact_error(exc)}")
 
 
 def spawn(coro: Awaitable[None]) -> None:
@@ -65,6 +75,8 @@ def spawn(coro: Awaitable[None]) -> None:
     )
 )
 async def parse(cli: Client, msg: Message) -> None:
+    if not msg.from_user or not is_parse_allowed(msg.from_user.id):
+        return
     bypass_cache = False
     lang = None
     mode = ParseMode.PREVIEW
@@ -98,10 +110,11 @@ async def parse(cli: Client, msg: Message) -> None:
     else:
         text = msg.text or msg.caption or ""
 
-    lines = text.strip().split()
-    urls = list({i for i in lines if ParseService().parser.get_platform(i)})[:10]
+    urls = ParseService().extract_candidate_urls(text)
 
     if not urls:
+        if not is_private_chat_type(getattr(getattr(msg, "chat", None), "type", None)) and not msg.command:
+            return
         await MessageSender(cli, msg, config).text(format_label(_t("不支持的平台")))
         return
 
@@ -155,7 +168,9 @@ async def _handle_parse_request(req: ParseRequest) -> None:
             try:
                 await req.msg.delete()
             except Exception as e:
-                logger.warning(f"删除分享链接消息失败: chat_id={req.chat_id}, msg_id: {req.msg.id}, error: {e}")
+                logger.warning(
+                    f"删除分享链接消息失败: chat_id={req.chat_id}, msg_id: {req.msg.id}, error: {redact_error(e)}"
+                )
 
 
 def _get_parse_user_id(req: ParseRequest) -> int | None:
@@ -164,39 +179,50 @@ def _get_parse_user_id(req: ParseRequest) -> int | None:
 
 @parse_rate_limit(_get_parse_user_id)
 async def handle_parse(req: ParseRequest) -> bool:
+    from_user = getattr(req.msg, "from_user", None)
+    if from_user is None or not is_parse_allowed(from_user.id):
+        return False
     options = ParseOptions.from_mode(req.mode, bypass_cache=req.bypass_cache)
     logger.info(f"收到解析请求: url={req.url}, chat_id={req.chat_id}, msg_id={req.msg.id}, mode={req.mode}")
     if req.bypass_cache:
         logger.debug("bypass_cache=True 绕过缓存")
 
+    svc = ParseService()
     reporter = MessageStatusReporter(
-        req.cli, req.msg, t=req.t_, config=req.config, on_forbidden=disable_progress_on_report_forbidden
+        req.cli,
+        req.msg,
+        t=req.t_,
+        config=req.config,
+        on_forbidden=disable_progress_on_report_forbidden,
+        is_facebook=svc.is_facebook(req.url),
     )
     sender = MessageSender(req.cli, req.msg, req.config)
     try:
-        raw_url = await ParseService().get_raw_url(req.url)
+        raw_url = await svc.get_raw_url(req.url)
     except Exception as e:
         await reporter.report_error(req.t_("获取原始链接"), e)
         return False
+    parse_input = raw_url if svc.is_facebook(raw_url) else req.url
+    scope_key = cache_scope_key(from_user.id, raw_url)
 
-    if options.use_caching and not req.bypass_cache and (cached := await persistent_cache.get(raw_url)):
+    if options.use_caching and not req.bypass_cache and (cached := await persistent_cache.get(scope_key)):
         logger.debug("file_id 缓存命中, 直接发送")
         try:
             await send_cached(sender, cached, raw_url, custom_content=req.custom_content)
         except Exception as e:
-            logger.exception(e)
-            logger.error("从缓存发送失败, 以上为错误信息")
+            logger.error(f"从缓存发送失败, 以上为错误信息: {redact_error(e)}")
             return False
         else:
             return True
 
-    cached_parse_result = None if req.bypass_cache else await parse_cache.get(raw_url)
+    cached_parse_result = None if req.bypass_cache else await parse_cache.get(scope_key)
     with ParsePipeline(
-        req.url,
+        parse_input,
         raw_url,
         reporter,
         parse_result=cached_parse_result,
         singleflight=options.singleflight,
+        inflight_key=scope_key,
         skip_media_processing=options.skip_media_processing,
         gif_only_skip_download_count_threshold=options.gif_only_skip_download_count_threshold,
         save_metadata=options.save_metadata,
@@ -205,12 +231,11 @@ async def handle_parse(req: ParseRequest) -> bool:
         if (result := await pipeline.run()) is None:
             if pipeline.waited:
                 logger.debug("Singleflight 等待完成, 重新检查缓存")
-                if not req.bypass_cache and (cached := await persistent_cache.get(raw_url)):
+                if not req.bypass_cache and (cached := await persistent_cache.get(scope_key)):
                     try:
                         await send_cached(sender, cached, raw_url, custom_content=req.custom_content)
                     except Exception as e:
-                        logger.exception(e)
-                        logger.error("从缓存发送失败, 以上为错误信息")
+                        logger.error(f"从缓存发送失败, 以上为错误信息: {redact_error(e)}")
                         return False
                     else:
                         return True
@@ -222,7 +247,7 @@ async def handle_parse(req: ParseRequest) -> bool:
             return False
 
         parse_result = result.parse_result
-        await parse_cache.set(raw_url, parse_result)
+        await parse_cache.set(scope_key, parse_result)
 
         if isinstance(parse_result, RichTextParseResult):
             # 富文本发送
@@ -234,6 +259,7 @@ async def handle_parse(req: ParseRequest) -> bool:
                         rich_message=InputRichMessage(markdown=caption),
                     )
                     await persistent_cache.set(
+                        scope_key,
                         raw_url,
                         CacheEntry(
                             parse_result=CacheParseResult(
@@ -251,7 +277,7 @@ async def handle_parse(req: ParseRequest) -> bool:
             try:
                 ph_url = await create_richtext_telegraph(req.cli, parse_result)
             except Exception as e:
-                logger.exception(e)
+                logger.error(redact_error(e))
                 await reporter.report_error(req.t_("创建 Telegraph 页面"), e)
                 return False
             logger.debug(f"Telegraph 页面创建完成: {ph_url}")
@@ -263,6 +289,7 @@ async def handle_parse(req: ParseRequest) -> bool:
             )
             await sender.text_with_preview_above(caption)
             await persistent_cache.set(
+                scope_key,
                 raw_url,
                 CacheEntry(
                     parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content),
@@ -295,7 +322,7 @@ async def handle_parse(req: ParseRequest) -> bool:
             cache_entry = CacheEntry(
                 parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content)
             )
-            await persistent_cache.set(raw_url, cache_entry)
+            await persistent_cache.set(scope_key, raw_url, cache_entry)
             await reporter.dismiss()
             return True
 
@@ -321,7 +348,7 @@ async def handle_parse(req: ParseRequest) -> bool:
                 )
                 media_list = await send_rich_media(sender, blocks, caption_blocks, slideshow=req.config.rich_slideshow)
             except Exception as e:
-                logger.warning(f"富文本媒体发送失败, 退回常规媒体发送: {e}")
+                logger.warning(f"富文本媒体发送失败, 退回常规媒体发送: {redact_error(e)}")
             else:
                 if skip_gifs:
                     await sender.text(
@@ -330,6 +357,7 @@ async def handle_parse(req: ParseRequest) -> bool:
                     )
                 elif media_list is not None:
                     await persistent_cache.set(
+                        scope_key,
                         raw_url,
                         CacheEntry(
                             parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content),
@@ -345,11 +373,10 @@ async def handle_parse(req: ParseRequest) -> bool:
         try:
             media_cache_entry = await send_media(sender, parse_result, result.processed_list, caption, _t=req.t_)
             if media_cache_entry:
-                await persistent_cache.set(raw_url, media_cache_entry)
+                await persistent_cache.set(scope_key, raw_url, media_cache_entry)
             await reporter.dismiss()
             return True
         except Exception as e:
-            logger.exception(e)
-            logger.error("上传失败, 以上为错误信息")
+            logger.error(f"上传失败, 以上为错误信息: {redact_error(e)}")
             await reporter.report_error(req.t_("上传"), e)
             return False

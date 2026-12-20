@@ -4,6 +4,7 @@ from pyrogram.types import CallbackQuery, Message
 from pyrogram.types import InlineKeyboardButton as Ikb
 from pyrogram.types import InlineKeyboardMarkup as Ikm
 
+from core.access import is_parse_allowed
 from db import get_session
 from i18n import LANG_MAP, t_
 from plugins.helpers import format_label
@@ -12,7 +13,7 @@ from services import UserService
 
 @Client.on_message(filters.command("lang"))
 async def select_lang(_: Client, msg: Message) -> None:
-    if not msg.from_user:
+    if not msg.from_user or not is_parse_allowed(msg.from_user.id):
         return
 
     async with get_session() as session:
@@ -33,6 +34,8 @@ async def select_lang(_: Client, msg: Message) -> None:
 
 @Client.on_callback_query(filters.regex(r"^lang"))
 async def selected_lang(_: Client, cq: CallbackQuery) -> None:
+    if not getattr(cq, "from_user", None) or not is_parse_allowed(cq.from_user.id):
+        return
     if not cq.data:
         return
     if not cq.message:

@@ -16,6 +16,7 @@ from log import logger, setup_logging
 from plugins.admin.alert import send_cookie_alert
 from plugins.helpers import ADMIN_COMMANDS, COMMANDS
 from services import cookie_health, parse_cache
+from utils.redaction import redact_error
 
 pillow_heif.register_heif_opener()
 
@@ -87,7 +88,7 @@ class Bot(Client):
                 await self.set_bot_commands(commands, scope=scope)
                 logger.debug(f"管理员 {uid} 菜单已设置")
             except RPCError as e:
-                logger.warning(f"设置管理员 {uid} 菜单失败: {e}")
+                logger.warning(f"设置管理员 {uid} 菜单失败: {redact_error(e)}")
 
 
 if __name__ == "__main__":

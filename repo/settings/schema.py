@@ -52,7 +52,7 @@ class SettingsConfig(BaseModel):
         bool,
         Field(description="解析完成后自动删除分享链接"),
         ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
-    ] = False
+    ] = True
 
     disabled_platforms: Annotated[
         list[str],
@@ -79,7 +79,7 @@ class SettingsConfig(BaseModel):
         bool,
         Field(description="隐藏底部 Source 超链接"),
         ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
-    ] = False
+    ] = True
 
     noprogress: Annotated[
         bool,
@@ -97,7 +97,7 @@ class SettingsConfig(BaseModel):
         bool,
         Field(description="回复消息"),
         ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
-    ] = True
+    ] = False
 
     custom_content: Annotated[
         bool,
@@ -109,13 +109,13 @@ class SettingsConfig(BaseModel):
         bool,
         Field(description="隐藏标题"),
         ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
-    ] = False
+    ] = True
 
     hide_desc: Annotated[
         bool,
         Field(description="隐藏简介"),
         ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
-    ] = False
+    ] = True
 
     rich_mode: Annotated[
         bool,

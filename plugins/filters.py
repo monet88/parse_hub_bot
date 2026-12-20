@@ -3,6 +3,7 @@ from typing import Any
 from pyrogram import Client, filters
 from pyrogram.types import InlineQuery, Message, MessageOriginChannel, User
 
+from core.access import is_parse_allowed
 from db.session import get_session
 from plugins.context import get_config_target
 from services import ChannelSettingsTarget, ParseService, SettingsService
@@ -19,6 +20,9 @@ def platform_filter(use_config: bool = False) -> filters.Filter:
     """
 
     async def func(flt: Any, __: Any, update: Message | InlineQuery) -> bool:
+        user = getattr(update, "from_user", None)
+        if user is None or not is_parse_allowed(user.id):
+            return False
         t: str | None = None
         match update:
             case Message():
@@ -26,7 +30,7 @@ def platform_filter(use_config: bool = False) -> filters.Filter:
             case InlineQuery():
                 t = update.query
 
-        if not (platform := ParseService().parser.get_platform(t)):
+        if not (platform := ParseService().classify(t)):
             return False
 
         if flt.use_config is False:
@@ -61,6 +65,9 @@ forwarded_from_bot_filter = filters.create(_forwarded_from_bot)
 
 
 async def _allow_channel_auto_forward_parse_filter(_: Any, cli: Client, update: Message) -> bool:
+    user = getattr(update, "from_user", None)
+    if user is None or not is_parse_allowed(user.id):
+        return False
     if not update.forward_origin:
         return True
 
@@ -78,7 +85,7 @@ async def _allow_channel_auto_forward_parse_filter(_: Any, cli: Client, update: 
     except Exception:
         return True
 
-    if not (platform := ParseService().parser.get_platform(update.text)):
+    if not (platform := ParseService().classify(update.text)):
         return False
 
     async with get_session() as session:

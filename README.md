@@ -89,7 +89,7 @@ docker run -d \
   -v ./logs:/app/logs \
   -v ./data:/app/data \
   --name parse-hub-bot \
-  ghcr.io/z-mio/parse_hub_bot:latest
+  ghcr.io/monet88/parse_hub_bot:latest
 ```
 
 ### 💻 源码运行
@@ -118,6 +118,9 @@ BOT_TOKEN=     # 机器人 Token，向 @BotFather 申请
 BOT_PROXY=     # Bot 连接 TG 使用的代理，例：http://127.0.0.1:7890
 ADMIN_IDS=     # 管理员的 TG 用户 ID，逗号分隔，例：123456789,987654321
                # 管理员可私聊使用 /admin 管理平台配置，并接收 Cookie 失效告警
+ALLOWED_USER_IDS= # 允许使用解析、内联、游客和用户设置的 TG 用户 ID，逗号分隔，例：123456789,987654321
+                  # 留空时回退到 ADMIN_IDS；两者都为空时拒绝所有解析请求
+                  # 管理员身份只控制 /admin 管理面板，不会绕过非空的 ALLOWED_USER_IDS
 ```
 
 ### 🌐 平台配置

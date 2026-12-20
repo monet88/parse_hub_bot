@@ -2,10 +2,16 @@ name: parse_hub_bot
 
 services:
   bot:
-    image: ghcr.io/z-mio/parse_hub_bot:latest
+    build: .
+    image: parse_hub_bot:local
     restart: unless-stopped
     env_file:
-      - .env
+      - path: .env
+        required: false
     volumes:
       - data:/app/data
       - logs:/app/logs
+
+volumes:
+  data:
+  logs:

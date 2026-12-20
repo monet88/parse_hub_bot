@@ -11,6 +11,12 @@ from core import bs
 from db import get_session
 from log import logger
 from repo.cache import CacheRepo
+from utils.redaction import redact_error
+
+
+def cache_scope_key(user_id: int, canonical_url: str) -> str:
+    """Internal per-user cache key; never display or store it as the public URL."""
+    return f"{user_id}:{canonical_url}"
 
 
 class TTLCache:
@@ -27,20 +33,20 @@ class TTLCache:
         async with self._lock:
             entry = self._store.get(key)
             if entry is None:
-                self.logger.debug(f"缓存未命中: key={key}")
+                self.logger.debug("缓存未命中")
                 return None
             value, expire_at = entry
             if time.monotonic() > expire_at:
-                self.logger.debug(f"缓存已过期: key={key}")
+                self.logger.debug("缓存已过期")
                 del self._store[key]
                 return None
-            self.logger.debug(f"缓存命中: key={key}")
+            self.logger.debug("缓存命中")
             return value
 
     async def set(self, key: str, value: Any, ttl: float | None = None) -> None:
         async with self._lock:
             effective_ttl = ttl or self._ttl
-            self.logger.debug(f"缓存写入: key={key}, ttl={effective_ttl}s")
+            self.logger.debug(f"缓存写入: ttl={effective_ttl}s")
             if key in self._store:
                 del self._store[key]
             self._store[key] = (value, time.monotonic() + effective_ttl)
@@ -60,13 +66,13 @@ class TTLCache:
         async with self._lock:
             entry = self._store.pop(key, None)
             if entry is None:
-                self.logger.debug(f"缓存 pop 未命中: key={key}")
+                self.logger.debug("缓存 pop 未命中")
                 return None
             value, expire_at = entry
             if time.monotonic() > expire_at:
-                self.logger.debug(f"缓存 pop 已过期: key={key}")
+                self.logger.debug("缓存 pop 已过期")
                 return None
-            self.logger.debug(f"缓存 pop 命中: key={key}")
+            self.logger.debug("缓存 pop 命中")
             return value
 
     def start_cleanup(self) -> None:
@@ -111,6 +117,8 @@ class CacheEntry(BaseModel):
     media: list[CacheMedia] | None = None
     telegraph_url: str | None = None
     rich: bool = False
+    direct_url: str | None = None
+    direct_url_expires_at: float | None = None
     # 来自 ImageParseResult/MultimediaParseResult 的条目, 允许走富文本幻灯片缓存发送
     rich_media: bool = False
 
@@ -137,46 +145,46 @@ class PersistentCache:
     def _now() -> datetime:
         return datetime.now(UTC)
 
-    async def get(self, url: str) -> CacheEntry | None:
+    async def get(self, scope_key: str) -> CacheEntry | None:
         if self._disable:
             return None
 
-        key = self._make_key(url)
+        key = self._make_key(scope_key)
         async with get_session() as session:
             repo = CacheRepo(session)
             cache = await repo.get(key)
             if cache is None:
-                self.logger.debug(f"缓存未命中: key={url}")
+                self.logger.debug(f"缓存未命中: key={key[:12]}")
                 return None
 
             try:
                 entry: CacheEntry = CacheEntry.model_validate(cache.entry_json)
             except Exception as e:
-                self.logger.warning(f"缓存内容无效, 已删除: key={url}, error={e}")
+                self.logger.warning(f"缓存内容无效, 已删除: key={key[:12]}, error={redact_error(e)}")
                 await repo.remove(cache)
                 return None
 
             await repo.touch(cache, self._now())
-            self.logger.debug(f"缓存命中: key={url}")
+            self.logger.debug(f"缓存命中: key={key[:12]}")
             return entry
 
-    async def set(self, url: str, entry: CacheEntry) -> None:
+    async def set(self, scope_key: str, canonical_url: str, entry: CacheEntry) -> None:
         if self._disable:
             return
 
-        key = self._make_key(url)
+        key = self._make_key(scope_key)
         now = self._now()
         async with get_session() as session:
             repo = CacheRepo(session)
-            await repo.upsert(key=key, url=url, entry_json=entry.model_dump(mode="json"), accessed_at=now)
+            await repo.upsert(key=key, url=canonical_url, entry_json=entry.model_dump(mode="json"), accessed_at=now)
             removed = await self._evict_overflow(repo)
-            self.logger.debug(f"缓存写入: key={url}, evicted={removed}")
+            self.logger.debug(f"缓存写入: key={canonical_url}, evicted={removed}")
 
-    async def remove(self, url: str) -> None:
+    async def remove(self, scope_key: str) -> None:
         if self._disable:
             return
 
-        key = self._make_key(url)
+        key = self._make_key(scope_key)
         async with get_session() as session:
             await CacheRepo(session).remove_by_key(key)
 

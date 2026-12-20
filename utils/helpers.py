@@ -70,3 +70,7 @@ def mask_secret(value: str, stars: int = 6) -> str:
         return ""
     c = min(len(value) // 3, 4)
     return f"{value[:c]}{'*' * stars}{value[-c:]}"
+
+
+def is_private_chat_type(chat_type: Any) -> bool:
+    return str(getattr(chat_type, "name", chat_type)).lower() == "private"

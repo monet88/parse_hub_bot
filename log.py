@@ -1,9 +1,12 @@
 import inspect
 import logging
 import sys
+import traceback
 from typing import TYPE_CHECKING, Any
 
 import loguru
+
+from utils.redaction import redact_secrets
 
 if TYPE_CHECKING:
     from loguru import Logger
@@ -13,6 +16,11 @@ logger: "Logger" = loguru.logger.bind(name="Main")
 
 def formatter(record: Any) -> str:
     record["extra"].setdefault("name", "UNNAMED")
+    record["message"] = redact_secrets(record["message"])
+    if exception := record.get("exception"):
+        rendered = "".join(traceback.format_exception(*exception))
+        record["message"] += "\n" + redact_secrets(rendered).rstrip()
+        record["exception"] = None
 
     rid = record["extra"].get("req_id")
     if rid:

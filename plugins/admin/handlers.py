@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import httpx
 from easy_ai18n import PreLocaleSelector
+from parsehub import Platform as ParsePlatform
 from pydantic import AnyUrl
 from pyrogram import Client, filters
 from pyrogram.errors import MessageNotModified, RPCError
@@ -34,6 +35,7 @@ from plugins.admin.render import (
 )
 from plugins.helpers import format_label
 from services import ParseService, UserService, cookie_health, platform_config_service
+from utils.redaction import redact_error
 
 PROXY_TEST_URL = "https://cp.cloudflare.com/generate_204"
 MAX_INPUT_FILE_SIZE = 1024 * 1024
@@ -203,7 +205,7 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 await cq.answer()
                 return
     except (InputError, PlatformConfigError) as e:
-        await cq.answer(str(e)[:200], show_alert=True)
+        await cq.answer(redact_error(e)[:200], show_alert=True)
         return
 
     await _edit_panel(cq.message, build_page(_t, page, selection=_selection(chat_id, cq.message.id, page)))
@@ -238,7 +240,7 @@ async def _answer_proxy_test(cq: CallbackQuery, _t: PreLocaleSelector, pid: str,
         async with httpx.AsyncClient(proxy=proxy, timeout=8) as client:
             await client.get(PROXY_TEST_URL)
     except Exception as e:
-        err = str(e) or type(e).__name__
+        err = redact_error(e)
         await cq.answer(f"❌ {_t(f'不可用: {err}')}"[:200], show_alert=True)
         return
     ms = int((time.perf_counter() - start) * 1000)
@@ -359,7 +361,7 @@ async def _handle_input(cli: Client, msg: Message) -> None:
         else:
             notice = await _apply_input(_t, pending, raw)
     except (InputError, PlatformConfigError) as e:
-        error = str(e)[:1000]
+        error = redact_error(e, pending.test_cookies or ())[:1000]
     finally:
         for message_id in (msg.id, msg.reply_to_message_id):
             try:
@@ -394,10 +396,9 @@ def _parse_test_url(_t: PreLocaleSelector, pid: str, raw: str) -> str:
     url = raw.strip()
     if not url:
         raise InputError(_t("没有收到链接"))
-    try:
-        platform = ParseService().get_platform(url)
-    except ValueError as e:
-        raise InputError(_t("不支持这个链接")) from e
+    platform = ParseService().classify(url)
+    if platform is None:
+        raise InputError(_t("不支持这个链接"))
     if platform.id != pid:
         name = platform_name(pid)
         raise InputError(_t(f"这不是 {name} 的链接"))
@@ -495,9 +496,14 @@ async def _retry(cq: CallbackQuery, _t: PreLocaleSelector, pid: str) -> None:
         return
     await cq.answer()
     try:
-        await ParseService().parse(url)
+        result = await ParseService().parse(url)
     except Exception as e:
-        err = str(e) or type(e).__name__
+        err = redact_error(e)
         await cq.message.reply(f"❌ {_t(f'重试仍然失败: {err}')}")
         return
+    if result.platform == ParsePlatform.FACEBOOK:
+        secret = getattr(result, "selected_cookie", None)
+        if secret is not None:
+            cookie = secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret)
+            cookie_health.record_success(cookie)
     await cq.message.reply(f"✅ {_t('重试成功')}")

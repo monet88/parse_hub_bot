@@ -1,6 +1,7 @@
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
+from core.access import is_parse_allowed
 from db import get_session
 from plugins.helpers import build_help_rich_message
 from services import UserService
@@ -8,7 +9,7 @@ from services import UserService
 
 @Client.on_message(filters.command(["start", "help"]))
 async def start(cli: Client, msg: Message) -> None:
-    if not msg.from_user or msg.chat is None or msg.chat.id is None:
+    if not msg.from_user or not is_parse_allowed(msg.from_user.id) or msg.chat is None or msg.chat.id is None:
         return
 
     async with get_session() as session:

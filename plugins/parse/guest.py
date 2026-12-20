@@ -16,6 +16,7 @@ from pyrogram.types import (
 )
 
 from core import bs
+from core.access import is_parse_allowed
 from db import get_session
 from i18n import t_
 from log import logger
@@ -32,10 +33,11 @@ from plugins.parse.rich import (
     rich_media_messages,
 )
 from repo.settings import SettingsConfig
-from services import ParseService, SettingsService, UserService
+from services import ParseService, SettingsService, UserService, cache_scope_key
 from services.cache import CacheEntry, parse_cache, persistent_cache
 from services.pipeline import ParsePipeline, PipelineResult, StatusReporter
 from utils.helpers import to_list, with_request_id
+from utils.redaction import redact_error
 
 logger = logger.bind(name="GuestParse")
 
@@ -47,7 +49,7 @@ class _GuestReporter(StatusReporter):
         logger.debug(text)
 
     async def report_error(self, stage: str, error: Exception) -> None:
-        logger.warning(f"guest 流水线[{stage}]失败: {error}")
+        logger.warning(f"guest 流水线[{stage}]失败: {redact_error(error)}")
 
     async def dismiss(self) -> None:
         pass
@@ -61,18 +63,30 @@ async def call_guest_parse(cli: Client, message: Message) -> None:
     注意: query_id 单次有效, 媒体先上传再提交结果; 提交后不可重试。
     不做 platform_filter: 回复别人链接消息时只 @bot 的用法里, 链接在被回复消息里。
     """
+    sender = message.from_user
+    if sender is None or not is_parse_allowed(sender.id):
+        return
     if not message.guest_query_id:
         return
-    from_user = message.from_user.id if message.from_user else 0
+    from_user = sender.id
     async with get_session() as session:
         lang = await UserService(session).get_lang(from_user)
         config = await SettingsService(session).get_config_by_user(from_user)
         _t = t_[lang]
 
     responder = _GuestResponder(cli, message.guest_query_id)
+    svc = ParseService()
     query = _resolve_query(cli, message)
+    if query is not None:
+        message_is_facebook = svc.looks_like_facebook(query)
+    else:
+        message_is_facebook = svc.looks_like_facebook(_message_text(message)) or svc.looks_like_facebook(
+            _message_text(getattr(message, "reply_to_message", None))
+        )
     logger.info(f"收到游客解析请求: query={query}, from_user={from_user}")
     if query is None:
+        if message_is_facebook:
+            return
         if _mentions_me(cli, message):
             text = (
                 _t("不支持的平台")
@@ -85,10 +99,11 @@ async def call_guest_parse(cli: Client, message: Message) -> None:
         return
 
     try:
-        await _guest_parse(cli, responder, query, lang, config, _t)
+        await _guest_parse(cli, responder, query, lang, config, _t, from_user)
     except Exception as e:
-        logger.opt(exception=e).debug("详细堆栈")
-        logger.error(f"guest 解析失败: {e}")
+        logger.error(f"guest 解析失败: {redact_error(e)}")
+        if message_is_facebook:
+            return
         if not responder.answered and not config.hide_error:
             await responder.answer(_error_result(_t, e))
 
@@ -115,13 +130,13 @@ class _GuestResponder:
             written = await result.write(self._cli)
         except Exception as e:
             if fallback is None:
-                logger.warning(f"guest 结果构建失败({type(e).__name__}): {e}")
+                logger.warning(f"guest 结果构建失败({type(e).__name__}): {redact_error(e)}")
                 return
-            logger.warning(f"guest 上传失败, 退回文本({type(e).__name__}): {e}")
+            logger.warning(f"guest 上传失败, 退回文本({type(e).__name__}): {redact_error(e)}")
             try:
                 written = await fallback.write(self._cli)
             except Exception as e2:
-                logger.warning(f"guest 文本兜底构建失败({type(e2).__name__}): {e2}")
+                logger.warning(f"guest 文本兜底构建失败({type(e2).__name__}): {redact_error(e2)}")
                 return
         try:
             r = await self._cli.invoke(
@@ -129,7 +144,7 @@ class _GuestResponder:
             )
             logger.debug(f"guest 回复成功: {r}")
         except Exception as e:
-            logger.warning(f"guest 回复失败({type(e).__name__}): {e}")
+            logger.warning(f"guest 回复失败({type(e).__name__}): {redact_error(e)}")
 
 
 def _mentions_me(cli: Client, message: Message) -> bool:
@@ -153,14 +168,18 @@ def _has_link(message: Message | None) -> bool:
     return any(e.type in (enums.MessageEntityType.URL, enums.MessageEntityType.TEXT_LINK) for e in entities)
 
 
+def _message_text(message: Message | None) -> str:
+    return (message.text or message.caption or "") if message else ""
+
+
 def _resolve_query(cli: Client, message: Message) -> str | None:
     query = message.text or message.caption or ""
-    if ParseService().parser.get_platform(query) is not None:
+    if ParseService().classify(query) is not None:
         return query
     if _mentions_me(cli, message):
         reply = message.reply_to_message
         query = (reply.text or reply.caption or "") if reply else ""
-        if ParseService().parser.get_platform(query) is not None:
+        if ParseService().classify(query) is not None:
             return query
     return None
 
@@ -179,10 +198,14 @@ async def _guest_parse(
     lang: str,
     config: SettingsConfig,
     _t: PreLocaleSelector,
+    user_id: int,
 ) -> None:
-    raw_url = await ParseService().get_raw_url(query)
+    svc = ParseService()
+    raw_url = await svc.get_raw_url(query)
+    parse_input = raw_url if svc.is_facebook(raw_url) else query
+    scope_key = cache_scope_key(user_id, raw_url)
 
-    if cached := await persistent_cache.get(raw_url):
+    if cached := await persistent_cache.get(scope_key):
         logger.debug("guest: 缓存命中")
         if cached.media:
             caption = build_caption_by_str(
@@ -206,10 +229,10 @@ async def _guest_parse(
                 await responder.answer(result)
         return
 
-    parse_result = await parse_cache.get(raw_url)
+    parse_result = await parse_cache.get(scope_key)
     if parse_result is None:
-        parse_result = await ParseService().parse(query)
-        await parse_cache.set(raw_url, parse_result)
+        parse_result = await svc.parse(parse_input)
+        await parse_cache.set(scope_key, parse_result)
 
     if isinstance(parse_result, RichTextParseResult) or not to_list(parse_result.media):
         result = _first_result(await build_inline_results(parse_result, cli, lang, config), config)
@@ -221,7 +244,7 @@ async def _guest_parse(
 
     fallback = _text_result(build_caption(parse_result, config=config))
     with ParsePipeline(
-        query,
+        parse_input,
         raw_url,
         _GuestReporter(),
         parse_result=_limit_media(parse_result),
@@ -298,7 +321,7 @@ def _text_result(caption: str) -> InlineQueryResult:
 
 def _error_result(_t: PreLocaleSelector, error: Exception) -> InlineQueryResult:
     stage = "解析"
-    text = _t(f"{format_label(f'{stage}错误:')} \n```\n{error}```")
+    text = _t(f"{format_label(f'{stage}错误:')} \n```\n{redact_error(error)}```")
     if bs.demo_mode:
         text += _t("\n\n<b>问题反馈: @MisakaSisters</b>")
     return _text_result(text)

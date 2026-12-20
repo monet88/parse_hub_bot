@@ -1,6 +1,15 @@
-from .cache import CacheEntry, CacheMedia, CacheMediaType, CacheParseResult, parse_cache, persistent_cache
+from .cache import (
+    CacheEntry,
+    CacheMedia,
+    CacheMediaType,
+    CacheParseResult,
+    cache_scope_key,
+    parse_cache,
+    persistent_cache,
+)
 from .chat import ChatService
 from .cookie_health import CookieAlert, CookieStat, cookie_health
+from .facebook_video import FacebookVideoParseResult
 from .forum_topic import ForumTopicService
 from .parser import ParseService
 from .pipeline import ParsePipeline, PipelineProgressCallback, PipelineResult, StatusReporter
@@ -38,6 +47,7 @@ __all__ = [
     "CacheMedia",
     "CacheMediaType",
     "CacheParseResult",
+    "cache_scope_key",
     "ParsePipeline",
     "PipelineResult",
     "PipelineProgressCallback",
@@ -45,5 +55,6 @@ __all__ = [
     "cookie_health",
     "CookieAlert",
     "CookieStat",
+    "FacebookVideoParseResult",
     "platform_config_service",
 ]

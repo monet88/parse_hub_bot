@@ -1,6 +1,7 @@
 import errno
 import os
 import random
+import re
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ from yaml import YAMLError, safe_dump, safe_load
 
 from log import logger
 from utils.helpers import mask_secret
+from utils.redaction import redact_secrets
 
 from .config import bs
 
@@ -50,7 +52,7 @@ class Platform(BaseModel):
     def serialize_cookies(self, cookies: list[SecretStr] | None) -> list[str] | None:
         if cookies is None:
             return None
-        return [str(cookie) for cookie in cookies]
+        return ["[REDACTED]"] * len(cookies)
 
     def roll_cookie(self) -> MaskedSecretStr | None:
         if not self.cookies:
@@ -83,6 +85,73 @@ class Platform(BaseModel):
         return data
 
 
+def _cookie_candidates(data: Any) -> list[str]:
+    if not isinstance(data, dict) or not isinstance(platforms := data.get("platforms"), dict):
+        return []
+    candidates: list[str] = []
+    for pdata in platforms.values():
+        if not isinstance(pdata, dict):
+            continue
+        cookies = pdata.get("cookies")
+        if isinstance(cookies, str):
+            candidates.append(cookies)
+        elif isinstance(cookies, (list, tuple)):
+            candidates.extend(cookie for cookie in cookies if isinstance(cookie, str))
+    return candidates
+
+
+def _strip_yaml_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    if value and value[0] in ("'", '"'):
+        return value[1:]
+    if value and value[-1] in ("'", '"'):
+        return value[:-1]
+    return value
+
+
+def _cookie_candidates_from_text(text: str) -> list[str]:
+    """Best-effort cookie extraction from malformed YAML (block/inline lists, scalars, JSON)."""
+    candidates: list[str] = []
+    in_cookies_block = False
+    cookies_indent = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if match := re.match(r"^cookies\s*:(.*)$", stripped):
+            rest = match.group(1).strip()
+            if rest:
+                in_cookies_block = False
+                inner = rest.lstrip("[").rstrip("]").strip()
+                quoted = re.findall(r"""(['"])(.*?)\1""", inner)
+                candidates.extend(val for _, val in quoted if val)
+                if inner:
+                    cleaned_inner = _strip_yaml_quotes(inner)
+                    if cleaned_inner:
+                        candidates.append(cleaned_inner)
+                    for part in inner.split(","):
+                        cleaned = _strip_yaml_quotes(part)
+                        if cleaned:
+                            candidates.append(cleaned)
+            else:
+                in_cookies_block = True
+                cookies_indent = indent
+            continue
+        if in_cookies_block:
+            if indent <= cookies_indent:
+                in_cookies_block = False
+            else:
+                item = re.sub(r"^-\s*", "", stripped)
+                cleaned = _strip_yaml_quotes(item)
+                if cleaned:
+                    candidates.append(cleaned)
+    candidates.extend(re.findall(r"""(?m)^\s*-\s*["']?([^"'\n]*=[^"'\n]*)["']?\s*$""", text))
+    return candidates
+
+
 class PlatformsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -95,7 +164,7 @@ class PlatformsConfig(BaseModel):
         try:
             return cls.read_file(file)
         except PlatformConfigError as e:
-            logger.error(str(e))
+            logger.error(redact_secrets(str(e)))
             raise SystemExit(1) from e
 
     @classmethod
@@ -105,18 +174,20 @@ class PlatformsConfig(BaseModel):
             logger.info("未找到 platform_config.yaml, 跳过加载")
             return cls()
 
+        text = file.read_text(encoding="utf-8")
         try:
-            with open(file, encoding="utf-8") as f:
-                data = safe_load(f)
+            data = safe_load(text)
         except YAMLError as e:
-            raise PlatformConfigError(f"platform_config.yaml 格式错误:\n{e}") from e
+            raise PlatformConfigError(
+                redact_secrets(f"platform_config.yaml 格式错误:\n{e}", _cookie_candidates_from_text(text))
+            ) from e
 
         if not data:
             logger.info("platform_config.yaml 为空, 跳过加载")
             return cls()
 
         pc = cls.from_data(data)
-        logger.debug(f"已载入平台配置: {pc.model_dump_json(indent=4)}")
+        logger.debug(redact_secrets(f"已载入平台配置: {pc.model_dump_json(indent=4)}"))
         return pc
 
     @classmethod
@@ -125,7 +196,9 @@ class PlatformsConfig(BaseModel):
         try:
             data = safe_load(text)
         except YAMLError as e:
-            raise PlatformConfigError(f"platform_config.yaml 格式错误:\n{e}") from e
+            raise PlatformConfigError(
+                redact_secrets(f"platform_config.yaml 格式错误:\n{e}", _cookie_candidates_from_text(text))
+            ) from e
         return cls.from_data(data) if data else cls()
 
     @classmethod
@@ -133,6 +206,7 @@ class PlatformsConfig(BaseModel):
         if not isinstance(data, dict):
             raise PlatformConfigError("platform_config.yaml 顶层必须是键值对")
 
+        candidates = _cookie_candidates(data)
         platforms = {}
         if data.get("platforms"):
             pid_list = [p.id for p in PPlatform]
@@ -146,7 +220,7 @@ class PlatformsConfig(BaseModel):
                 try:
                     platforms[name] = Platform(**pdata)
                 except (ValidationError, TypeError) as e:
-                    raise PlatformConfigError(f"平台 [{name}] 配置错误:\n{e}") from e
+                    raise PlatformConfigError(redact_secrets(f"平台 [{name}] 配置错误:\n{e}", candidates)) from e
 
         try:
             return cls(
@@ -155,7 +229,7 @@ class PlatformsConfig(BaseModel):
                 platforms=platforms,
             )
         except ValidationError as e:
-            raise PlatformConfigError(f"全局默认代理配置错误:\n{e}") from e
+            raise PlatformConfigError(redact_secrets(f"全局默认代理配置错误:\n{e}", candidates)) from e
 
     def to_data(self) -> dict[str, Any]:
         """导出为可写回 yaml 的数据, cookie 为明文"""

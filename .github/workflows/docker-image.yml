@@ -23,11 +23,12 @@ jobs:
         run: |
           # 获取release标签版本
           VERSION=${GITHUB_REF#refs/tags/}
-          
+          IMAGE="ghcr.io/${{ github.repository }}"
+
           # 构建并推送带版本号的镜像
           docker build . --file Dockerfile \
-            --tag ghcr.io/z-mio/parse_hub_bot:${VERSION} \
-            --tag ghcr.io/z-mio/parse_hub_bot:latest
-          
-          docker push ghcr.io/z-mio/parse_hub_bot:${VERSION}
-          docker push ghcr.io/z-mio/parse_hub_bot:latest
+            --tag "${IMAGE}:${VERSION}" \
+            --tag "${IMAGE}:latest"
+
+          docker push "${IMAGE}:${VERSION}"
+          docker push "${IMAGE}:latest"

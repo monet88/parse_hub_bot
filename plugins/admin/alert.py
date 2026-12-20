@@ -7,6 +7,7 @@ from i18n import t_
 from log import logger
 from plugins.admin.render import build_cookie_alert
 from services import CookieAlert, UserService
+from utils.redaction import redact_error
 
 logger = logger.bind(name="CookieAlert")
 
@@ -18,4 +19,4 @@ async def send_cookie_alert(cli: Client, alert: CookieAlert) -> None:
         try:
             await cli.send_rich_message(uid, build_cookie_alert(_t, alert))
         except (RPCError, TimeoutError) as e:
-            logger.warning(f"向管理员 {uid} 发送 cookie 失效通知失败: {e}")
+            logger.warning(f"向管理员 {uid} 发送 cookie 失效通知失败: {redact_error(e)}")

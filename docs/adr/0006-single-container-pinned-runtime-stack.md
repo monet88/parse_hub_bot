@@ -1,0 +1,7 @@
+# Single-container pinned runtime stack
+
+The bot stays in one Docker container with the existing SQLite database and ParseHub 2.4.11, Kurigram 2.2.28, FFmpeg, and yt-dlp versions pinned through `uv.lock` and the Dockerfile's frozen `uv sync` (the `>=` bounds in `pyproject.toml` are ranges, and yt-dlp arrives transitively through ParseHub). The adapter launches `sys.executable -m yt_dlp` so the locked build runs. The fork deploys its own image: compose builds locally or references the fork image rather than pulling upstream, and the release workflow tags and pushes `ghcr.io/${{ github.repository }}`. Compose declares top-level `volumes: { data: {}, logs: {} }` (or uses bind mounts matching README and `.gitignore`) so the fork build resolves the named `data` and `logs` volumes. No Redis, PostgreSQL, browser daemon, separate downloader service, or new secret store is introduced; Playwright is only a development and test tool for obtaining cookies, not in the runtime image or the current dev dependency group. This keeps operations lightweight and prevents silent upstream drift, accepting deliberate dependency upgrades and the existing owner-managed cookie configuration as the operational boundary for this milestone.
+
+## Considered Options
+
+- **Redis, PostgreSQL, a local Bot API server, a persistent browser daemon, or a separate downloader service**: rejected because the existing single container and SQLite are sufficient for this private team workflow.

@@ -3,6 +3,7 @@ import tempfile
 from collections.abc import Sequence
 
 from parsehub import AnyParseResult
+from parsehub.errors import ParseHubError
 from parsehub.types import (
     AniRef,
     ImageRef,
@@ -39,6 +40,7 @@ from pyrogram.types import (
     InlineKeyboardMarkup as Ikm,
 )
 
+from core.access import is_parse_allowed
 from db import get_session
 from i18n import t_
 from log import logger
@@ -51,13 +53,27 @@ from plugins.helpers import (
 )
 from plugins.parse.reporters import InlineStatusReporter
 from repo.settings import SettingsConfig
-from services import ParseService, SettingsService, UserService
+from services import ParseService, SettingsService, UserService, cache_scope_key
 from services.cache import CacheEntry, CacheMediaType, parse_cache, persistent_cache
 from services.media import fetch_thumb, resolve_media_info
 from services.pipeline import ParsePipeline
 from utils.helpers import to_list, with_request_id
+from utils.redaction import redact_error
 
 logger = logger.bind(name="InlineParse")
+
+
+class _QuietReporter:
+    """Chosen-inline Facebook flows must not edit the inline message on failure."""
+
+    async def report(self, text: str) -> None:
+        pass
+
+    async def report_error(self, stage: str, error: Exception) -> None:
+        pass
+
+    async def dismiss(self) -> None:
+        pass
 
 
 async def _fetch_video_thumb(media_ref: VideoRef | MusicRef | None) -> str | None:
@@ -77,7 +93,7 @@ async def _fetch_video_thumb(media_ref: VideoRef | MusicRef | None) -> str | Non
         return path
     except Exception as e:
         os.unlink(tmp.name)
-        logger.warning(f"内联视频封面下载失败, 跳过: {e}")
+        logger.warning(f"内联视频封面下载失败, 跳过: {redact_error(e)}")
         return None
 
 
@@ -90,6 +106,8 @@ LINK_ICON_HEIGHT = 72
 
 @Client.on_inline_query(~platform_filter(False))
 async def inline_parse_tip(_: Client, inline_query: InlineQuery) -> None:
+    if not getattr(inline_query, "from_user", None) or not is_parse_allowed(inline_query.from_user.id):
+        return
     async with get_session() as session:
         lang = await UserService(session).get_lang(inline_query.from_user.id)
     _t = t_[lang]
@@ -103,36 +121,54 @@ async def inline_parse_tip(_: Client, inline_query: InlineQuery) -> None:
             thumb_url=SEARCH_ICON,
         )
     ]
-    await inline_query.answer(results=results, cache_time=1)
+    await inline_query.answer(results=results, cache_time=1, is_personal=True)
 
 
 @Client.on_inline_query(platform_filter(False))
 @with_request_id
 async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
-    logger.info(f"收到内联解析请求: query={inline_query.query}, from_user={inline_query.from_user.id}")
-    raw_url = await ParseService().get_raw_url(inline_query.query)
-    async with get_session() as session:
-        lang = await UserService(session).get_lang(inline_query.from_user.id)
-        config = await SettingsService(session).get_config_by_user(inline_query.from_user.id)
-    if cached := await persistent_cache.get(raw_url):
-        logger.debug("inline: 缓存命中, 构建 cached 结果")
-        results = build_cached_inline_results(cached, raw_url, lang, config)
-        await inline_query.answer(results[:50], cache_time=60)
+    if not getattr(inline_query, "from_user", None) or not is_parse_allowed(inline_query.from_user.id):
         return
+    logger.info(f"收到内联解析请求: query={inline_query.query}, from_user={inline_query.from_user.id}")
+    svc = ParseService()
+    is_facebook = svc.looks_like_facebook(inline_query.query)
+    try:
+        raw_url = await svc.get_raw_url(inline_query.query)
+        scope_key = cache_scope_key(inline_query.from_user.id, raw_url)
+        async with get_session() as session:
+            lang = await UserService(session).get_lang(inline_query.from_user.id)
+            config = await SettingsService(session).get_config_by_user(inline_query.from_user.id)
+        if cached := await persistent_cache.get(scope_key):
+            logger.debug("inline: 缓存命中, 构建 cached 结果")
+            results = build_cached_inline_results(cached, raw_url, lang, config)
+            await inline_query.answer(results[:50], cache_time=60, is_personal=True)
+            return
 
-    parse_result = await parse_cache.get(raw_url)
-    if parse_result is None:
-        parse_result = await ParseService().parse(inline_query.query)
-        await parse_cache.set(raw_url, parse_result)
+        parse_result = await parse_cache.get(scope_key)
+        if parse_result is None:
+            parse_input = raw_url if svc.is_facebook(raw_url) else inline_query.query
+            parse_result = await svc.parse(parse_input)
+            await parse_cache.set(scope_key, parse_result)
 
-    results = await build_inline_results(parse_result, cli, lang, config)
-    logger.debug(f"inline 查询完成, 返回 {len(results)} 个结果")
-    await inline_query.answer(results[:50], cache_time=0)
+        results = await build_inline_results(parse_result, cli, lang, config)
+        logger.debug(f"inline 查询完成, 返回 {len(results)} 个结果")
+        await inline_query.answer(results[:50], cache_time=0, is_personal=True)
+    except ParseHubError as e:
+        logger.warning(f"inline 解析失败: {redact_error(e)}")
+        if is_facebook:
+            await inline_query.answer([], cache_time=1, is_personal=True)
+        return
+    except Exception:
+        if not is_facebook:
+            raise
+        await inline_query.answer([], cache_time=1, is_personal=True)
 
 
 @Client.on_chosen_inline_result()
 @with_request_id
 async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult) -> None:
+    if not getattr(chosen_result, "from_user", None) or not is_parse_allowed(chosen_result.from_user.id):
+        return
     if not chosen_result.result_id.startswith("download_"):
         return
 
@@ -146,18 +182,37 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
         return
     query = chosen_result.query
     logger.debug(f"inline 下载触发: media_index={media_index}, query={query}")
-    raw_url = await ParseService().get_raw_url(query)
+    svc = ParseService()
+    is_facebook = svc.looks_like_facebook(query)
+    try:
+        raw_url = await svc.get_raw_url(query)
+    except ParseHubError as e:
+        logger.warning(f"inline 获取原始 URL 失败: {redact_error(e)}")
+        return
+    except Exception:
+        if is_facebook:
+            return
+        raise
+    parse_input = raw_url if svc.is_facebook(raw_url) else query
+    scope_key = cache_scope_key(chosen_result.from_user.id, raw_url)
 
-    cached_result = await parse_cache.get(raw_url)
+    cached_result = await parse_cache.get(scope_key)
     logger.debug(f"缓存命中: {cached_result is not None}")
 
     caption = build_caption(cached_result, config=config) if cached_result else ""
-    reporter = InlineStatusReporter(cli, inline_message_id, caption, t=_t, user_config=config)
-    with ParsePipeline(query, raw_url, reporter, parse_result=cached_result, singleflight=False, t=_t) as pipeline:
+    reporter: _QuietReporter | InlineStatusReporter = (
+        _QuietReporter()
+        if is_facebook
+        else InlineStatusReporter(cli, inline_message_id, caption, t=_t, user_config=config)
+    )
+    with ParsePipeline(
+        parse_input, raw_url, reporter, parse_result=cached_result, singleflight=False, t=_t
+    ) as pipeline:
         if (result := await pipeline.run()) is None:
             return
 
         parse_result = result.parse_result
+        await parse_cache.set(scope_key, parse_result)
         caption = build_caption(parse_result, config=config)
 
         # ── 上传 ──
@@ -198,8 +253,7 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
                 if thumb_path:
                     os.unlink(thumb_path)
         except Exception as e:
-            logger.opt(exception=e).debug("详细堆栈")
-            logger.error(f"inline 上传失败: {e}")
+            logger.error(f"inline 上传失败: {redact_error(e)}")
             await reporter.report_error(_t("上传"), e)
         finally:
             logger.debug("inline 下载任务完成")

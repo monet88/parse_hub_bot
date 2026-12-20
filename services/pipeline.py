@@ -8,14 +8,17 @@ from typing import Any, Protocol
 
 from easy_ai18n import PreLocaleSelector
 from parsehub import DownloadResult
-from parsehub.types import AniRef, AnyParseResult, PostType, ProgressUnit
+from parsehub.errors import LoginRequiredError
+from parsehub.types import AniRef, AnyParseResult, Platform, PostType, ProgressUnit
 
 from core import bs, pl_cfg
 from log import logger
 from services import ParseService
+from services.cookie_health import cookie_health
 from services.media import ProcessedMedia, process_media_files
 from services.media import progress as fmt_progress
 from utils.helpers import to_list
+from utils.redaction import redact_error, redact_secrets
 
 logger = logger.bind(name="Pipeline")
 
@@ -87,6 +90,7 @@ class ParsePipeline:
         gif_only_skip_download_count_threshold: int = 0,
         richtext_skip_download: bool = True,
         save_metadata: bool = False,
+        inflight_key: str | None = None,
         t: PreLocaleSelector,
     ):
         """
@@ -104,6 +108,7 @@ class ParsePipeline:
         self._gif_only_skip_download_count_threshold = gif_only_skip_download_count_threshold
         self._richtext_skip_download = richtext_skip_download
         self._save_metadata = save_metadata
+        self._inflight_key = inflight_key
         self._t = t
         self._result: PipelineResult | None = None
         self._owns_inflight = False
@@ -129,7 +134,7 @@ class ParsePipeline:
         """释放等待同一 URL 的 singleflight 调用方"""
         if not self._owns_inflight:
             return
-        event = _inflight.pop(self._raw_url, None)
+        event = _inflight.pop(self._inflight_key or self._raw_url, None)
         if event is not None:
             event.set()
         self._owns_inflight = False
@@ -142,12 +147,12 @@ class ParsePipeline:
     async def run(self) -> PipelineResult | None:
         """执行流水线，返回 PipelineResult 或 None（失败时已通知）"""
         if self._singleflight:
-            key = self._raw_url
+            key = self._inflight_key or self._raw_url
             existing = _inflight.get(key)
 
             if existing is not None:
                 self._waited = True
-                logger.debug(f"Singleflight 命中, 等待已有流水线: url={key}")
+                logger.debug("Singleflight 命中, 等待已有流水线")
                 await self._reporter.report(self._t("已有相同任务正在解析, 等待解析完成..."))
                 await existing.wait()
                 await self._reporter.dismiss()
@@ -204,24 +209,39 @@ class ParsePipeline:
 
         # ── 2. 下载 ──
         await self._reporter.report(self._t("下 载 中..."))
-        p = ps.parser.get_platform(self._url)
+        p = parse_result.platform or ps.get_platform(self._url)
         progress_cb = PipelineProgressCallback(self._reporter, _t=self._t)
 
         async def fn() -> DownloadResult:
             proxy = pl_cfg.roll_downloader_proxy(p.id)
-            logger.debug(f"使用配置: proxy={proxy}")
+            logger.debug(redact_secrets(f"使用配置: proxy={proxy}"))
             return await parse_result.download(
                 bs.download_dir, callback=progress_cb, callback_args=(), proxy=proxy, save_metadata=self._save_metadata
             )
+
+        is_facebook = parse_result.platform == Platform.FACEBOOK
+        selected_cookie: str | None = None
+        if is_facebook:
+            secret = getattr(parse_result, "selected_cookie", None)
+            if secret is not None:
+                selected_cookie = secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret)
+
+        def record_download_failure(error: Exception) -> None:
+            if is_facebook and selected_cookie:
+                cookie_health.record_failure("facebook", selected_cookie, error, self._raw_url or self._url)
 
         download_result = await self._step(
             "下载",
             lambda: fn(),
             timeout=60 * 30,  # 30分钟
             retries=2,
+            stop_on=(lambda e: isinstance(e, LoginRequiredError)) if is_facebook else None,
+            on_failure=record_download_failure if (is_facebook and selected_cookie) else None,
         )
         if download_result is None:
             return None
+        if is_facebook and selected_cookie:
+            cookie_health.record_success(selected_cookie)
         logger.debug(f"下载完成: output_dir={download_result.output_dir}")
 
         # ── 3. 媒体处理 ──
@@ -256,8 +276,19 @@ class ParsePipeline:
         timeout: float | None = None,
         retries: int = 0,
         retry_delay: float = 1,
+        stop_on: Callable[[Exception], bool] | None = None,
+        on_failure: Callable[[Exception], None] | None = None,
     ) -> T | None:
         """执行单个步骤，失败时统一处理"""
+        async def fail(err: Exception) -> None:
+            try:
+                if on_failure:
+                    on_failure(err)
+                await self._reporter.report_error(stage, err)
+            finally:
+                if cleanup:
+                    cleanup()
+
         max_attempts = retries + 1
         for attempt in range(1, max_attempts + 1):
             logger.debug(f"执行步骤: [{stage}] attempt={attempt}/{max_attempts}")
@@ -268,24 +299,22 @@ class ParsePipeline:
                 return await coro
             except TimeoutError as e:
                 error = TimeoutError(f"[{stage}] 超时 (>{timeout}s)") if timeout is not None else e
-                logger.error(str(error))
+                logger.error(redact_error(error))
                 if attempt < max_attempts:
                     logger.warning(f"[{stage}] 将在 {retry_delay}s 后重试 ({attempt}/{retries})")
                     await asyncio.sleep(retry_delay)
                     continue
-                await self._reporter.report_error(stage, error)
-                if cleanup:
-                    cleanup()
+                await fail(error)
                 return None
             except Exception as e:
-                logger.exception(e)
-                logger.error(f"[{stage}] 失败, 以上为错误信息")
+                logger.error(f"[{stage}] 失败: {redact_error(e)}")
+                if stop_on is not None and stop_on(e):
+                    await fail(e)
+                    return None
                 if attempt < max_attempts:
                     logger.warning(f"[{stage}] 将在 {retry_delay}s 后重试 ({attempt}/{retries})")
                     await asyncio.sleep(retry_delay)
                     continue
-                await self._reporter.report_error(stage, e)
-                if cleanup:
-                    cleanup()
+                await fail(e)
                 return None
         return None

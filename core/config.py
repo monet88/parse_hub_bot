@@ -23,6 +23,9 @@ class BotSettings(BaseSettings):
     data_path: Path = Field(default=Path("data"))
     language: str = Field(default="zh-hans")
     admin_ids: Annotated[list[int], NoDecode] = Field(default=[], description="Bot 管理员 ID, 逗号分隔")
+    allowed_user_ids: Annotated[list[int], NoDecode] = Field(
+        default=[], description="允许使用解析功能的 Telegram 用户 ID, 逗号分隔"
+    )
     cache_max_entries: int = Field(default=30000, ge=0, description="缓存最大条数, 0 为不限制")
     cache_disabled: bool = Field(default=False, description="禁用缓存")
 
@@ -71,9 +74,9 @@ class BotSettings(BaseSettings):
         """BOT_PROXY= 空串视为未配置"""
         return v or None
 
-    @field_validator("admin_ids", mode="before")
+    @field_validator("admin_ids", "allowed_user_ids", mode="before")
     @classmethod
-    def admin_ids_init(cls, v: str | list[int]) -> list[int] | list[str]:
+    def id_list_init(cls, v: str | list[int]) -> list[int] | list[str]:
         if isinstance(v, str):
             return [i.strip() for i in v.split(",") if i.strip()]
         return v

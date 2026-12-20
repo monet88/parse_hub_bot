@@ -89,7 +89,7 @@ docker run -d \
   -v ./logs:/app/logs \
   -v ./data:/app/data \
   --name parse-hub-bot \
-  ghcr.io/z-mio/parse_hub_bot:latest
+  ghcr.io/monet88/parse_hub_bot:latest
 ```
 
 ### 💻 Run from Source
@@ -118,6 +118,9 @@ BOT_TOKEN=     # Bot token; create one via @BotFather
 BOT_PROXY=     # Proxy for the bot's Telegram connection, e.g. http://127.0.0.1:7890
 ADMIN_IDS=     # Telegram user IDs of admins, comma-separated, e.g. 123456789,987654321
                # Admins can use /admin in private chat to manage platform config and receive cookie failure alerts
+ALLOWED_USER_IDS= # Telegram user IDs allowed to use parsing, inline, guest and user settings, comma-separated, e.g. 123456789,987654321
+                  # Falls back to ADMIN_IDS when empty; when both lists are empty every parse request is denied
+                  # Administrator status only controls /admin and does not bypass a non-empty ALLOWED_USER_IDS
 ```
 
 ### 🌐 Platform Configuration

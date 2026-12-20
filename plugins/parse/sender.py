@@ -818,16 +818,12 @@ def _valid_button_url(url: str | None) -> bool:
 
 
 def build_result_markup(raw_url: str, direct_url: str | None) -> Ikm | None:
-    if not direct_url or not _valid_button_url(direct_url) or not _valid_button_url(raw_url):
-        return None
-    return Ikm(
-        [
-            [
-                Ikb("Tải chất lượng cao nhất", url=direct_url),
-                Ikb("URL gốc", url=raw_url),
-            ]
-        ]
-    )
+    buttons: list[Ikb] = []
+    if direct_url and _valid_button_url(direct_url):
+        buttons.append(Ikb("Tải chất lượng cao nhất", url=direct_url))
+    if _valid_button_url(raw_url):
+        buttons.append(Ikb("URL gốc", url=raw_url))
+    return Ikm([buttons]) if buttons else None
 
 
 def build_gif_button(media_refs: Sequence[AnyMediaRef]) -> Ikm:

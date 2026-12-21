@@ -153,7 +153,14 @@ def test_help_menu_and_admin_user_guide(monkeypatch: pytest.MonkeyPatch) -> None
     assert "Send /admin in a private chat" in repr(admin_doc)
     assert 'Open "Allowed Users" → tap "Add User"' in repr(admin_doc)
     assert "Cách thêm người khác dùng Bot" in repr(vi_admin_doc)
-    assert 'Vào "Allowed Users" → bấm "Add User"' in repr(vi_admin_doc)
+    assert 'Vào "Người dùng được phép" → bấm "Thêm người dùng"' in repr(vi_admin_doc)
+
+    from i18n import t_
+    from plugins.admin.render import build_users
+
+    vi_users_panel = repr(build_users(t_["vi-vn"], None, {}))
+    assert "Người dùng được phép" in vi_users_panel
+    assert "Thêm người dùng" in vi_users_panel
 
     sent: list[object] = []
 

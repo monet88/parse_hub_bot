@@ -1,11 +1,12 @@
-0045a473943a: Vào "Allowed Users" → bấm "Add User"
-0203186350ef: 代理 mặc định toàn cục chưa được thiết lập, kết nối trực tiếp thực tế
+0045a473943a: Vào "Người dùng được phép" → bấm "Thêm người dùng"
+0203186350ef: Proxy mặc định toàn cục chưa được thiết lập, đang kết nối trực tiếp
 024738655610: Tùy chọn "URL gốc" nội tuyến
 0452214502d6: Nhập cấu hình
 047ddf74eb5e: Đây không phải là cấu hình của bạn
 04f706887b08: Bot chưa tham gia kênh này, vui lòng thêm Bot vào kênh trước khi cấu
   hình
 06778dbf05d5: Quản lý nền tảng
+07b522921f7b: Thêm người dùng được phép
 08b55fea3c93: Quản lý
 08c6faa776e6: Đây không phải là liên kết của {name}
 0917aff08657: Gửi văn bản hình ảnh/đa phương tiện bằng văn bản định dạng phong phú
@@ -17,6 +18,7 @@
 0d5a8d10f2a9: Không sử dụng proxy
 0f6c4353601e: Gửi tệp gốc, tránh nén chất lượng hình ảnh
 0f6cedccc5d3: Quá nhiều GIF, bỏ qua tải lên, vui lòng tải xuống thủ công
+16e30518e81b: Đang dùng mặc định ADMIN_IDS
 1a0782afa3e4: Không hỗ trợ liên kết này
 1a603ac4b55c: Vui lòng gửi `/cfg` hoặc sử dụng `/cfg <tên người dùng/kênh/liên kết/id>`
   trong tin nhắn riêng, nhóm hoặc chủ đề để cấu hình
@@ -29,12 +31,15 @@
 224e2ccda861: Cấu hình
 2560e051161e: Kết quả phân tích không còn kèm theo liên kết gốc “Source” ở cuối.
 256aefe3fdbf: Nhật ký lỗi
+26ca20b161c3: Nguồn
 27350d00b70d: Đang tải lên...
 280b423af06e: Chưa thiết lập, các nền tảng sử dụng proxy toàn cục sẽ kết nối trực
   tiếp
 295bb704f520: Ngôn ngữ
 2bc28481a223: Tự động xóa tin nhắn liên kết
 2be75b10449b: Toàn cục
+2c1ec36fb302: Thay đổi có hiệu lực ngay, không cần khởi động lại; ID trong .env cần sửa
+  ở biến môi trường.
 2c5f811829a3: Tệp quá lớn
 2f77212ebba4: Chưa có nền tảng nào được cấu hình riêng, tất cả đều sử dụng proxy mặc
   định toàn cục.
@@ -55,9 +60,10 @@
 3a3283894195: Thêm Cookie
 3cf173960e16: Danh sách đã thay đổi, vui lòng làm mới và thử lại
 3d3eeb2bc9cd: Mục cấu hình không xác định
+3f48bfa43b6f: Chưa cấu hình người dùng được phép nào, mọi yêu cầu phân tích sẽ bị từ chối.
 3f9578ad1850: Phân tích với cookie này liên tục thất bại. Sau khi cập nhật, có thể
   thử lại xác thực với liên kết gốc.
-3fa32d481c6c: 'Thành công gần đây: 0'
+3fa32d481c6c: 'Thành công gần đây: {ago}'
 3fea7ca76cde: Trạng thái
 405ba1795958: Cấu hình chủ đề
 410224ea7c69: Tất cả đã tồn tại, không có thêm mới
@@ -67,6 +73,7 @@
 460ce129a523: Đang tải xuống...
 4930e603474f: Liên tiếp thất bại {count} lần
 4981287fe504: Nền tảng
+49a51f68b8cd: Thêm người dùng
 4ab3bb20832a: Thêm {kind} của {name}
 4e9ce9dfe13d: Ẩn tiêu đề
 4f41dbef2b01: Gửi ID số Telegram của họ (ngăn cách bằng dấu phẩy, khoảng trắng hoặc
@@ -87,7 +94,10 @@
   ==Viết kịch bản ở đây=='
 50b2b2deda32: Đã thêm {added} cookie, có hiệu lực ngay lập tức
 5210725561a8: Thử lại với liên kết gốc
+5287eef3b7ae: Chưa thêm người dùng nào qua bảng quản trị.
 53ace4305f51: Đã bật
+541ff79b8ae4: Đã thêm {len(added)} người dùng, có hiệu lực ngay
+56387ca84460: Không nhận được ID người dùng
 569c1f28ab00: Đang đóng gói...
 575e0a86eea5: Tải lại cấu hình
 5861d620c41d: Đang tải xuống... | {current}/{total}
@@ -116,13 +126,14 @@
 '734176584215': Bạn không phải là chủ sở hữu của kênh này, không có quyền thay đổi
   cấu hình kênh
 7391ce6dcdc7: Không có liên kết nào để thử lại
-7584153f91d1: 'Thất bại gần đây: 0'
+7584153f91d1: 'Thất bại gần đây: {ago}'
 769d88e425e0: Hoàn thành
 77274b54a324: 'Lỗi {stage}:'
 77ad39632d5d: Không nhận được liên kết
 7853187dd3ea: Loại hỗ trợ
 7b48a0292498: Kết quả phân tích không hiển thị tiêu đề bài đăng. Các bài viết gửi
   bằng Telegraph hoặc định dạng phong phú không bị ảnh hưởng.
+7d9f1704deed: Mở rộng phương tiện ({count})
 7eafd0a497bd: '
 
 
@@ -174,7 +185,10 @@
 95b351c86267: Chỉnh sửa
 96378ed32de3: '{days} ngày trước'
 9662a47609b8: '{minutes} phút trước'
-96d012dc9331: Tải proxy
+96d012dc9331: Proxy tải xuống
+973b939a3b37: Không lấy được ID từ tin nhắn chuyển tiếp (người gửi có thể đã ẩn tài
+  khoản chuyển tiếp), vui lòng gửi trực tiếp ID số
+986395c2f05e: Người dùng được phép
 996b5ce5395f: Khi gửi video, sử dụng ảnh bìa do nền tảng cung cấp làm ảnh bìa video,
   tắt sẽ không thiết lập ảnh bìa.
 9b3dbf3e3f85: Ẩn "Nguồn" ở dưới cùng
@@ -184,6 +198,7 @@ a16f4a3f483b: Cookie của {name} có thể đã hết hạn
 a3e3b88377c8: Bắt đầu
 a3f71e3e829f: Các nền tảng chưa cấu hình proxy riêng sẽ sử dụng proxy tại đây, nếu
   có nhiều sẽ chọn ngẫu nhiên mỗi lần.
+a5b888e8c4d9: Xử lý phương tiện
 a9c8984f0cc8: Kiểm tra lựa chọn ({count})
 aa357cb96ee8: Phân tích
 aab57a3547a4: Bỏ chọn ngược lại
@@ -192,10 +207,12 @@ ab511431782e: Nội dung dạng bài viết sẽ được gửi trực tiếp b�
   Telegram, không tạo trang Telegraph nữa.
 ad66098d7867: Giữ lại nhật ký lỗi
 ad6b70383f0e: Có sẵn
-b01ae1789286: Thất bại 0 lần
+b01ae1789286: Thất bại {count} lần
 b0294761479a: Sau khi tắt, việc gửi liên kết của nền tảng đó sẽ không được phân tích
   tự động.
+b0c80f658078: Biến môi trường ALLOWED_USER_IDS
 b130e582ed8b: '{count} lần'
+b1dae9bc5cab: Quản trị viên
 b22cd71cee6a: Mỗi dòng một cookie, có thể dán nhiều dòng cùng lúc, hoặc gửi tệp .txt
   (mỗi dòng một cookie tương tự)
 b3bbb48dcb10: Phân tích quá thường xuyên, vui lòng thử lại sau {e.retry_after:.1f}
@@ -219,6 +236,7 @@ c4ee311078aa: Sau khi phân tích xong sẽ tự động xóa liên kết do ng�
 c7cf968fe303: Bể chứa proxy riêng đang trống, sẽ quay về proxy mặc định toàn cục
 cabc0250bb93: Sửa đổi có hiệu lực ngay lập tức, không cần khởi động lại.
 cc6069a0d4c3: Cách thêm người khác dùng Bot
+cd6f79e7bff1: Bảng quản trị
 d060b3bd861e: Không nhận được cookie
 d17813a860db: Nội dung hình ảnh/đa phương tiện sử dụng Telegram Rich Text để gửi,
   không còn sử dụng nhóm phương tiện nữa
@@ -229,7 +247,9 @@ d58a55bceec7: Tắt
 d59c948c471c: Đang phân tích...
 d5a73b0c7f2f: Tải lên
 d6bac3942764: Thêm proxy
+dab1078a43ae: "{t} \n```\n{redact_error(error)}```"
 db06c78d1e24: Kiểm tra
+dd1b47a2f450: 'ID người dùng không hợp lệ: {token}'
 ddc469e02e5f: Cấu hình nền tảng
 e0f0665bb67b: Đã nhập cấu hình, có hiệu lực ngay lập tức
 e131da680a5a: Gửi một liên kết, sẽ phân tích từng Cookie được chọn một cách riêng
@@ -241,6 +261,7 @@ e3ab31c8d89c: Phân tích và xem trước nội dung
 e3ba26e0bbb5: Không có Cookie nào được chọn
 e46d8cfa177c: Dùng proxy mặc định toàn cục ({count} mục)
 e4f6307e1c4f: 'Đã chuyển sang: {LANG_MAP[selected]}'
+e53376fa06af: ID người dùng
 e56a0df09ac2: Liên tục thất bại
 e5aa11737c3b: Khi bật "Tùy chỉnh văn bản", trong kênh / trò chuyện riêng sử dụng cú
   pháp dấu hai bằng `==văn bản==`, có thể giữ nguyên kiểu dáng của `văn bản` và chèn
@@ -253,17 +274,19 @@ ea74ed8e66cf: Thêm nền tảng
 ea7999d00285: Proxy mặc định toàn cục
 eaa3cd851501: Tùy chỉnh văn bản
 ebd48bca8b00: 'Địa chỉ proxy không hợp lệ: {line}'
-eeaf2cf99827: Phân giải proxy
-ef5e00fc1036: Để gỡ quyền, chọn người đó trong "Allowed Users" rồi bấm xóa
+eeaf2cf99827: Proxy phân tích
+ef5e00fc1036: Để gỡ quyền, chọn người đó trong "Người dùng được phép" rồi bấm xóa
 f047ff589a7a: Gửi gói kèm thông tin phân tích
 f136c494af8c: Tạo trang Telegraph
 f26ef9142458: Tải xuống
 f4847a7070ed: Không nhận được cấu hình
 f6a5f1d39bfb: 'Kiểm tra hoàn tất: {ok} thành công, {failed} thất bại'
 f6a87eabb74a: Thêm Cookie cho {name}
+f6f8ca9817c8: Gửi ID số Telegram (ngăn cách bằng dấu phẩy, khoảng trắng hoặc xuống dòng),
+  hoặc chuyển tiếp tin nhắn của họ
 f85549cdfce6: Đang thử nghiệm
 f88f0ab8aed9: 'Không khả dụng: {err}'
-fc954d25ec15: Đại lý
+fc954d25ec15: Proxy
 fcaea8ec774e: Khi phân tích lỗi sẽ không gửi thông báo lỗi.
 fe2d26a257d6: Chưa được thiết lập
 fed0d2f0cea0: Danh sách kết quả ở chế độ nội tuyến thêm tùy chọn “Liên kết gốc”, chọn

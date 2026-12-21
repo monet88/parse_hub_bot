@@ -12,6 +12,10 @@ The five canonical triage roles use the default label strings. See `docs/agents/
 
 Single-context domain docs under the repo root. See `docs/agents/domain.md`.
 
+### Upstream sync
+
+Safe cherry-pick/merge workflow and fork invariants for pulling changes from `z-mio/parse_hub_bot`. See `docs/agents/upstream-sync.md`.
+
 ## Local checks and live E2E
 
 - Run `uv run python scripts/check.py` for ruff, mypy, pytest, extension node tests, and compose contract validation.

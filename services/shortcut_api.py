@@ -11,7 +11,7 @@ logger = logger.bind(name="ShortcutAPI")
 
 TOKEN_STORE_KEY = web.AppKey("token_store", ShortcutTokenStore)
 BIND_ALL_KEY = web.AppKey("bind_all", bool)
-AUTHENTICATED_TOKEN_ID_KEY = "shortcut_token_id"
+AUTHENTICATED_TOKEN_ID_KEY = web.RequestKey("shortcut_token_id", str)
 
 
 @dataclass(frozen=True)
@@ -79,7 +79,12 @@ def create_shortcut_app(
     bind_all: bool = False,
     extensions: Sequence[ShortcutExtension] | None = None,
 ) -> web.Application:
-    ext_list = tuple(extensions) if extensions is not None else ()
+    if extensions is None:
+        from services.shortcut_jobs import create_jobs_extension
+
+        ext_list: tuple[ShortcutExtension, ...] = (create_jobs_extension(),)
+    else:
+        ext_list = tuple(extensions)
     middlewares: list[Middleware] = [_auth_middleware]
     for ext in ext_list:
         middlewares.extend(ext.middlewares)

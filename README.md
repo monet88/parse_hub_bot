@@ -43,7 +43,7 @@ Tiếng Việt |
   (`vi-vn`) cho toàn bộ giao diện kể cả `/admin`
 - 🔄 **Đồng bộ cookie Chrome nội bộ (không cần cấu hình)** — Tiện ích Chrome MV3 (`extension/cookie-sync/`) tự đồng bộ
   cookie phiên đăng nhập Facebook và Threads tới cổng nội bộ `127.0.0.1:8787` sau khi xác thực metadata
-- 📱 **API tải xuống cho iOS Shortcut** — Cổng HTTP xác thực bằng token (`127.0.0.1:8788`, kết nối ngoài qua Tailscale Funnel) giúp lưu ảnh/video trực tiếp vào iOS Photos; xem [hướng dẫn cài đặt iOS Shortcut](docs/guides/ios-shortcut-setup.md)
+- 📱 **API tải xuống cho iOS Shortcut** — Cổng HTTP xác thực bằng token (`127.0.0.1:8788`, kết nối ngoài qua Tailscale Funnel) giúp lưu ảnh/video trực tiếp vào iOS Photos; xem [hướng dẫn cài đặt iOS Shortcut](docs/guides/ios-shortcut-setup.vi.md)
 - ⚡ **Chế độ nội tuyến (inline) & khách (guest)** — Gõ `@BotUsername <liên kết>` trong bất kỳ đoạn chat nào (mọi kết
   quả nội tuyến đặt `is_personal=True`; cần bật `/setinline` và `/setinlinefeedback` tại `@BotFather`) hoặc nhắc
   `@BotUsername` để phân tích

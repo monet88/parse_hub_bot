@@ -40,7 +40,7 @@ def url_str(url: AnyUrl) -> str:
 
 
 class Platform(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     disable_parser_proxy: bool = False
     disable_downloader_proxy: bool = False
@@ -153,7 +153,7 @@ def _cookie_candidates_from_text(text: str) -> list[str]:
 
 
 class PlatformsConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     default_parser_proxies: list[AnyUrl] | None = None
     default_downloader_proxies: list[AnyUrl] | None = None

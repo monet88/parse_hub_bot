@@ -1,4 +1,6 @@
 import os
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -23,3 +25,19 @@ def _isolate_access_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     monkeypatch.setattr(shortcut_tokens, "SHORTCUT_TOKENS_FILE", tmp_path / "shortcut_tokens.yaml")
     monkeypatch.setattr(shortcut_tokens.shortcut_token_store, "_panel_tokens", {})
     monkeypatch.setattr(bs, "shortcut_api_tokens", {})
+
+
+@pytest.fixture(autouse=True)
+def _reset_admin_handler_state() -> Iterator[None]:
+    def _clear() -> None:
+        mod = sys.modules.get("plugins.admin.handlers")
+        if mod is None:
+            return
+        for attr in ("PENDING", "STALE_PROMPTS", "PANEL_GEN", "CLOSED_PANELS", "SELECTIONS"):
+            container = getattr(mod, attr, None)
+            if container is not None:
+                container.clear()
+
+    _clear()
+    yield
+    _clear()

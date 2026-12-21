@@ -346,3 +346,24 @@ def test_redact_secrets_scrubs_bot_token_and_api_hash(monkeypatch: pytest.Monkey
     assert "987654:SECRET_BOT_TOKEN_XYZ" not in out
     assert "abcdef0123456789abcdef0123456789" not in out
     assert out.count("[REDACTED]") == 2
+
+
+def test_redaction_module_has_no_core_imports_and_secret_models_hide_input() -> None:
+    import ast
+    from pathlib import Path
+
+    from core.config import BotSettings
+    from core.platform_config import Platform, PlatformsConfig
+    from core.shortcut_tokens import ShortcutTokensConfig
+
+    redaction_path = Path(__file__).resolve().parents[1] / "utils" / "redaction.py"
+    tree = ast.parse(redaction_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "core" and not alias.name.startswith("core.")
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            assert node.module != "core" and not node.module.startswith("core.")
+
+    for model in (BotSettings, Platform, PlatformsConfig, ShortcutTokensConfig):
+        assert model.model_config.get("hide_input_in_errors") is True

@@ -17,10 +17,26 @@ def run(name: str, cmd: list[str], *, cwd: Path | None = None) -> bool:
     return True
 
 
+def check_uv_lock() -> bool:
+    print("==> uv.lock schema", flush=True)
+    lock_path = ROOT / "uv.lock"
+    if not lock_path.exists():
+        print("FAILED: uv.lock not found", flush=True)
+        return False
+    with lock_path.open(encoding="utf-8") as handle:
+        first_line = handle.readline().strip()
+    if first_line != "version = 1":
+        print(f"FAILED: uv.lock must stay version = 1 (got {first_line!r})", flush=True)
+        return False
+    return True
+
+
 def main() -> int:
     node = shutil.which("node")
     if node is None:
         print("FAILED: node executable not found", flush=True)
+        return 1
+    if not check_uv_lock():
         return 1
     steps: list[tuple[str, list[str], Path | None]] = [
         ("ruff", [sys.executable, "-m", "ruff", "check", "."], None),

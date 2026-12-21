@@ -51,78 +51,80 @@ The smoke script checks `GET /health`, unauthenticated and invalid-token rejecti
 
 ## 4. Build the iOS Shortcut (Once on iPhone)
 
-Because iOS 15+ rejects unsigned `.shortcut` files, assemble the Shortcut once in the iOS **Shortcuts** app and share it via an iCloud Shortcut Link.
+> **Quick install (pre-signed `.shortcut`):**
+> - Locally, run `uv run python scripts/build_ios_shortcut.py --sign` (produces a placeholder-only `AEA1`-signed `dist/ParseHubBot.shortcut` via HubSign), or download it from **GitHub Actions -> `iOS Shortcut Build & Sign`** (or the **Releases** page).
+> - Send `ParseHubBot.shortcut` to your iPhone (Telegram Saved Messages / iCloud Drive / Files) and tap to import: iOS will automatically prompt for **`Server URL`** and **`Bearer Token`** via Import Questions.
 
-### Import Questions (Settings -> Import Questions)
+To assemble the Shortcut manually in the iOS **Shortcuts** app instead, follow the steps below:
 
-Add two Import Questions so each person only pastes their URL and token on import:
+### Share Sheet & Clipboard Fallback
 
-1. **Server URL** — Text, e.g. `https://<node>.<tailnet>.ts.net` (no trailing slash).
-2. **Bearer Token** — Text, the secret from `/admin`.
-
-Enable **Show in Share Sheet** (accepts URLs and Text).
+In shortcut details (`ⓘ`), enable **Show in Share Sheet**. On the **`Receive ... from Share Sheet`** block at the top:
+- Restrict accepted types to **`URLs`** and **`Text`**.
+- Change **`If there's no input`** from `Continue` to **`Get Clipboard`** (so `Shortcut Input` automatically falls back to the Clipboard when launched directly).
 
 ### Actions Recipe
 
 1. **Continue in Shortcuts App**
-   - Place this first so large downloads and Photos saves are not killed by Share Sheet memory limits.
-2. **Input with Clipboard Fallback** (never overwrite the Clipboard)
-   - `If` **Shortcut Input** `has any value`:
-     - `Set Variable` `RawInput` to **Shortcut Input**
-   - `Otherwise`:
-     - `Get Clipboard`
-     - `Set Variable` `RawInput` to **Clipboard**
-   - `End If`
+   - Place this right below the input block so large downloads and Photos saves are not killed by Share Sheet memory limits.
+2. **Declare `ServerURL` and `Token`**
+   - **Text** (`https://<node>.<tailnet>.ts.net`, no trailing slash) -> **Set Variable** `ServerURL` to `Text`.
+   - **Text** (the secret from `/admin`) -> **Set Variable** `Token` to `Text`.
 3. **Submit Download Job (`POST /api/v1/jobs?wait=15`)**
+   - **URL**: `ServerURL` + `/api/v1/jobs?wait=15` (no spaces).
    - **Get Contents of URL**:
-     - URL: `<Server URL>/api/v1/jobs?wait=15`
+     - URL: the `URL` action output above
      - Method: `POST`
-     - Headers:
-       - `Authorization`: `Bearer <Bearer Token>`
-       - `Content-Type`: `application/json`
-     - Request Body: `JSON` -> `text`: `RawInput`
-   - `Set Variable` `Job` to **Contents of URL**
-4. **Check for Immediate Error**
-   - `Get Dictionary Value` for `ok` in `Job`
-   - `If` `ok` is `false` (or `Job` has no `job_id`):
-     - `Get Dictionary Value` for `message` in `Job`
-     - `Show Alert` (title: `Download Failed`, body: `message`) and `Stop This Shortcut`
+     - Headers: `Authorization`: `Bearer <Token>`
+     - Request Body: `JSON` -> `text`: **Shortcut Input**
+   - **Get Dictionary from Input** (`Contents of URL`) -> **Set Variable** `Job` to `Dictionary`.
+4. **Extract `job_id` / `status` via `Text` & Check Immediate Error**
+   - **Get Dictionary Value** for `job_id` in `Job` -> **Text** (`Dictionary Value`) -> **Set Variable** `JobId` to `Text`.
+   - **Get Dictionary Value** for `status` in `Job` -> **Text** (`Dictionary Value`) -> **Set Variable** `Status` to `Text`.
+   - *(Coercing through `Text` prevents iOS Shortcuts from blanking out string comparisons in `If`.)*
+   - `If` **`JobId`** `does not have any value`:
+     - **Get Dictionary Value** for `message` in `Job`
+     - **Show Alert** (title: `Download Failed`, body: `Dictionary Value`) and **Stop This Shortcut**
    - `End If`
 5. **Poll While `queued` or `running` (`202` Polling Loop)**
-   - `Get Dictionary Value` for `job_id` in `Job` -> `Set Variable` `JobId`
-   - `Get Dictionary Value` for `status` in `Job` -> `Set Variable` `Status`
    - `Repeat` `20` times:
-     - `If` `Status` is `ready` or `Status` is `failed`:
-       - (skip wait; or exit loop)
-     - `Otherwise`:
-       - `Wait` `3` seconds
-       - **Get Contents of URL** (`GET <Server URL>/api/v1/jobs/<JobId>`, Header `Authorization: Bearer <Bearer Token>`) -> `Set Variable` `Job`
-       - `Get Dictionary Value` for `status` in `Job` -> `Set Variable` `Status`
+     - `If` **`Status`** `is not` `ready`:
+       - `If` **`Status`** `is not` `failed`:
+         - `Wait` `3` seconds
+         - **URL**: `ServerURL` + `/api/v1/jobs/` + `JobId`
+         - **Get Contents of URL** (`GET` on the `URL` output above, Header `Authorization: Bearer <Token>`)
+         - **Get Dictionary from Input** (`Contents of URL`) -> **Set Variable** `Job` to `Dictionary`
+         - **Get Dictionary Value** for `status` in `Job` -> **Text** (`Dictionary Value`) -> **Set Variable** `Status` to `Text`
+       - `End If`
      - `End If`
    - `End Repeat`
-   - `If` `Status` is not `ready`:
-     - `Get Dictionary Value` for `message` in `Job`
-     - `Show Alert` (`Download Failed`, `message`) and `Stop This Shortcut`
+   - `If` **`Status`** `is not` `ready`:
+     - **Get Dictionary Value** for `message` in `Job`
+     - **Show Alert** (`Download Failed`, `Dictionary Value`) and **Stop This Shortcut**
    - `End If`
-6. **Save Media (`Repeat with Each` over `items`)**
-   - `Get Dictionary Value` for `items` in `Job`
-   - `Repeat with Each` item in `items`:
-     - `Get Dictionary Value` for `save_target` in `Repeat Item` -> `Set Variable` `Target`
-     - `If` `Target` is `photos` (`<= 250 MB`):
-       - `Get Dictionary Value` for `download_path` in `Repeat Item` -> `Set Variable` `DlPath`
-       - **Get Contents of URL** (`GET <Server URL><DlPath>`, Header `Authorization: Bearer <Bearer Token>`)
+6. **Save Media (`Repeat with Each` over `Items`)**
+   - **Get Dictionary Value** for `items` in `Job` -> **Set Variable** `Items` to `Dictionary Value`
+   - **Count** `Items` in **`Items`** -> **Set Variable** `ItemCount` to `Count`
+   - `Repeat with Each` item in **`Items`**:
+     - **Get Dictionary Value** for `save_target` in `Repeat Item` -> **Text** (`Dictionary Value`) -> **Set Variable** `Target` to `Text`
+     - **Get Dictionary Value** for `ticket_download_path` in `Repeat Item` -> **Text** (`Dictionary Value`) -> **Set Variable** `DlPath` to `Text`
+     - **URL**: `ServerURL` + `DlPath` (no spaces)
+     - `If` **`Target`** `is` `photos` (`<= 250 MB`):
+       - **Get Contents of URL** (`GET` on the `URL` output above; `?dl=<ticket>` authenticates the download without an extra `Authorization` header)
        - **Save to Photo Album** -> `Recents`
      - `Otherwise` (`files`, `> 250 MB`):
-       - `Get Dictionary Value` for `ticket_download_path` in `Repeat Item` -> `Set Variable` `TicketPath`
-       - **Open URLs** -> `<Server URL><TicketPath>` (opens in Safari / Files using the short-lived `?dl=<ticket>` without placing the Bearer token in a URL)
+       - **Open URLs** -> the `URL` output above (opens in Safari / Files using the short-lived `?dl=<ticket>`)
      - `End If`
    - `End Repeat`
 7. **Completion Notification**
-   - `Count` `items` -> `Set Variable` `ItemCount`
    - **Show Notification**: `Saved <ItemCount> item(s) from ParseHubBot.`
+
+### Optional: Import Questions (Settings -> Import Questions)
+
+After adding the two `Text` actions in step 2, open `ⓘ -> Setup -> Import Questions -> Add New Question` and bind the two `Text` fields (`ServerURL` and `Token`). Sharing via iCloud Link will strip your personal values and prompt each recipient to paste theirs.
 
 ## 5. Share via iCloud Shortcut Link
 
 1. In the Shortcuts app, tap **Share** -> **Copy iCloud Link**.
 2. Send the iCloud Shortcut Link together with each guest's own **Shortcut token** (created in `/admin`).
-3. When a guest imports the link, iOS prompts for `Server URL` and `Bearer Token` via the Import Questions.
+3. When a guest imports the link, iOS prompts for `ServerURL` and `Token` via the Import Questions.

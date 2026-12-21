@@ -18,7 +18,7 @@ flowchart LR
 **Giới hạn & thông số mặc định trên server:**
 - **Rate limit:** `10` lần gửi job/phút theo từng token và `20` lần/phút theo IP; quá ngưỡng trả `429` kèm `Retry-After`.
 - **Giới hạn file & số lượng:** Tối đa `30` ảnh/video mỗi bài, tối đa `500 MB`/file, tổng spool tạm tối đa `2 GB`.
-- **Phân luồng lưu trên iOS:** File `<= 250 MB` (`save_target: "photos"`) tải bằng Bearer token và lưu thẳng vào **Ảnh (Photos)**; file `> 250 MB` (`save_target: "files"`) mở qua `?dl=<ticket>` trên Safari/Files để tránh tràn RAM ứng dụng Phím tắt.
+- **Phân luồng lưu trên iOS:** File `<= 250 MB` (`save_target: "photos"`) tải qua `ticket_download_path` (`?dl=<ticket>`) và lưu thẳng vào **Ảnh (Photos)** mà không cần gắn lại Header `Authorization`; file `> 250 MB` (`save_target: "files"`) mở qua `?dl=<ticket>` trên Safari/Files để tránh tràn RAM ứng dụng Phím tắt.
 - **Thời hạn & chuẩn hóa:** Kết quả + link tải có hiệu lực **10 phút**; bot tự giữ nguyên `JPEG/PNG/GIF` độ phân giải gốc, chuyển `HEIC/AVIF/WebP tĩnh` sang `JPEG` nền trắng, chuyển `WebP động` và video `VP9/không tương thích` sang `H.264/AAC MP4 (+faststart)` (giữ nguyên `H.264`/`HEVC` tương thích).
 
 ---
@@ -85,82 +85,84 @@ Script tự kiểm tra `GET /health` (`200`), từ chối token rỗng/sai (`401
 
 ## Bước 4: Dựng iOS Shortcut từng bước trên iPhone
 
-Do iOS 15+ chặn file `.shortcut` chưa ký, hãy dựng phím tắt **1 lần duy nhất** trong ứng dụng **Shortcuts / Phím tắt** trên iPhone (sau đó chia sẻ bằng iCloud Link).
+> **Cách nhanh (cài file `.shortcut` đã ký sẵn):**
+> - Trên máy tính, chạy `uv run python scripts/build_ios_shortcut.py --sign` (tạo `dist/ParseHubBot.shortcut` chuẩn `AEA1` qua HubSign, chỉ chứa placeholder), hoặc tải từ **GitHub Actions → `iOS Shortcut Build & Sign`** (hoặc tab **Releases**).
+> - Gửi `ParseHubBot.shortcut` sang iPhone (Saved Messages / iCloud Drive / Tệp) và chạm để thêm: iOS sẽ tự hỏi **`Server URL`** và **`Bearer Token`** qua Import Questions.
 
-### 4.1 Cấu hình Phím tắt & Câu hỏi khi nhập
-Mở chi tiết phím tắt (biểu tượng `ⓘ` hoặc mũi tên cạnh tên phím tắt):
-1. Bật **Show in Share Sheet / Hiển thị trong Bảng chia sẻ** → mục *Receives / Nhận*: chỉ giữ **`URLs`** và **`Text / Văn bản`**.
-2. Vào **Setup / Thiết lập → Import Questions / Câu hỏi khi nhập**, thêm 2 câu hỏi:
-   - **Câu hỏi 1 — `Server URL`**: Kiểu `Text`, ví dụ `https://<node>.<tailnet>.ts.net` (**không** có dấu `/` ở cuối).
-   - **Câu hỏi 2 — `Bearer Token`**: Kiểu `Text`, dán token đã tạo ở `/admin`.
+Nếu muốn tự ghép thủ công trong ứng dụng **Shortcuts / Phím tắt** trên iPhone, làm theo các bước dưới đây:
 
-### 4.2 Ghép 7 khối Action theo đúng thứ tự
+### 4.1 Bật Share Sheet & nhận Clipboard tự động
+Tạo **Phím tắt mới**, bấm nút **`ⓘ`** (hoặc mũi tên cạnh tên phím tắt) → bật **Show in Share Sheet / Hiển thị trong Bảng chia sẻ** → **Done / Xong**. Trên khối **`Receive ... from Share Sheet / Nhận ... từ Bảng chia sẻ`** vừa hiện ra ở đầu luồng:
+- Chạm danh sách loại đầu vào → chỉ giữ **`URLs`** và **`Text / Văn bản`**.
+- Chạm **`If there's no input: Continue / Nếu không có đầu vào: Tiếp tục`** → đổi thành **`Get Clipboard / Lấy bảng nhớ tạm`**.
+*(Nhờ vậy, biến **Shortcut Input / Đầu vào phím tắt** sẽ tự chứa link từ Share Sheet hoặc Clipboard mà không cần thêm khối `If/Otherwise` thủ công.)*
+
+### 4.2 Ghép các Action theo đúng thứ tự
 
 1. **Giữ tiến trình sống khi chạy từ Share Sheet:**
-   - Thêm action **Continue in Shortcuts App / Tiếp tục trong ứng dụng Phím tắt** ngay dòng đầu tiên (giúp không bị iOS tắt ngang do giới hạn RAM Share Sheet khi tải video/album lớn).
+   - Thêm **Continue in Shortcuts App / Tiếp tục trong ứng dụng Phím tắt** ngay dưới khối đầu vào (tránh bị iOS tắt ngang do giới hạn RAM Share Sheet khi tải video/album lớn).
 
-2. **Lấy link đầu vào (fallback sang Clipboard, không ghi đè Clipboard):**
-   - **If / Nếu** `Shortcut Input` `has any value / có bất kỳ giá trị nào`:
-     - **Set Variable / Đặt biến** `RawInput` = `Shortcut Input`
-   - **Otherwise / Nếu không**:
-     - **Get Clipboard / Lấy bảng nhớ tạm**
-     - **Set Variable / Đặt biến** `RawInput` = `Clipboard`
-   - **End If / Kết thúc Nếu**
+2. **Khai báo `ServerURL` và `Token`:**
+   - Thêm **Text / Văn bản**: nhập URL công khai của bạn (ví dụ `https://<node>.<tailnet>.ts.net`, **không** có dấu `/` ở cuối) → **Set Variable / Đặt biến** **`ServerURL`** = `Text`.
+   - Thêm **Text / Văn bản**: dán token đã tạo ở `/admin` → **Set Variable / Đặt biến** **`Token`** = `Text`.
 
 3. **Gửi job tải xuống (`POST /api/v1/jobs?wait=15`):**
+   - Thêm **URL**: ghép biến **`ServerURL`** + `/api/v1/jobs?wait=15` *(viết dính liền, không dấu cách)*.
    - Thêm **Get Contents of URL / Lấy nội dung của URL**:
-     - **URL:** `<Server URL>/api/v1/jobs?wait=15`
-     - **Method / Phương thức:** `POST`
-     - **Headers / Tiêu đề:**
-       - `Authorization`: `Bearer <Bearer Token>`
-       - `Content-Type`: `application/json`
-     - **Request Body / Phần thân yêu cầu:** `JSON` → thêm key `text` kiểu `Text` = `RawInput`
-   - **Set Variable / Đặt biến** `Job` = `Contents of URL`
+     - **URL:** biến **`URL`** vừa tạo ở trên.
+     - Chạm **`>`** mở rộng:
+       - **Method / Phương thức:** `POST`
+       - **Headers / Tiêu đề:** thêm `Authorization` = `Bearer ` + biến **`Token`** *(đúng 1 dấu cách sau `Bearer`)*.
+       - **Request Body / Nội dung yêu cầu:** `JSON` → thêm key `text` (kiểu `Text / Văn bản`) = **`Shortcut Input / Đầu vào phím tắt`**.
+   - Thêm **Get Dictionary from Input / Nhận từ điển từ đầu vào** (`Contents of URL`) → **Set Variable** **`Job`** = `Dictionary`.
 
-4. **Kiểm tra lỗi trả về ngay lập tức:**
-   - **Get Dictionary Value / Lấy giá trị từ điển** khóa `job_id` trong `Job` → **Set Variable** `JobId`
-   - **If / Nếu** `JobId` `does not have any value / không có giá trị nào`:
-     - **Get Dictionary Value** khóa `message` trong `Job`
-     - **Show Alert / Hiển thị cảnh báo** (Tiêu đề: `Tải thất bại`, Nội dung: `Dictionary Value`)
+4. **Tách `job_id`, `status` qua `Text` và kiểm tra lỗi trả về ngay:**
+   - **Get Dictionary Value / Lấy giá trị từ điển** khóa `job_id` trong **`Job`** → **Text / Văn bản** (`Dictionary Value`) → **Set Variable** **`JobId`** = `Text`.
+   - **Get Dictionary Value / Lấy giá trị từ điển** khóa `status` trong **`Job`** → **Text / Văn bản** (`Dictionary Value`) → **Set Variable** **`Status`** = `Text`.
+   - *(Đẩy qua `Text` trước khi đặt biến giúp `If` trên iOS luôn nhận đúng kiểu chuỗi, không bị lỗi trống chip điều kiện).*
+   - **If / Nếu** **`JobId`** **`does not have any value / không có bất kỳ giá trị nào`**:
+     - **Get Dictionary Value** khóa `message` trong **`Job`**
+     - **Show Alert / Hiển thị cảnh báo** (Tiêu đề: `Download Failed`, Nội dung: `Dictionary Value`)
      - **Stop This Shortcut / Dừng phím tắt này**
-   - **End If**
-   *(Mẹo: kiểm tra theo `job_id` giúp tránh lỗi ép kiểu boolean/text cho trường `ok` trong iOS Shortcuts).*
+   - **End If / Kết thúc nếu**
 
 5. **Vòng lặp chờ khi job đang `queued` / `running` (`202`):**
-   - **Get Dictionary Value** khóa `status` trong `Job` → **Set Variable** `Status`
    - **Repeat / Lặp lại** `20` lần:
-     - **If / Nếu** `Status` `is / là` `ready`: *(để trống)*
-     - **Otherwise / Nếu không**:
-       - **If / Nếu** `Status` `is / là` `failed`: *(để trống)*
-       - **Otherwise / Nếu không**:
+     - **If / Nếu** **`Status`** **`is not / không phải là`** `ready`:
+       - **If / Nếu** **`Status`** **`is not / không phải là`** `failed`:
          - **Wait / Đợi** `3` giây
-         - **Get Contents of URL**: `GET <Server URL>/api/v1/jobs/<JobId>` (Header `Authorization`: `Bearer <Bearer Token>`) → **Set Variable** `Job`
-         - **Get Dictionary Value** khóa `status` trong `Job` → **Set Variable** `Status`
+         - **URL**: ghép **`ServerURL`** + `/api/v1/jobs/` + **`JobId`**
+         - **Get Contents of URL**: chọn **`URL`** trên → chạm **`>`** đặt **Method** = `GET`, **Headers** thêm `Authorization` = `Bearer ` + **`Token`**
+         - **Get Dictionary from Input / Nhận từ điển từ đầu vào** (`Contents of URL`) → **Set Variable** **`Job`** = `Dictionary`
+         - **Get Dictionary Value** khóa `status` trong **`Job`** → **Text** (`Dictionary Value`) → **Set Variable** **`Status`** = `Text`
        - **End If**
      - **End If**
-   - **End Repeat**
-   - **If / Nếu** `Status` `is not / không phải là` `ready`:
-     - **Get Dictionary Value** khóa `message` trong `Job`
-     - **Show Alert** (`Tải thất bại`, `Dictionary Value`) → **Stop This Shortcut**
+   - **End Repeat / Kết thúc lặp lại**
+   - **If / Nếu** **`Status`** **`is not / không phải là`** `ready`:
+     - **Get Dictionary Value** khóa `message` trong **`Job`**
+     - **Show Alert** (`Download Failed`, `Dictionary Value`) → **Stop This Shortcut**
    - **End If**
 
-6. **Lưu từng ảnh/video (`Repeat with Each` qua `items`):**
-   - **Get Dictionary Value** khóa `items` trong `Job`
-   - **Repeat with Each / Lặp lại với từng mục** trong `Dictionary Value`:
-     - **Get Dictionary Value** khóa `save_target` trong `Repeat Item` → **Set Variable** `Target`
-     - **If / Nếu** `Target` `is / là` `photos`:
-       - **Get Dictionary Value** khóa `download_path` trong `Repeat Item` → **Set Variable** `DlPath`
-       - **Get Contents of URL**: `GET <Server URL><DlPath>` (Header `Authorization`: `Bearer <Bearer Token>`)
-       - **Save to Photo Album / Lưu vào Album ảnh** → Album `Recents / Gần đây`
-     - **Otherwise / Nếu không** (`files`, > 250 MB):
-       - **Get Dictionary Value** khóa `ticket_download_path` trong `Repeat Item` → **Set Variable** `TicketPath`
-       - **Open URLs / Mở URL**: `<Server URL><TicketPath>` *(Safari/Files sẽ tải bằng `?dl=` ticket ngắn hạn mà không lộ Bearer token trong URL)*
+6. **Đếm & lưu từng ảnh/video (`Repeat with Each` qua `Items`):**
+   - **Get Dictionary Value** khóa `items` trong **`Job`** → **Set Variable** **`Items`** = `Dictionary Value`.
+   - **Count / Đếm** **`Items / Mục`** trong **`Items`** → **Set Variable** **`ItemCount`** = `Count`.
+   - **Repeat with Each / Lặp lại với từng mục** trong **`Items`**:
+     - **Get Dictionary Value** khóa `save_target` trong **`Repeat Item / Mục lặp lại`** → **Text** (`Dictionary Value`) → **Set Variable** **`Target`** = `Text`.
+     - **Get Dictionary Value** khóa `ticket_download_path` trong **`Repeat Item / Mục lặp lại`** → **Text** (`Dictionary Value`) → **Set Variable** **`DlPath`** = `Text`.
+     - **URL**: ghép **`ServerURL`** + **`DlPath`** *(viết dính liền)*.
+     - **If / Nếu** **`Target`** **`is / là`** `photos`:
+       - **Get Contents of URL**: chọn **`URL`** trên *(GET mặc định, không cần Header `Authorization` vì đã có `?dl=<ticket>`)*
+       - **Save to Photo Album / Lưu vào Album ảnh** (`Contents of URL`) → Album **`Recents / Gần đây`**
+     - **Otherwise / Nếu không** (`files`, `> 250 MB`):
+       - **Open URLs / Mở URL**: chọn **`URL`** trên *(Safari/Files sẽ tải trực tiếp bằng `?dl=` ticket ngắn hạn)*
      - **End If**
-   - **End Repeat**
+   - **End Repeat / Kết thúc lặp lại**
 
 7. **Thông báo hoàn tất:**
-   - **Count / Đếm** `Items` trong `Job` → **Set Variable** `ItemCount`
    - **Show Notification / Hiển thị thông báo**: `Đã lưu <ItemCount> mục từ ParseHubBot.`
+
+### 4.3 (Tùy chọn) Thêm Câu hỏi khi nhập để chia sẻ cho bạn bè
+Sau khi dựng xong các khối trên: mở **`ⓘ` → Setup / Thiết lập → Import Questions / Câu hỏi khi nhập → Add New Question / Thêm câu hỏi mới**, lần lượt chọn nội dung của 2 khối **Text** ở bước 2 (`ServerURL` và `Token`). Khi bạn chia sẻ iCloud Link, iOS sẽ tự xóa giá trị riêng của bạn và hỏi người nhận điền thông tin của họ.
 
 ---
 
@@ -169,7 +171,7 @@ Mở chi tiết phím tắt (biểu tượng `ⓘ` hoặc mũi tên cạnh tên 
 - **Từ app mạng xã hội (TikTok, Xiaohongshu, Douyin, Instagram, X, Facebook, YouTube…):** Bấm **Share / Chia sẻ** → chọn tên phím tắt của bạn trong Share Sheet → iOS tự nhảy sang Shortcuts, tải và lưu vào **Ảnh**.
 - **Từ Widget / Action Button / Back Tap:** Copy link video/ảnh rồi bấm phím tắt, shortcut tự lấy link từ Clipboard mà không làm mất nội dung Clipboard.
 - **Lần chạy đầu tiên:** Bấm **Always Allow / Luôn cho phép** khi iOS hỏi quyền gửi dữ liệu tới domain `.ts.net` và quyền thêm ảnh vào **Photos**.
-- **Chia sẻ cho bạn bè:** Vào phím tắt → **Share / Chia sẻ → Copy iCloud Link**. Tạo một token riêng cho bạn bè trong `/admin`, gửi link iCloud kèm `Server URL` và token đó — khi họ bấm **Add Shortcut**, iOS sẽ hiện 2 ô Import Questions để dán vào dùng ngay.
+- **Chia sẻ cho bạn bè:** Vào phím tắt → **Share / Chia sẻ → Copy iCloud Link**. Tạo một token riêng cho bạn bè trong `/admin`, gửi link iCloud kèm `ServerURL` và token đó — khi họ bấm **Add Shortcut**, iOS sẽ hiện 2 ô Import Questions (`ServerURL` và `Token`) để dán vào dùng ngay.
 
 ---
 

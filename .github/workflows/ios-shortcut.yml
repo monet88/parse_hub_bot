@@ -1,0 +1,62 @@
+name: iOS Shortcut Build & Sign
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      shortcut_name:
+        description: "Shortcut filename stem (default: ParseHubBot)"
+        required: false
+        default: "ParseHubBot"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-sign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and Sign ParseHubBot Shortcut
+        env:
+          INPUT_NAME: ${{ inputs.shortcut_name }}
+          ROUTINEHUB_API_KEY: ${{ secrets.ROUTINEHUB_API_KEY }}
+        run: |
+          SHORTCUT_NAME="${INPUT_NAME:-ParseHubBot}"
+          if [[ ! "${SHORTCUT_NAME}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+            echo "Invalid shortcut_name: ${SHORTCUT_NAME}" >&2
+            exit 1
+          fi
+          python scripts/build_ios_shortcut.py \
+            --name "${SHORTCUT_NAME}" \
+            --xml-out "dist/${SHORTCUT_NAME}.xml" \
+            --sign \
+            --out "dist/${SHORTCUT_NAME}.shortcut"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parsehubbot-ios-shortcut
+          path: dist/
+          retention-days: 30
+
+      - name: Upload to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          INPUT_NAME: ${{ inputs.shortcut_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHORTCUT_NAME="${INPUT_NAME:-ParseHubBot}"
+          gh release upload "${GITHUB_REF_NAME}" \
+            "dist/${SHORTCUT_NAME}.shortcut" \
+            "dist/${SHORTCUT_NAME}.xml" \
+            --clobber

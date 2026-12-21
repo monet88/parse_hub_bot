@@ -285,3 +285,19 @@ fe2d26a257d6: Not set
 fed0d2f0cea0: Add an "Original Link" option in the result list of inline mode; when
   selected, only the link itself is sent.
 ff7e330bebf8: Individual configuration within topic
+1a2d49becdfb: No panel-managed tokens created yet.
+27c48f3464f3: Create Token
+2d7359e2cec6: No Shortcut tokens configured; the Shortcut API will reject all requests.
+5aa50d416842: Environment SHORTCUT_API_TOKENS (read-only, cannot be deleted here)
+6856ca355934: 'Token name already exists: {token_name}'
+83cf21715bf9: No token name received
+8c3a6e8b1bde: Token name cannot exceed {SHORTCUT_MAX_TOKEN_NAME_LENGTH} characters
+8dc83973e530: Shortcut Tokens
+8e462a5719ee: Send a token name (e.g. iPhone, Guest-Alice). The secret will be sent once in a separate message.
+ac8e880928d8: Token name cannot contain newlines, pipes, or control characters
+b44ea7f8be48: 'Created Shortcut token: {token_name}'
+c43396d21b33: Copy and save it now — this secret will only be shown once.
+c52aa7aa949f: Created token {info.name}; secret sent separately
+d7ec2d3fea47: Name
+dc51ec647a02: Changes take effect immediately without restart; token secrets are shown only once upon creation.
+eef8256757c2: Create Shortcut Token

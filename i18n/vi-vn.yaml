@@ -288,3 +288,19 @@ fe2d26a257d6: Chưa được thiết lập
 fed0d2f0cea0: Danh sách kết quả ở chế độ nội tuyến thêm tùy chọn “Liên kết gốc”, chọn
   sẽ chỉ gửi liên kết.
 ff7e330bebf8: Cấu hình cá nhân trong chủ đề
+1a2d49becdfb: Chưa tạo token nào qua bảng quản trị.
+27c48f3464f3: Tạo token
+2d7359e2cec6: Chưa cấu hình Shortcut token nào; API Shortcut sẽ từ chối mọi yêu cầu.
+5aa50d416842: Biến môi trường SHORTCUT_API_TOKENS (chỉ đọc, không thể xóa tại đây)
+6856ca355934: 'Tên token đã tồn tại: {token_name}'
+83cf21715bf9: Chưa nhận được tên token
+8c3a6e8b1bde: Tên token không được vượt quá {SHORTCUT_MAX_TOKEN_NAME_LENGTH} ký tự
+8dc83973e530: Shortcut Tokens
+8e462a5719ee: Gửi tên token (ví dụ iPhone, Guest-Alice); khóa bí mật sẽ chỉ được gửi một lần trong tin nhắn riêng.
+ac8e880928d8: Tên token không được chứa ký tự xuống dòng, dấu | hoặc ký tự điều khiển
+b44ea7f8be48: 'Đã tạo Shortcut token: {token_name}'
+c43396d21b33: Hãy sao chép và lưu lại ngay — khóa bí mật này chỉ hiển thị một lần duy nhất.
+c52aa7aa949f: Đã tạo token {info.name}, khóa bí mật đã được gửi riêng
+d7ec2d3fea47: Tên
+dc51ec647a02: Có hiệu lực ngay không cần khởi động lại; khóa bí mật chỉ hiển thị một lần khi tạo.
+eef8256757c2: Tạo Shortcut Token

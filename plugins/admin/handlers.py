@@ -15,13 +15,16 @@ from yaml import safe_dump
 from core import PlatformConfigError, PlatformsConfig, bs, pl_cfg
 from core.access import AccessConfigError, add_allowed_users, reload_access_config, remove_allowed_users
 from core.platform_config import MaskedSecretStr, Platform, url_str
+from core.shortcut_tokens import ShortcutTokenDuplicateError, ShortcutTokenError, shortcut_token_store
 from db import get_session
 from i18n import t_
-from plugins.admin.inputs import InputError, parse_cookies, parse_proxies, parse_user_ids
+from plugins.admin.inputs import InputError, parse_cookies, parse_proxies, parse_shortcut_token_name, parse_user_ids
 from plugins.admin.render import (
     COOKIES,
     GLOBAL,
     HOME,
+    SHORTCUT_TOKEN_LIST,
+    SHORTCUT_TOKENS,
     USER_LIST,
     USERS,
     Selection,
@@ -168,7 +171,9 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 pid, key = args[0], args[1]
                 page = pid
                 selected = _selection(chat_id, cq.message.id, pid).get(key, set())
-                if pid == USERS and key == USER_LIST:
+                if pid == SHORTCUT_TOKENS and key == SHORTCUT_TOKEN_LIST:
+                    await shortcut_token_store.revoke(selected)
+                elif pid == USERS and key == USER_LIST:
                     await remove_allowed_users(int(v) for v in selected)
                 else:
 
@@ -192,6 +197,7 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
             case "reload":
                 await platform_config_service.reload()
                 await reload_access_config()
+                await shortcut_token_store.reload()
             case "test":
                 await _answer_proxy_test(cq, _t, args[0], args[1], int(args[2]))
                 return
@@ -205,7 +211,7 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 await _export_config(cli, cq.message)
                 await cq.answer()
                 return
-            case "addp" | "addc" | "repc" | "testc" | "testsel" | "import" | "addu":
+            case "addp" | "addc" | "repc" | "testc" | "testsel" | "import" | "addu" | "addst":
                 await _send_prompt(cli, cq, _t, act, args)
                 await cq.answer()
                 return
@@ -226,7 +232,7 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
             case _:
                 await cq.answer()
                 return
-    except (InputError, PlatformConfigError, AccessConfigError) as e:
+    except (InputError, PlatformConfigError, AccessConfigError, ShortcutTokenError) as e:
         await cq.answer(redact_error(e)[:200], show_alert=True)
         return
 
@@ -296,6 +302,17 @@ async def _send_prompt(cli: Client, cq: CallbackQuery, _t: PreLocaleSelector, ac
             ]
         )
         await _prompt(cli, _t, PendingInput("users", USERS, _chat_id(cq.message), cq.message.id, prompt))
+        return
+    if act == "addst":
+        prompt = "\n\n".join(
+            [
+                format_label(_t("创建快捷指令令牌")),
+                _t("发送令牌名称（例如 iPhone、Guest-Alice），创建后密钥仅在单独消息中发送一次"),
+            ]
+        )
+        await _prompt(
+            cli, _t, PendingInput("shortcut_token", SHORTCUT_TOKENS, _chat_id(cq.message), cq.message.id, prompt)
+        )
         return
     pid = args[0]
     name = _t("全局默认") if pid == GLOBAL else platform_name(pid)
@@ -400,6 +417,7 @@ async def _handle_input(cli: Client, msg: Message) -> None:
     _t = await _get_t(msg.from_user.id)
 
     notice = error = test_url = None
+    created_token: tuple[str, str] | None = None
     try:
         if pending.kind == "users":
             notice = await _apply_users_input(_t, msg)
@@ -407,9 +425,17 @@ async def _handle_input(cli: Client, msg: Message) -> None:
             raw = await _read_input(_t, msg)
             if pending.kind == "cookie_test":
                 test_url = _parse_test_url(_t, pending.pid, raw)
+            elif pending.kind == "shortcut_token":
+                token_name = parse_shortcut_token_name(_t, raw)
+                try:
+                    info, secret = await shortcut_token_store.create(token_name)
+                except ShortcutTokenDuplicateError as e:
+                    raise InputError(_t(f"令牌名称已存在: {token_name}")) from e
+                created_token = (info.name, secret)
+                notice = f"✅ {_t(f'已创建令牌 {info.name}，密钥已单独发送')}"
             else:
                 notice = await _apply_input(_t, pending, raw)
-    except (InputError, PlatformConfigError, AccessConfigError) as e:
+    except (InputError, PlatformConfigError, AccessConfigError, ShortcutTokenError) as e:
         error = redact_error(e, pending.test_cookies or ())[:1000]
     finally:
         for message_id in (msg.id, prompt_msg_id):
@@ -420,6 +446,19 @@ async def _handle_input(cli: Client, msg: Message) -> None:
     if error is not None:
         await _prompt(cli, _t, pending, error)
         return
+
+    if created_token is not None:
+        token_name, secret = created_token
+        await cli.send_message(
+            chat_id,
+            "\n\n".join(
+                [
+                    f"🔑 {_t(f'已创建快捷指令令牌：{token_name}')}",
+                    f"`{secret}`",
+                    _t("请立即复制保存，此密钥仅显示这一次。"),
+                ]
+            ),
+        )
 
     if test_url and pending.test_cookies:
         cookie_health.set_testing(pending.test_cookies, True)

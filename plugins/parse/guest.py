@@ -293,7 +293,7 @@ async def _to_guest_rich(
 ) -> InlineQueryResultArticle:
     """下载完成 → 本地文件富文本消息: 媒体块在上(幻灯片), caption 块在下"""
     return _guest_article(
-        await build_rich_media_blocks(pr, video_cover=True),
+        await build_rich_media_blocks(pr, video_cover=config.video_cover),
         pr.parse_result.title,
         pr.parse_result.content,
         pr.parse_result.raw_url,

@@ -155,28 +155,62 @@ Sắp xếp theo **tác động thực đo lớn nhất → thấp nhất**:
 
 ## 5. Những điều chưa kiểm chứng / rủi ro còn lại
 
-- **Chưa đo `messages.SendMedia` + `video_cover` curl thực tế vào chat:** để tránh spam tin nhắn vào chat thật, đợt đo chỉ chạy `Client.save_file()` (đo thuần tốc độ đẩy chunk lên DC5), chưa đo thời gian Telegram curl `thumb_url` hay thời gian server đóng gói tin nhắn sau khi nhận đủ part.
-- **Chưa đo tốc độ chiều tải xuống trên app Telegram của người dùng** (iOS/Desktop) và chưa đo YouTube (không có URL YouTube trong `bot.log` gần nhất).
-- **Biến động mạng theo thời điểm:** Kết quả Douyin (`0.71` vs `7.15 MiB/s` trên cùng video) cho thấy chất lượng edge CDN quốc tế biến động rất mạnh theo từng phiên TCP.
-- **Rủi ro khi đổi `facebook_video.py` sang in-process `yt_dlp.YoutubeDL`:** Mất khả năng `killpg`/`taskkill` cưỡng bức cả cây tiến trình như subprocess hiện tại trong ADR-0004 (thread Python không kill cưỡng bức được khi kẹt socket); cần cân nhắc giữa **in-process** (nhanh nhất, `-66%`) với **subprocess + `--load-info-json` + `-N 6`** (an toàn cancel tuyệt đối theo ADR-0004, giảm `32–47%`).
-- **Rủi ro với multi-session upload:** Không nên tăng quá `4` session / `2` worker mỗi session cho bot đơn lẻ vì thực đo `6×2` chậm hơn `4×2` trên file 10–23 MiB và tăng nguy cơ `transport error -429` hoặc `FLOOD_WAIT`; cần giữ cơ chế backoff và đóng session khi idle/shutdown.
+- **Chưa đo tốc độ chiều tải xuống trên app Telegram của người dùng** (iOS/Desktop) và không tối ưu/đo YouTube theo phạm vi sử dụng thực tế.
+- **Biến động mạng theo thời điểm & phiên TCP mới:** chất lượng edge CDN quốc tế (Douyin `0.71` vs `12.39 MiB/s`, Facebook 2K `5.50` vs `12.68 MiB/s`) và tốc độ upload trên phiên TCP vừa khởi tạo (`fb_reel_1` phiên đầu `2.2 MiB/s` trước khi ổn định `11–21.7 MiB/s`) biến động rõ theo khung giờ.
+- **Tương thích codec AV1 trên Facebook:** với `format_sort=["res", "vcodec:h264"]`, Facebook chọn luồng nét nhất (`1080p`/`1440p` AV1 khi có). Telegram phát AV1 trực tiếp, nhưng Apple Photos trên iPhone 14 trở xuống có thể kén AV1 khi lưu qua iOS Shortcut.
+- **Mặc định `video_cover=False`:** `repo/settings/schema.py` và `plugins/parse/guest.py` đã đặt mặc định `video_cover=False` để bỏ vòng `UploadMedia(InputMediaPhotoExternal)` tuần tự (`1.46–3.43 s`/video); người dùng vẫn có thể bật lại từng chat qua `/settings`.
+- **Rủi ro với multi-session upload:** giữ cố định `4` session × `2` worker cho file `> 30 MiB` (tránh `6×2` gây chậm hơn và nguy cơ `-429`/`FLOOD_WAIT`), tự đóng session sau `300 s` idle và khi shutdown.
 
 ---
 
-## 6. Kết quả đo đối chứng sau khi triển khai
+## 6. Kết quả đo đối chứng sau khi triển khai (`commit 3a969ee`)
 
-Đo lại ngay trong container mới (`parse_hub_bot:local`, đã gắn `tmpfs 4.0G` tại `/app/downloads`) trên đúng 6 URL mẫu ở mục 2.1 và cùng kích thước file đầu ra:
+Đo lại trực tiếp trong container mới (`parse_hub_bot:local`, `tmpfs 8.0G` tại `/app/downloads`, `format_sort=["res", "vcodec:h264"]`, `BIG_POOL_THRESHOLD = 30 MiB`) trên đúng 6 URL mẫu ở mục 2.1.
 
-| Mẫu (kích thước) | Trước tối ưu (Baseline) | Sau tối ưu (Code mới) | Tỷ lệ cải thiện |
-| --- | --- | --- | --- |
-| Facebook Reel (`10.60 MiB`) | `parse 7.72 s` + `dl 4.15 s` (`2.56 MiB/s`) + `upload 0.73 s` → **`13.76 s`** | `parse 3.00 s` + **`dl 0.72 s` (`14.81 MiB/s`)** + `upload 0.92 s` → **`5.19 s`** | **Tổng `2.65x`** (download **`5.80x`**) |
-| Facebook Video (`22.94 MiB`) | `parse 4.14 s` + `dl 6.30 s` (`3.64 MiB/s`) + `upload 1.30 s` → **`12.29 s`** | `parse 2.80 s` + **`dl 1.35 s` (`16.94 MiB/s`)** + `upload 1.36 s` → **`5.94 s`** | **Tổng `2.07x`** (download **`4.65x`**) |
-| Douyin (`17.18 MiB`) | `dl 21.34 s` (`0.81 MiB/s`) → **`~29.2 s`** | **`dl 1.94 s` (`8.86 MiB/s`)** + `upload 1.02 s` → **`9.86 s`** | **Tổng `~3.0x`** (download **`11.0x`**) |
-| Instagram (`13.58 MiB`) | `parse 5.70 s` + `dl 2.36 s` (`5.76 MiB/s`) → **`~10.1 s`** | `parse 4.57 s` + **`dl 1.06 s` (`12.79 MiB/s`)** + `upload 0.84 s` → **`7.53 s`** | **Tổng `~1.34x`** (download **`2.22x`**) |
-| Threads (`5 files, 6.16 MiB`) | `parse 2.67 s` + `dl 1.09 s` (`5.64 MiB/s`) + `process 0.14 s` → **`5.04 s`** *(chưa upload)* | `parse 1.88 s` + **`dl 0.42 s` (`14.67 MiB/s`)** + `process 0.07 s` → **`3.46 s`** *(chưa upload)* | **Tổng `1.46x`** (download **`2.60x`**) |
-| TikTok (`1.61 MiB`) | `upload 0.277 s` (`5.79 MiB/s`), tổng `2.51 s` | **`upload 0.142 s` (`11.28 MiB/s`)**, tổng `2.45 s` | Upload **`1.95x`** |
-| `synth_8MiB` (`<= 10 MiB` upload) | `1.172–1.867 s` (`4.28–6.82 MiB/s`) | **`0.382–0.492 s` (`16.27–20.94 MiB/s`)** | Upload **`2.4–4.9x`** |
-| `extra_probe_s` (`resolve_media_info`) | `0.014–0.119 s` | **`0.000 s`** | Loại bỏ 100% |
+### 6.1. Pipeline + Upload DC5 thuần (`fast_save_file`, không gửi tin nhắn vào chat)
+
+| Mẫu (chất lượng đầu ra) | Kích thước | Trước tối ưu (Baseline) | Sau tối ưu (`3a969ee`) | Cải thiện |
+| --- | ---: | --- | --- | --- |
+| Facebook Reel (`1080×1920`, `av1`) | `16.08 MiB` *(trước tụt 720p `10.60 MiB`)* | `parse 7.72 s` + `dl 4.15 s` (`2.56 MiB/s`) + `up 0.73 s` → **`13.76 s`** | `resolve 0.52 s` + `parse 6.62 s` + **`dl 1.18 s` (`13.65 MiB/s`)** + `proc 0.09 s` + **`up 1.02 s` (`15.72 MiB/s`)** → **`9.43 s`** | Download **`5.3x`** băng thông, lên đủ **1080p** |
+| Facebook Video (`1440×2560`, `av1`) | `28.73 MiB` *(trước tụt 1080p `22.94 MiB`)* | `parse 4.14 s` + `dl 6.30 s` (`3.64 MiB/s`) + `up 1.30 s` → **`12.29 s`** | `resolve 0.37 s` + `parse 2.73 s` + **`dl 5.23 s` (`5.50 MiB/s`)** + `proc 0.06 s` + **`up 1.61 s` (`17.88 MiB/s`)** → **`9.99 s`** | Tổng **`1.23x`** dù tăng lên **2K** (+25% dung lượng) |
+| Douyin (`1024×576`, `h264`) | `13.47 MiB` | `dl 21.34 s` (`0.81 MiB/s`) → **`~29.2 s`** | `resolve 2.50 s` + `parse 3.83 s` + **`dl 1.33 s` (`10.16 MiB/s`)** + `proc 0.09 s` + **`up 0.69 s` (`19.54 MiB/s`)** → **`8.43 s`** | Tổng **`3.46x`** (download **`12.5x`** băng thông) |
+| Instagram (`720×1280` gốc, `h264`) | `13.58 MiB` | `parse 5.70 s` + `dl 2.36 s` (`5.76 MiB/s`) → **`~10.1 s`** | `resolve 0.99 s` + `parse 4.52 s` + **`dl 1.14 s` (`11.90 MiB/s`)** + `proc 0.08 s` + **`up 0.65 s` (`20.79 MiB/s`)** → **`7.38 s`** | Tổng **`1.37x`** (download **`2.07x`**) |
+| Threads (album 5 ảnh `1214×2160`) | `6.16 MiB` | `parse 2.67 s` + `dl 1.09 s` (`5.64 MiB/s`) + `proc 0.14 s` → **`5.04 s`** *(chưa upload)* | `resolve 0.99 s` + `parse 1.95 s` + **`dl 0.36 s` (`17.30 MiB/s`)** + `proc 0.08 s` + **`up song song 0.29 s` (`21.51 MiB/s`)** → **`3.66 s`** *(đã gồm upload)* | Download **`3.07x`**, xong toàn bộ album trong `3.66 s` |
+| TikTok (`1080×1920`, `hevc`) | `1.61 MiB` | `up 0.277 s` (`5.79 MiB/s`), tổng `2.51 s` | **`up 0.110 s` (`14.60 MiB/s`)**, tổng **`2.43 s`** | Upload **`2.52x`** |
+| `synth_8MiB` (`<= 10 MiB`, 4 workers) | `8.00 MiB` | `1.172–1.867 s` (`4.28–6.82 MiB/s`) | **`0.369 s` (`21.66 MiB/s`)** | Upload **`3.2–5.1x`** |
+| `synth_50MiB` (`> 30 MiB`, pool `4×2`) | `50.00 MiB` | ~`3.0 s` | **`2.630 s` (`19.01 MiB/s`)** | Bão hòa đường truyền (~160–175 Mbps) |
+| `synth_80MiB` (`> 30 MiB`, pool `4×2`) | `80.00 MiB` | ~`4.8 s` | **`4.159 s` (`19.24 MiB/s`)** | Upload `80 MiB` trong `4.16 s` |
+| `extra_probe_s` (`resolve_media_info`) | — | `0.014–0.119 s` | **`0.000 s`** trên cả 6/6 nền tảng | Loại bỏ 100% |
+
+### 6.2. Đo end-to-end thật vào chat Telegram (`messages.SendMedia` / `messages.SendMultiMedia`): `video_cover=True` vs `video_cover=False`
+
+Gửi trực tiếp vào chat admin qua luồng `build_input_media` → `send_video` / `fast_send_media_group` (không mẫu nào kích hoạt `cover_fallback`):
+
+#### Đợt A — Khi bật `video_cover=True` (mặc định cũ)
+
+| Mẫu | Kích thước (`stream`) | Resolve + Parse | Download (`MiB/s`) | Process | `save_file` | `UploadMedia(cover)` + `SendMedia` RPC | Tổng gửi (`send_total`) | Tổng E2E |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Facebook Reel | `16.08 MiB` (`av1, 1080×1920`) | `0.80 + 7.00 s` | `1.32 s` (`12.22`) | `0.07 s` | `7.29 s` *(phiên TCP đầu)* | `2.72 s` | `10.01 s` | `19.25 s` |
+| Facebook Video | `28.73 MiB` (`av1, 1440×2560`) | `0.39 + 2.83 s` | `2.27 s` (`12.68`) | `0.06 s` | `4.91 s` | `1.46 s` | `6.37 s` | `11.96 s` |
+| TikTok | `1.61 MiB` (`hevc, 1080×1920`) | `0.03 + 0.95 s` | `1.21 s` (`1.33`) | `0.06 s` | `0.22 s` | `2.10 s` | `2.32 s` | `4.63 s` |
+| Douyin | `13.47 MiB` (`h264, 1024×576`) | `2.19 + 5.49 s` | `1.09 s` (`12.39`) | `0.07 s` | `1.23 s` | `3.43 s` | `4.66 s` | `13.56 s` |
+| Instagram | `13.58 MiB` (`h264, 720×1280`) | `1.13 + 4.61 s` | `1.23 s` (`11.05`) | `0.08 s` | `0.94 s` | `2.13 s` | `3.07 s` | `10.19 s` |
+| Threads (5 file) | `6.16 MiB` (`mjpeg, 1214×2160`) | `1.01 + 1.89 s` | `0.31 s` (`19.87`) | `0.07 s` | `0.37 s` *(max song song)* | `2.48 s` (`SendMultiMedia`) | `2.85 s` | `6.18 s` |
+
+#### Đợt B — Khi đổi mặc định `video_cover=False` (cấu hình hiện tại)
+
+| Mẫu | Kích thước (`stream`) | Resolve + Parse | Download (`MiB/s`) | Process | `save_file` (`MiB/s`) | `SendMedia` RPC (so với Đợt A) | Tổng gửi (`send_total`) | Tổng E2E |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Facebook Reel | `16.08 MiB` (`av1, 1080×1920`) | `0.51 + 6.33 s` | `1.34 s` (`12.04`) | `0.09 s` | `1.20 s` (`13.38`) | **`0.144 s`** *(giảm `18.9x`)* | **`1.35 s`** | **`9.71 s`** |
+| Facebook Video | `28.73 MiB` (`av1, 1440×2560`) | `0.34 + 2.44 s` | `2.93 s` (`9.80`) | `0.06 s` | `1.48 s` (`19.39`) | **`0.163 s`** *(giảm `8.9x`)* | **`1.65 s`** | **`7.47 s`** |
+| TikTok | `1.61 MiB` (`hevc, 1080×1920`) | `0.03 + 1.04 s` | `1.26 s` (`1.28`) | `0.05 s` | `0.12 s` (`13.53`) | **`0.493 s`** *(giảm `4.3x`)* | **`0.61 s`** | **`3.04 s`** |
+| Douyin | `17.18 MiB` (`h264, 1280×720`) | `2.18 + 2.98 s` | `3.05 s` (`5.63`) | `0.10 s` | `0.90 s` (`19.20`) | **`0.095 s`** *(giảm `36.1x`)* | **`0.99 s`** | **`9.38 s`** |
+| Instagram | `13.58 MiB` (`h264, 720×1280`) | `1.38 + 5.93 s` | `1.13 s` (`12.03`) | `0.08 s` | `0.70 s` (`19.37`) | **`0.106 s`** *(giảm `20.1x`)* | **`0.81 s`** | **`9.39 s`** |
+| Threads (5 file) | `6.16 MiB` (`mjpeg, 1214×2160`) | `1.54 + 2.34 s` | `0.29 s` (`21.31`) | `0.07 s` | `0.54 s` *(max song song)* | **`0.835 s`** (`SendMultiMedia`) | **`1.38 s`** | **`5.68 s`** |
+
+Kết luận từ đối chứng thật:
+- Tắt mặc định `video_cover=False` loại bỏ hoàn toàn bước Telegram server curl ảnh bìa từ CDN ngoài, kéo `SendMedia` RPC xuống **`0.095–0.163 s`** trên Facebook/Douyin/Instagram (giảm **`9x–36x`**, tiết kiệm trực tiếp **`1.3–3.3 s`** mỗi video).
+- Tổng thời gian gửi thật vào chat (`save_file` + `messages.SendMedia`) hiện chỉ còn **`0.61–1.65 s`** cho video `1.6–28.7 MiB` (bản Facebook 2K `28.73 MiB` xong trọn gói E2E trong **`7.47 s`**).
 
 ---
 

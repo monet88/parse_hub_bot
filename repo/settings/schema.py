@@ -91,7 +91,7 @@ class SettingsConfig(BaseModel):
         bool,
         Field(description="启用视频封面"),
         ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
-    ] = True
+    ] = False
 
     reply_msg: Annotated[
         bool,

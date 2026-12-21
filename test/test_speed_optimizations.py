@@ -12,6 +12,7 @@ from parsehub.utils import downloader as ph_downloader
 from parsehub.utils.media_info import MediaInfo
 from pyrogram import raw, types
 
+from repo.settings.schema import SettingsConfig
 from services.media import ProcessedMedia, process_media_files, resolve_media_info
 from services.pipeline import ParsePipeline, PipelineProgressCallback
 from utils.fast_upload import (
@@ -760,3 +761,4 @@ def test_pipeline_cleans_output_dir_on_post_download_cancel_and_preserves_inner_
         assert "upstream CDN read timed out" in str(rep.errors[0][1])
 
     asyncio.run(inner_timeout_scenario())
+    assert SettingsConfig().video_cover is False

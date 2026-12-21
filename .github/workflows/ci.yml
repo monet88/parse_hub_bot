@@ -30,6 +30,13 @@ jobs:
       - name: Sync environment
         run: uv sync --frozen
 
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+          ffprobe -version
+
       - name: Ruff
         run: uv run ruff check .
 

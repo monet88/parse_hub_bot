@@ -17,6 +17,11 @@ import pillow_heif
 from parsehub.types import AnyMediaFile, LivePhotoFile, MusicFile, VideoFile
 from PIL import Image, ImageOps, ImageSequence
 
+from log import logger
+from utils.redaction import redact_secrets
+
+logger = logger.bind(name="GalleryMedia")
+
 pillow_heif.register_heif_opener()
 
 _PASSTHROUGH_FORMATS: dict[str, tuple[str, str]] = {
@@ -42,6 +47,12 @@ _FFMPEG_JPEG_VF = (
 def _safe_unlink(path: Path) -> None:
     with suppress(OSError):
         path.unlink(missing_ok=True)
+
+
+async def _rmtree_shielded(path: Path) -> None:
+    rm_task = asyncio.create_task(asyncio.to_thread(shutil.rmtree, path, ignore_errors=True))
+    rm_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+    await asyncio.shield(rm_task)
 
 
 class GalleryMediaError(RuntimeError):
@@ -155,7 +166,7 @@ class GalleryMediaNormalizer:
     async def normalize_video(self, file_path: Path, *, index: int = 0) -> NormalizedGalleryItem:
         src = Path(file_path)
         if not src.exists():
-            raise GalleryMediaError(f"Video file not found: {src}")
+            raise GalleryMediaError(f"Video file not found: {src.name}")
 
         probe = await self._probe_media(src)
         streams: list[dict[str, Any]] = probe.get("streams", [])
@@ -236,7 +247,8 @@ class GalleryMediaNormalizer:
             return self._build_item(dest, kind="video", content_type="video/mp4")
         except OSError as exc:
             _safe_unlink(tmp)
-            raise GalleryMediaError(f"Failed to finalize normalized video for {src.name}: {exc}") from exc
+            logger.warning(f"Failed to finalize normalized video for {src.name}: {redact_secrets(exc)}")
+            raise GalleryMediaError(f"Failed to finalize normalized video for {src.name}") from exc
         except BaseException:
             _safe_unlink(tmp)
             raise
@@ -329,7 +341,7 @@ class GalleryMediaNormalizer:
     async def normalize_image(self, file_path: Path, *, index: int = 0) -> NormalizedGalleryItem:
         src = Path(file_path)
         if not src.exists():
-            raise GalleryMediaError(f"Image file not found: {src}")
+            raise GalleryMediaError(f"Image file not found: {src.name}")
 
         try:
             fmt, is_animated = await asyncio.to_thread(self._inspect_image_sync, src)
@@ -348,7 +360,8 @@ class GalleryMediaNormalizer:
                 await asyncio.to_thread(self._atomic_copy_sync, src, dest, index=index)
                 return self._build_item(dest, kind="image", content_type=content_type)
             except OSError as exc:
-                raise GalleryMediaError(f"Failed to copy image {src.name}: {exc}") from exc
+                logger.warning(f"Failed to copy image {src.name}: {redact_secrets(exc)}")
+                raise GalleryMediaError(f"Failed to copy image {src.name}") from exc
 
         dest = self._output_path(index, ".jpg")
         try:
@@ -381,7 +394,8 @@ class GalleryMediaNormalizer:
             return self._build_item(dest, kind="video", content_type="video/mp4")
         except OSError as exc:
             _safe_unlink(tmp)
-            raise GalleryMediaError(f"Failed to finalize animated WebP {src.name}: {exc}") from exc
+            logger.warning(f"Failed to finalize animated WebP {src.name}: {redact_secrets(exc)}")
+            raise GalleryMediaError(f"Failed to finalize animated WebP {src.name}") from exc
         except BaseException:
             _safe_unlink(tmp)
             raise
@@ -391,11 +405,20 @@ class GalleryMediaNormalizer:
                 try:
                     await asyncio.shield(extract_task)
                 except asyncio.CancelledError:
-                    extract_task.add_done_callback(lambda _t: shutil.rmtree(frames_dir, ignore_errors=True))
+                    def _cleanup_on_done(_t: asyncio.Task[Path]) -> None:
+                        try:
+                            loop = asyncio.get_running_loop()
+                        except RuntimeError:
+                            shutil.rmtree(frames_dir, ignore_errors=True)
+                            return
+                        rm = loop.create_task(asyncio.to_thread(shutil.rmtree, frames_dir, ignore_errors=True))
+                        rm.add_done_callback(lambda d: None if d.cancelled() else d.exception())
+
+                    extract_task.add_done_callback(_cleanup_on_done)
                     raise
                 except Exception:
                     pass
-            shutil.rmtree(frames_dir, ignore_errors=True)
+            await _rmtree_shielded(frames_dir)
 
     @staticmethod
     def _build_h264_mp4_cmd(input_args: list[str], output: Path) -> list[str]:
@@ -442,7 +465,8 @@ class GalleryMediaNormalizer:
         except Image.DecompressionBombError as exc:
             raise GalleryMediaError(f"Image exceeds safe pixel limit: {src.name}") from exc
         except (OSError, SyntaxError, ValueError) as exc:
-            raise GalleryMediaError(f"Failed to decode animated WebP {src.name}: {exc}") from exc
+            logger.warning(f"Failed to decode animated WebP {src.name}: {redact_secrets(exc)}")
+            raise GalleryMediaError(f"Failed to decode animated WebP {src.name}") from exc
         if last_name is None:
             raise GalleryMediaError(f"No frames extracted from animated WebP {src.name}")
         lines.append(f"file '{last_name}'")
@@ -477,7 +501,8 @@ class GalleryMediaNormalizer:
             return self._build_item(dest, kind="image", content_type="image/jpeg")
         except OSError as exc:
             _safe_unlink(tmp)
-            raise GalleryMediaError(f"Failed to finalize JPEG output for {src.name}: {exc}") from exc
+            logger.warning(f"Failed to finalize JPEG output for {src.name}: {redact_secrets(exc)}")
+            raise GalleryMediaError(f"Failed to finalize JPEG output for {src.name}") from exc
         except BaseException:
             _safe_unlink(tmp)
             raise
@@ -511,10 +536,12 @@ class GalleryMediaNormalizer:
         else:
             kwargs["start_new_session"] = True
 
+        tool_name = Path(cmd[0]).name if cmd else "subprocess"
         try:
             proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
         except OSError as exc:
-            raise GalleryMediaError(f"Failed to execute {cmd[0]}: {exc}") from exc
+            logger.warning(f"Failed to execute {tool_name}: {redact_secrets(exc)}")
+            raise GalleryMediaError(f"Failed to execute {tool_name}") from exc
         stdout_task = asyncio.create_task(_drain_stream(proc.stdout)) if capture_stdout else None
         stderr_task = asyncio.create_task(_drain_stream(proc.stderr, max_bytes=4096))
         tasks = [t for t in (stdout_task, stderr_task) if t is not None]
@@ -523,7 +550,7 @@ class GalleryMediaNormalizer:
             await asyncio.wait_for(asyncio.gather(proc.wait(), *tasks), timeout=timeout)
         except TimeoutError:
             await self._cleanup_subprocess(proc, tasks)
-            raise GalleryMediaError(f"{cmd[0]} timed out after {timeout}s") from None
+            raise GalleryMediaError(f"{tool_name} timed out after {timeout}s") from None
         except BaseException:
             await self._cleanup_subprocess(proc, tasks)
             raise
@@ -532,8 +559,9 @@ class GalleryMediaNormalizer:
         stdout_bytes = await stdout_task if stdout_task is not None else b""
         if proc.returncode != 0:
             detail = stderr_bytes.decode("utf-8", errors="replace").strip()[-300:]
-            suffix = f": {detail}" if detail else ""
-            raise GalleryMediaError(f"{cmd[0]} failed (code={proc.returncode}){suffix}")
+            if detail:
+                logger.warning(f"{tool_name} failed (code={proc.returncode}): {redact_secrets(detail)}")
+            raise GalleryMediaError(f"{tool_name} failed (code={proc.returncode})")
         return stdout_bytes
 
     @staticmethod

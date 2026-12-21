@@ -481,3 +481,15 @@ def test_failed_start_preserves_existing_downloads_and_shortcut_spool(
 
     assert spool_item.read_bytes() == b"active-video"
     assert other_file.read_bytes() == b"other"
+
+    # Failing later at _start_shortcut_api (e.g. port 8788 EADDRINUSE) must also preserve .shortcut_spool
+    events2: list[str] = []
+    install_fakes(monkeypatch, events2)
+    make_endpoint_class(monkeypatch, events2)
+    make_shortcut_endpoint_class(monkeypatch, events2, fail_start=True)
+    bot2 = make_bot(monkeypatch, tmp_path, download_dir=downloads, debug_skip_cleanup=False)
+    with pytest.raises(RuntimeError, match="shortcut start failed"):
+        asyncio.run(bot2.start())
+
+    assert spool_item.read_bytes() == b"active-video"
+    assert other_file.read_bytes() == b"other"

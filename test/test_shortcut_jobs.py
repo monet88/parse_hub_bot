@@ -685,36 +685,33 @@ def test_eviction_active_streams_deferral_and_startup_shutdown_wipe(monkeypatch:
             assert r1.status == 200
             j1 = (await r1.json())["job_id"]
 
-            # Creating j2 pushes total bytes to 48 > 32, evicting oldest (j0)
+            # Creating j2 pushes total bytes to 48 > 32, evicting idle j1 first while protecting streaming j0
             now_box[0] = 1020.0
             r2 = await client.post("/api/v1/jobs", json={"url": urls[2]}, headers={"Authorization": f"Bearer {secret}"})
             assert r2.status == 200
+            j2 = (await r2.json())["job_id"]
 
-            # j0 is 404 in job table, but spool_0 is deferred until active_streams == 0 and pinned bytes count
-            r_j0 = await client.get(f"/api/v1/jobs/{j0}", headers={"Authorization": f"Bearer {secret}"})
-            assert r_j0.status == 404
-            assert spool_0.exists()
-            async with manager._lock:
-                assert j0 in manager._pinned_jobs
-                # Because j0 (16B) is pinned, j1 (16B) + j2 (16B) + j0 (16B) = 48 > 32 -> j1 was also evicted!
-                assert j1 not in manager._jobs
+            r_j0_live = await client.get(f"/api/v1/jobs/{j0}", headers={"Authorization": f"Bearer {secret}"})
+            assert r_j0_live.status == 200
+            r_j1_evicted = await client.get(f"/api/v1/jobs/{j1}", headers={"Authorization": f"Bearer {secret}"})
+            assert r_j1_evicted.status == 404
 
-            # Release active stream on j0 -> rmtree happens immediately
-            async with manager._lock:
-                job0 = manager._pinned_jobs.pop(j0)
-                job0.active_streams = 0
-                import shutil
-
-                if job0.spool_dir is not None:
-                    shutil.rmtree(job0.spool_dir, ignore_errors=True)
-            assert not spool_0.exists()
-
-            # TTL expiry removes job
+            # Advancing past TTL expires j0 and j2; j0 has active_streams == 1 so it moves to _pinned_jobs
             now_box[0] = 1100.0
             r3 = await client.post("/api/v1/jobs", json={"url": urls[3]}, headers={"Authorization": f"Bearer {secret}"})
             assert r3.status == 200
-            j2 = (await r2.json())["job_id"]
+            assert (await client.get(f"/api/v1/jobs/{j0}", headers={"Authorization": f"Bearer {secret}"})).status == 404
             assert (await client.get(f"/api/v1/jobs/{j2}", headers={"Authorization": f"Bearer {secret}"})).status == 404
+            assert spool_0.exists()
+            async with manager._lock:
+                assert j0 in manager._pinned_jobs
+                job0 = manager._pinned_jobs[j0]
+                manager._active_stream_count = 1
+                manager._streams_idle.clear()
+
+            # Releasing active stream on pinned j0 removes spool_0 asynchronously outside lock
+            await manager._release_stream(job0)
+            assert not spool_0.exists()
 
         # Shutdown wiped .shortcut_spool
         assert not (dl_dir / ".shortcut_spool").exists()
@@ -768,8 +765,9 @@ def test_default_jobs_extension_and_bot_unconditional_spool_wipe(monkeypatch: An
     (spool / "stale").mkdir(parents=True)
     (spool / "stale" / "file.mp4").write_bytes(b"x")
 
+    # Bot.start() must NOT wipe .shortcut_spool pre-bind (post-bind ShortcutEndpoint handles startup reset)
     asyncio.run(b.start())
-    assert not spool.exists()
+    assert (spool / "stale" / "file.mp4").exists()
 
     (spool / "leftover").mkdir(parents=True)
     (spool / "leftover" / "file.mp4").write_bytes(b"y")
@@ -879,22 +877,60 @@ def test_newly_ready_job_not_self_evicted_under_pinned_spool_pressure(monkeypatc
         },
     )
 
+    u_idle = "https://www.xiaohongshu.com/explore/pinned_idle"
+    ps.raw_url_map[u_idle] = u_idle
+    ps.parse_map[u_idle] = FakeParseResult(
+        url=u_idle, post_type=PostType.VIDEO, media=[VideoFile(path=vid0, width=1, height=1, duration=1)]
+    )
+
     async def scenario() -> None:
         _, secret = await store.create("iphone")
+        # 1. Streaming j0 (16B) is protected in _jobs; under 24B cap, j1 (16B) rejects with 413
+        manager_strict = ShortcutJobManager(
+            token_store=store,
+            parse_service_factory=lambda: ps,  # type: ignore[arg-type, return-value]
+            normalizer_factory=lambda out: FakeNormalizer(out),  # type: ignore[arg-type, return-value]
+            download_dir=dl_dir / "strict",
+            max_spool_bytes=24,
+        )
+        app_strict = create_shortcut_app(token_store=store, extensions=[create_jobs_extension(manager_strict)])
+        async with TestClient(TestServer(app_strict)) as client:
+            r0 = await client.post("/api/v1/jobs", json={"url": u0}, headers={"Authorization": f"Bearer {secret}"})
+            assert r0.status == 200
+            body0 = await r0.json()
+            j0 = body0["job_id"]
+            async with manager_strict._lock:
+                manager_strict._jobs[j0].active_streams = 1
+
+            r1_over = await client.post("/api/v1/jobs", json={"url": u1}, headers={"Authorization": f"Bearer {secret}"})
+            assert r1_over.status == 413
+            assert (await r1_over.json())["error"] == "spool_limit_exceeded"
+            async with manager_strict._lock:
+                assert j0 in manager_strict._jobs
+                assert j0 not in manager_strict._pinned_jobs
+                assert manager_strict._total_spool_bytes_locked() == 16
+                manager_strict._jobs[j0].active_streams = 0
+
+        # 2. Under 32B cap with pinned j0 (16B) + idle j_idle (16B), j1 (16B) evicts j_idle early
         manager = ShortcutJobManager(
             token_store=store,
             parse_service_factory=lambda: ps,  # type: ignore[arg-type, return-value]
             normalizer_factory=lambda out: FakeNormalizer(out),  # type: ignore[arg-type, return-value]
-            download_dir=dl_dir,
-            max_spool_bytes=24,  # pinned j0 (16B) + new j1 (16B) = 32B > 24B
+            download_dir=dl_dir / "fit",
+            max_spool_bytes=32,
         )
         app = create_shortcut_app(token_store=store, extensions=[create_jobs_extension(manager)])
         async with TestClient(TestServer(app)) as client:
-            r0 = await client.post("/api/v1/jobs", json={"url": u0}, headers={"Authorization": f"Bearer {secret}"})
-            assert r0.status == 200
-            j0 = (await r0.json())["job_id"]
+            r_p = await client.post("/api/v1/jobs", json={"url": u0}, headers={"Authorization": f"Bearer {secret}"})
+            jp = (await r_p.json())["job_id"]
+            r_idle = await client.post(
+                "/api/v1/jobs", json={"url": u_idle}, headers={"Authorization": f"Bearer {secret}"}
+            )
+            j_idle = (await r_idle.json())["job_id"]
             async with manager._lock:
-                manager._jobs[j0].active_streams = 1
+                manager._jobs[jp].active_streams = 1
+                manager._retire_job_locked(manager._jobs[jp], reason="expired")
+                assert jp in manager._pinned_jobs
 
             r1 = await client.post("/api/v1/jobs", json={"url": u1}, headers={"Authorization": f"Bearer {secret}"})
             assert r1.status == 200
@@ -903,14 +939,20 @@ def test_newly_ready_job_not_self_evicted_under_pinned_spool_pressure(monkeypatc
             j1 = body1["job_id"]
 
             async with manager._lock:
-                assert j0 in manager._pinned_jobs
+                assert jp in manager._pinned_jobs
+                assert j_idle not in manager._jobs
                 assert j1 in manager._jobs
+                assert manager._total_spool_bytes_locked() == 32
                 spool_1 = manager._jobs[j1].spool_dir
                 assert spool_1 is not None and spool_1.is_dir()
+                pinned_job = manager._pinned_jobs[jp]
+                manager._active_stream_count = 1
+                manager._streams_idle.clear()
 
             dl = await client.get(body1["items"][0]["ticket_download_path"])
             assert dl.status == 200
             assert await dl.read() == b"0123456789ABCDEF"
+            await manager._release_stream(pinned_job)
 
     asyncio.run(scenario())
 
@@ -1273,5 +1315,395 @@ def test_retired_job_cannot_revive_and_shutdown_waits_for_active_stream(tmp_path
         await shut_task
         assert mgr._active_stream_count == 0
         assert not mgr.spool_dir.exists()
+
+    asyncio.run(scenario())
+
+
+def test_burst_backpressure_protects_running_and_streaming_album_and_evicts_failed_first(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("core.shortcut_tokens.SHORTCUT_TOKENS_FILE", tmp_path / "tokens.yaml")
+    store = ShortcutTokenStore()
+    dl_dir = tmp_path / "downloads"
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    imgs = [src_dir / f"p{i}.jpg" for i in range(3)]
+    for idx, p in enumerate(imgs):
+        p.write_bytes(f"IMG{idx}".encode())
+
+    now_box = [2000.0]
+    block_running = asyncio.Event()
+    running_entered = asyncio.Event()
+
+    u_album = "https://www.xiaohongshu.com/explore/album_stream"
+    u_idle = "https://www.xiaohongshu.com/explore/idle_ready"
+    u_fail = "https://www.xiaohongshu.com/explore/failed_slot"
+    u_run1 = "https://www.xiaohongshu.com/explore/run_slot_1"
+    u_run2 = "https://www.xiaohongshu.com/explore/run_slot_2"
+    u_over = "https://www.xiaohongshu.com/explore/over_cap"
+
+    all_urls = (u_album, u_idle, u_fail, u_run1, u_run2, u_over)
+
+    class BurstParseService(FakeParseService):
+        async def parse(self, url: str) -> Any:
+            self.parse_calls.append(url)
+            if url == u_fail:
+                raise ValueError("bad post")
+            if url in (u_run1, u_run2):
+                running_entered.set()
+                await block_running.wait()
+            return self.parse_map[url]
+
+    pr_album = FakeParseResult(
+        url=u_album,
+        post_type=PostType.IMAGE,
+        media=[ImageFile(path=p, width=10, height=10) for p in imgs],
+    )
+    pr_single = FakeParseResult(
+        url=u_idle,
+        post_type=PostType.IMAGE,
+        media=[ImageFile(path=imgs[0], width=10, height=10)],
+    )
+    ps = BurstParseService(
+        raw_url_map={u: u for u in all_urls},
+        parse_map={u: (pr_album if u == u_album else pr_single) for u in all_urls if u != u_fail},
+    )
+
+    async def scenario() -> None:
+        _, secret = await store.create("iphone")
+        hdrs = {"Authorization": f"Bearer {secret}"}
+        manager = ShortcutJobManager(
+            token_store=store,
+            parse_service_factory=lambda: ps,  # type: ignore[arg-type, return-value]
+            normalizer_factory=lambda out: FakeNormalizer(out),  # type: ignore[arg-type, return-value]
+            download_dir=dl_dir,
+            max_jobs=3,
+            concurrency=2,
+            clock=lambda: now_box[0],
+        )
+        app = create_shortcut_app(token_store=store, extensions=[create_jobs_extension(manager)])
+        async with TestClient(TestServer(app)) as client:
+            # Slot 1: multi-item album (older, actively streaming item 0 -> must NOT be evicted)
+            r_alb = await client.post("/api/v1/jobs", json={"url": u_album}, headers=hdrs)
+            assert r_alb.status == 200
+            alb_body = await r_alb.json()
+            j_alb = alb_body["job_id"]
+            async with manager._lock:
+                manager._jobs[j_alb].active_streams = 1
+
+            # Slot 2: idle ready job (created at 2010)
+            now_box[0] = 2010.0
+            r_idle = await client.post("/api/v1/jobs", json={"url": u_idle}, headers=hdrs)
+            assert r_idle.status == 200
+            j_idle = (await r_idle.json())["job_id"]
+
+            # Slot 3: failed job (created at 2020 — newer than j_idle, yet must be evicted BEFORE idle ready j_idle!)
+            now_box[0] = 2020.0
+            r_fail = await client.post("/api/v1/jobs", json={"url": u_fail}, headers=hdrs)
+            assert r_fail.status == 422
+            j_fail = (await r_fail.json())["job_id"]
+
+            # Submitting u_run1 evicts failed j_fail first, preserving j_alb and j_idle
+            now_box[0] = 2030.0
+            r_run1 = await client.post("/api/v1/jobs?wait=0", json={"url": u_run1}, headers=hdrs)
+            assert r_run1.status == 202
+            j_run1 = (await r_run1.json())["job_id"]
+            async with manager._lock:
+                assert j_fail not in manager._jobs
+                assert j_idle in manager._jobs
+                assert j_alb in manager._jobs
+
+            # Submitting u_run2 evicts idle ready j_idle next, while keeping streaming j_alb alive
+            now_box[0] = 2040.0
+            r_run2 = await client.post("/api/v1/jobs?wait=0", json={"url": u_run2}, headers=hdrs)
+            assert r_run2.status == 202
+            j_run2 = (await r_run2.json())["job_id"]
+            await running_entered.wait()
+
+            # Items 1 and 2 of j_alb remain downloadable (no 404 mid-album!)
+            for idx in (1, 2):
+                dl = await client.get(alb_body["items"][idx]["ticket_download_path"])
+                assert dl.status == 200
+                assert await dl.read() == b"JPEGDATA"
+
+            # Now all 3 slots are occupied by (streaming j_alb, running j_run1, running j_run2):
+            # u_over must reject with 503 backpressure WITHOUT cancelling j_run1 or j_run2
+            r_over = await client.post("/api/v1/jobs?wait=0", json={"url": u_over}, headers=hdrs)
+            assert r_over.status == 503
+            over_body = await r_over.json()
+            assert over_body["ok"] is False
+            assert over_body["error"] == "service_unavailable"
+            async with manager._lock:
+                assert manager._jobs[j_run1].retired_reason is None
+                assert manager._jobs[j_run2].retired_reason is None
+                manager._jobs[j_alb].active_streams = 0
+
+            block_running.set()
+            for jid in (j_run1, j_run2):
+                for _ in range(40):
+                    poll = await client.get(f"/api/v1/jobs/{jid}", headers=hdrs)
+                    if (await poll.json())["status"] == "ready":
+                        break
+                    await asyncio.sleep(0.02)
+                else:
+                    raise AssertionError(f"Running job {jid} did not complete cleanly")
+
+    asyncio.run(scenario())
+
+
+def test_nonblocking_get_raw_url_concurrency_cap_and_shortlink_dedupe(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("core.shortcut_tokens.SHORTCUT_TOKENS_FILE", tmp_path / "tokens.yaml")
+    store = ShortcutTokenStore()
+    dl_dir = tmp_path / "downloads"
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    vid = src_dir / "v.mp4"
+    vid.write_bytes(b"VID")
+
+    raw_active = [0]
+    raw_peak = [0]
+    release_raw = asyncio.Event()
+
+    s1 = "https://www.xiaohongshu.com/explore/999?xsec_token=shortA"
+    s2 = "https://www.xiaohongshu.com/explore/999?xsec_token=shortB"
+    s_raw = "https://www.xiaohongshu.com/explore/999"
+    extra1 = "https://www.xiaohongshu.com/explore/extra1"
+    extra2 = "https://www.xiaohongshu.com/explore/extra2"
+
+    pr_shared = FakeParseResult(
+        url=s_raw, post_type=PostType.VIDEO, media=[VideoFile(path=vid, width=1, height=1, duration=1)]
+    )
+    pr_e1 = FakeParseResult(
+        url=extra1, post_type=PostType.VIDEO, media=[VideoFile(path=vid, width=1, height=1, duration=1)]
+    )
+    pr_e2 = FakeParseResult(
+        url=extra2, post_type=PostType.VIDEO, media=[VideoFile(path=vid, width=1, height=1, duration=1)]
+    )
+
+    class SlowRawParseService(FakeParseService):
+        async def get_raw_url(self, url: str, clean_all: bool = True) -> str:
+            raw_active[0] += 1
+            raw_peak[0] = max(raw_peak[0], raw_active[0])
+            try:
+                await release_raw.wait()
+                return await super().get_raw_url(url, clean_all=clean_all)
+            finally:
+                raw_active[0] -= 1
+
+    ps = SlowRawParseService(
+        raw_url_map={s1: s_raw, s2: s_raw, extra1: extra1, extra2: extra2},
+        parse_map={s1: pr_shared, s2: pr_shared, extra1: pr_e1, extra2: pr_e2},
+    )
+
+    async def scenario() -> None:
+        _, secret = await store.create("iphone")
+        hdrs = {"Authorization": f"Bearer {secret}"}
+        manager = ShortcutJobManager(
+            token_store=store,
+            parse_service_factory=lambda: ps,  # type: ignore[arg-type, return-value]
+            normalizer_factory=lambda out: FakeNormalizer(out),  # type: ignore[arg-type, return-value]
+            download_dir=dl_dir,
+            concurrency=2,
+        )
+        app = create_shortcut_app(token_store=store, extensions=[create_jobs_extension(manager)])
+        async with TestClient(TestServer(app)) as client:
+            # All 4 ?wait=0 requests return 202 immediately even while get_raw_url is blocked
+            batch_urls = (s1, s2, extra1, extra2)
+            reqs = [client.post("/api/v1/jobs?wait=0", json={"url": u}, headers=hdrs) for u in batch_urls]
+            resps = await asyncio.wait_for(asyncio.gather(*reqs), timeout=1.0)
+            assert all(r.status == 202 for r in resps)
+            jids = [(await r.json())["job_id"] for r in resps]
+
+            await asyncio.sleep(0.05)
+            # Concurrent get_raw_url executions strictly obey concurrency=2
+            assert raw_peak[0] == 2
+
+            release_raw.set()
+            manifests = []
+            for jid in jids[:2]:
+                for _ in range(40):
+                    poll = await client.get(f"/api/v1/jobs/{jid}", headers=hdrs)
+                    body = await poll.json()
+                    if body["status"] == "ready":
+                        manifests.append(body)
+                        break
+                    await asyncio.sleep(0.02)
+                else:
+                    raise AssertionError("Shortlink job did not finish")
+
+            # s1 and s2 deduplicated after get_raw_url resolved to s_raw -> only 1 parse call for s1/s2
+            assert manifests[0]["job_id"] == manifests[1]["job_id"]
+            shared_parses = [u for u in ps.parse_calls if u in (s1, s2)]
+            assert len(shared_parses) == 1
+
+    asyncio.run(scenario())
+
+
+def test_guarded_map_error_internal_codes_path_redaction_and_async_spool_accounting(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    import services.shortcut_jobs as sj
+    from services.gallery_media import GalleryMediaError
+
+    monkeypatch.setattr("core.shortcut_tokens.SHORTCUT_TOKENS_FILE", tmp_path / "tokens.yaml")
+    store = ShortcutTokenStore()
+    dl_dir = tmp_path / "downloads"
+
+    u_os = "https://www.xiaohongshu.com/explore/err_os"
+    u_rt = "https://www.xiaohongshu.com/explore/err_rt"
+    u_gm = "https://www.xiaohongshu.com/explore/err_gm"
+    u_crash = "https://www.xiaohongshu.com/explore/err_crash"
+    u_idle = "https://www.xiaohongshu.com/explore/inc_idle"
+    u_album = "https://www.xiaohongshu.com/explore/inc_album"
+
+    raw_files_created: list[Path] = []
+    raw_existed_during_next_norm: list[bool] = []
+
+    class TrackingPipeline:
+        def __init__(self, url: str, *args: Any, parse_result: Any = None, **kwargs: Any) -> None:
+            self.url = url
+            self.parse_result = parse_result
+            self.out_dir = tmp_path / f"pipe_{secrets.token_hex(4)}"
+
+        def __enter__(self) -> TrackingPipeline:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            shutil.rmtree(self.out_dir, ignore_errors=True)
+
+        async def run(self) -> PipelineResult:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+            processed = []
+            for idx, m in enumerate(list(self.parse_result.media)):
+                p = self.out_dir / f"raw_{idx}.bin"
+                p.write_bytes(b"R" * 30)
+                m.path = p
+                if self.url == u_album:
+                    raw_files_created.append(p)
+                processed.append(ProcessedMedia(m, [p]))
+            return PipelineResult(parse_result=self.parse_result, processed_list=processed, output_dir=self.out_dir)
+
+    peak_spool_bytes_on_disk = [0]
+
+    def _measure_dir_bytes(root: Path) -> int:
+        if not root.exists():
+            return 0
+        return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+
+    class AccountingNormalizer:
+        def __init__(self, output_dir: Path) -> None:
+            self.output_dir = Path(output_dir)
+
+        async def normalize_media_file(self, media_file: Any, *, index: int = 0) -> NormalizedGalleryItem:
+            if index > 0 and raw_files_created:
+                # Previous item's raw file inside pipeline output_dir must already be deleted!
+                raw_existed_during_next_norm.append(raw_files_created[index - 1].exists())
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            out = self.output_dir / f"item_{index}.jpg"
+            payload = b"N" * 40
+            out.write_bytes(payload)
+            current_bytes = _measure_dir_bytes(dl_dir / ".shortcut_spool")
+            peak_spool_bytes_on_disk[0] = max(peak_spool_bytes_on_disk[0], current_bytes)
+            return NormalizedGalleryItem(
+                path=out, kind="image", content_type="image/jpeg", filename=out.name, size_bytes=len(payload)
+            )
+
+    p_idle = SimpleNamespace(
+        platform=Platform.XHS,
+        type=PostType.IMAGE,
+        media=[ImageFile(path=tmp_path / "i0.jpg", width=10, height=10)],
+    )
+    p_album = SimpleNamespace(
+        platform=Platform.XHS,
+        type=PostType.IMAGE,
+        media=[
+            ImageFile(path=tmp_path / "a0.jpg", width=10, height=10),
+            ImageFile(path=tmp_path / "a1.jpg", width=10, height=10),
+        ],
+    )
+    ps = FakeParseService(
+        raw_url_map={u: u for u in (u_os, u_rt, u_gm, u_crash, u_idle, u_album)},
+        parse_map={
+            u_os: OSError(r"ENOSPC writing F:\CodeBase\parse-hub-bot\downloads\secret.mp4"),
+            u_rt: RuntimeError("unexpected failure at /var/lib/parse_hub/spool/item.mp4"),
+            u_gm: GalleryMediaError(r"ffmpeg failed: F:\secret\input.mp4: Invalid data found"),
+            u_crash: RuntimeError("trigger map_error crash"),
+            u_idle: p_idle,
+            u_album: p_album,
+        },
+    )
+
+    rmtree_while_locked: list[bool] = []
+    orig_to_thread = asyncio.to_thread
+
+    async def scenario() -> None:
+        _, secret = await store.create("iphone")
+        hdrs = {"Authorization": f"Bearer {secret}"}
+        manager = ShortcutJobManager(
+            token_store=store,
+            parse_service_factory=lambda: ps,  # type: ignore[arg-type, return-value]
+            pipeline_factory=TrackingPipeline,  # type: ignore[arg-type]
+            normalizer_factory=AccountingNormalizer,  # type: ignore[arg-type]
+            download_dir=dl_dir,
+            max_spool_bytes=80,  # fits 2 x 40B items total; idle 40B must be evicted as album item 1 (40B+40B) arrives
+        )
+
+        async def tracked_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+            if func is shutil.rmtree:
+                rmtree_while_locked.append(manager._lock.locked())
+            return await orig_to_thread(func, *args, **kwargs)
+
+        monkeypatch.setattr(sj.asyncio, "to_thread", tracked_to_thread)
+
+        app = create_shortcut_app(token_store=store, extensions=[create_jobs_extension(manager)])
+        async with TestClient(TestServer(app)) as client:
+            # 1. Local OSError & RuntimeError map to 500 internal_error and strip host paths
+            for u in (u_os, u_rt):
+                resp = await client.post("/api/v1/jobs", json={"url": u}, headers=hdrs)
+                assert resp.status == 500
+                body = await resp.json()
+                assert body["error"] == "internal_error"
+                assert "CodeBase" not in body["message"]
+                assert "/var/lib" not in body["message"]
+                assert "secret.mp4" not in body["message"]
+
+            # 2. GalleryMediaError maps to 502 media_processing_error without leaking ffmpeg stderr / host paths
+            resp_gm = await client.post("/api/v1/jobs", json={"url": u_gm}, headers=hdrs)
+            assert resp_gm.status == 502
+            body_gm = await resp_gm.json()
+            assert body_gm["error"] == "media_processing_error"
+            assert "Invalid data" not in body_gm["message"]
+            assert "secret" not in body_gm["message"]
+
+            # 3. Guarded _map_error exception still transitions job to status="failed" (never stuck running)
+            orig_map_error = sj._map_error
+
+            def exploding_map_error(exc: BaseException) -> tuple[int, str, str]:
+                raise RuntimeError("boom inside _map_error")
+
+            monkeypatch.setattr(sj, "_map_error", exploding_map_error)
+            resp_crash = await client.post("/api/v1/jobs", json={"url": u_crash}, headers=hdrs)
+            monkeypatch.setattr(sj, "_map_error", orig_map_error)
+            assert resp_crash.status == 500
+            body_crash = await resp_crash.json()
+            assert body_crash["status"] == "failed"
+            assert body_crash["error"] == "internal_error"
+
+            # 4. Incremental spool accounting evicts idle job early & cleans raw item 0 before item 1
+            r_idle = await client.post("/api/v1/jobs", json={"url": u_idle}, headers=hdrs)
+            assert r_idle.status == 200
+            j_idle = (await r_idle.json())["job_id"]
+            peak_spool_bytes_on_disk[0] = 0
+
+            r_alb = await client.post("/api/v1/jobs", json={"url": u_album}, headers=hdrs)
+            assert r_alb.status == 200
+            assert raw_existed_during_next_norm == [False]
+            assert (await client.get(f"/api/v1/jobs/{j_idle}", headers=hdrs)).status == 404
+            async with manager._lock:
+                assert manager._total_spool_bytes_locked() == 80
+
+        assert rmtree_while_locked and not any(rmtree_while_locked)
 
     asyncio.run(scenario())

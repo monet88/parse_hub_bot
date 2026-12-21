@@ -12,12 +12,18 @@ logger = logger.bind(name="ShortcutAPI")
 TOKEN_STORE_KEY = web.AppKey("token_store", ShortcutTokenStore)
 BIND_ALL_KEY = web.AppKey("bind_all", bool)
 AUTHENTICATED_TOKEN_ID_KEY = web.RequestKey("shortcut_token_id", str)
+_POST_BIND_HOOKS_KEY = web.AppKey(
+    "post_bind_hooks",
+    list[Callable[[web.Application], Awaitable[None]]],
+)
+_DEFER_POST_BIND_KEY = web.AppKey("defer_post_bind", bool)
 
 
 @dataclass(frozen=True)
 class ShortcutExtension:
     register_routes: Callable[[web.Application], None]
     on_startup: Callable[[web.Application], Awaitable[None]] | None = None
+    on_post_bind: Callable[[web.Application], Awaitable[None]] | None = None
     on_shutdown: Callable[[web.Application], Awaitable[None]] | None = None
     on_cleanup: Callable[[web.Application], Awaitable[None]] | None = None
     middlewares: Sequence[Middleware] = ()
@@ -37,7 +43,12 @@ async def _auth_middleware(
     request: web.Request,
     handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
 ) -> web.StreamResponse:
-    if not request.path.startswith("/api/v1/"):
+    if request.match_info.http_exception is not None:
+        return await handler(request)
+    matched_handler = request.match_info.handler
+    if (request.method == "GET" and request.path == "/health") or getattr(
+        matched_handler, "allow_anonymous", False
+    ):
         return await handler(request)
 
     store = request.app[TOKEN_STORE_KEY]
@@ -48,7 +59,6 @@ async def _auth_middleware(
         )
 
     auth_header = request.headers.get("Authorization")
-    matched_handler = request.match_info.handler
     if (
         auth_header is None
         and getattr(matched_handler, "allow_dl_ticket", False)
@@ -89,15 +99,29 @@ def create_shortcut_app(
     for ext in ext_list:
         middlewares.extend(ext.middlewares)
 
+    def _make_startup_post_bind(
+        hook: Callable[[web.Application], Awaitable[None]],
+    ) -> Callable[[web.Application], Awaitable[None]]:
+        async def _run_if_not_deferred(target_app: web.Application) -> None:
+            if not target_app[_DEFER_POST_BIND_KEY]:
+                await hook(target_app)
+
+        return _run_if_not_deferred
+
     app = web.Application(middlewares=middlewares)
     app[TOKEN_STORE_KEY] = token_store if token_store is not None else shortcut_token_store
     app[BIND_ALL_KEY] = bind_all
+    app[_POST_BIND_HOOKS_KEY] = []
+    app[_DEFER_POST_BIND_KEY] = False
 
-    app.router.add_get("/health", _health_handler)
+    app.router.add_get("/health", _health_handler, allow_head=False)
     for ext in ext_list:
         ext.register_routes(app)
         if ext.on_startup is not None:
             app.on_startup.append(ext.on_startup)
+        if ext.on_post_bind is not None:
+            app[_POST_BIND_HOOKS_KEY].append(ext.on_post_bind)
+            app.on_startup.append(_make_startup_post_bind(ext.on_post_bind))
         if ext.on_shutdown is not None:
             app.on_shutdown.append(ext.on_shutdown)
         if ext.on_cleanup is not None:
@@ -113,13 +137,13 @@ class ShortcutEndpoint:
         port: int = 8788,
         *,
         token_store: ShortcutTokenStore | None = None,
-        bind_all: bool = False,
+        bind_all: bool | None = None,
         extensions: Sequence[ShortcutExtension] | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.token_store = token_store
-        self.bind_all = bind_all
+        self.bind_all: bool = (host == "0.0.0.0") if bind_all is None else bind_all
         self.extensions = tuple(extensions) if extensions is not None else None
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -132,12 +156,15 @@ class ShortcutEndpoint:
             bind_all=self.bind_all,
             extensions=self.extensions,
         )
+        app[_DEFER_POST_BIND_KEY] = True
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         try:
             site = web.TCPSite(runner, self.host, self.port)
             await site.start()
-        except Exception:
+            for hook in app[_POST_BIND_HOOKS_KEY]:
+                await hook(app)
+        except BaseException:
             await runner.cleanup()
             raise
         self._runner = runner

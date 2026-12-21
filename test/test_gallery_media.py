@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -601,3 +602,57 @@ def test_hevc_copy_fallback_empty_audio_codec_and_decompression_bomb(
     frames_dir.mkdir()
     with pytest.raises(GalleryMediaError, match="maximum of 2 frames"):
         normalizer._extract_webp_frames_sync(webp, frames_dir, max_frames=2)
+
+
+def test_gallery_media_errors_strip_host_paths_and_stderr_and_offload_rmtree(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import services.gallery_media as gm
+
+    secret_dir = tmp_path / "secret_host_folder"
+    secret_dir.mkdir()
+    normalizer = GalleryMediaNormalizer(secret_dir / "out")
+
+    with pytest.raises(GalleryMediaError) as vid_exc:
+        asyncio.run(normalizer.normalize_video(secret_dir / "missing_vid.mp4"))
+    assert "missing_vid.mp4" in str(vid_exc.value)
+    assert "secret_host_folder" not in str(vid_exc.value)
+    assert str(secret_dir) not in str(vid_exc.value)
+
+    with pytest.raises(GalleryMediaError) as img_exc:
+        asyncio.run(normalizer.normalize_image(secret_dir / "missing_img.jpg"))
+    assert "missing_img.jpg" in str(img_exc.value)
+    assert "secret_host_folder" not in str(img_exc.value)
+    assert str(secret_dir) not in str(img_exc.value)
+
+    # Subprocess non-zero exit does not include raw stderr or host paths in exception message
+    with pytest.raises(GalleryMediaError) as sub_exc:
+        asyncio.run(
+            normalizer._run_subprocess(
+                sys.executable,
+                "-c",
+                f"import sys; sys.stderr.write({str(secret_dir / 'leak.mp4')!r}); sys.exit(2)",
+                timeout=5.0,
+            )
+        )
+    assert "failed (code=2)" in str(sub_exc.value)
+    assert "secret_host_folder" not in str(sub_exc.value)
+    assert "leak.mp4" not in str(sub_exc.value)
+
+    # _animated_webp_to_mp4 offloads shutil.rmtree via asyncio.to_thread
+    webp = secret_dir / "mini_anim.webp"
+    f1 = Image.new("RGB", (16, 16), (255, 0, 0))
+    f2 = Image.new("RGB", (16, 16), (0, 255, 0))
+    f1.save(webp, format="WEBP", save_all=True, append_images=[f2], duration=80, loop=0)
+
+    to_thread_funcs: list[Any] = []
+    orig_to_thread = asyncio.to_thread
+
+    async def tracked_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        to_thread_funcs.append(func)
+        return await orig_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(gm.asyncio, "to_thread", tracked_to_thread)
+    item = asyncio.run(normalizer.normalize_image(webp, index=0))
+    assert item.kind == "video"
+    assert shutil.rmtree in to_thread_funcs

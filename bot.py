@@ -150,7 +150,6 @@ class Bot(Client):
             await self.set_menu()
             await self.set_admin_menu()
             await self._start_cookie_sync()
-            shutil.rmtree(self.cfg.download_dir / SPOOL_DIR_NAME, ignore_errors=True)
             await self._start_shortcut_api()
         except BaseException:
             self._cleanup_downloads_on_stop = False

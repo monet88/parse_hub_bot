@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from aiohttp import web
 from parsehub.errors import ContentUnavailableError, DownloadError, LoginRequiredError, ParseError, UnsupportedError
-from parsehub.types import MusicFile, PostType
+from parsehub.types import MusicFile, MusicRef, PostType
 
 from core import bs
 from core.shortcut_tokens import ShortcutTokenStore, shortcut_token_store
@@ -31,6 +31,14 @@ from utils.helpers import to_list
 from utils.redaction import redact_error, redact_secrets
 
 logger = logger.bind(name="ShortcutJobs")
+
+
+def _unauthorized_response() -> web.Response:
+    return web.json_response(
+        {"ok": False, "error": "unauthorized", "message": "Invalid or revoked bearer token."},
+        status=401,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 MAX_BODY_BYTES = 16 * 1024
 DEFAULT_WAIT_SECONDS = 15.0
@@ -109,6 +117,7 @@ class _SpoolJob:
     error_status: int | None = None
     error_code: str | None = None
     error_message: str | None = None
+    retired_reason: str | None = None
     task: asyncio.Task[None] | None = None
 
 
@@ -243,9 +252,12 @@ class ShortcutJobManager:
                 await sweeper
 
         async with self._lock:
-            tasks = [job.task for job in self._jobs.values() if job.task is not None and not job.task.done()]
-            for task in tasks:
-                task.cancel()
+            tasks: list[asyncio.Task[None]] = []
+            for job in self._jobs.values():
+                if job.task is not None and not job.task.done():
+                    job.retired_reason = "shutdown"
+                    job.task.cancel()
+                    tasks.append(job.task)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -268,8 +280,9 @@ class ShortcutJobManager:
         pinned = sum(job.total_bytes for job in self._pinned_jobs.values())
         return active + pinned
 
-    def _retire_job_locked(self, job: _SpoolJob) -> None:
+    def _retire_job_locked(self, job: _SpoolJob, *, reason: str = "evicted") -> None:
         self._jobs.pop(job.job_id, None)
+        job.retired_reason = reason
         if job.task is not None and not job.task.done():
             job.task.cancel()
         if job.active_streams > 0:
@@ -297,7 +310,7 @@ class ShortcutJobManager:
     ) -> None:
         expired = [job for job in self._jobs.values() if now >= job.expires_at]
         for job in expired:
-            self._retire_job_locked(job)
+            self._retire_job_locked(job, reason="expired")
 
         max_allowed = self._max_jobs - 1 if reserve_job_slot else self._max_jobs
         if max_allowed < 0:
@@ -362,7 +375,7 @@ class ShortcutJobManager:
                 status=job.error_status or 502,
             )
 
-        exp_epoch = int(job.expires_at)
+        exp_epoch = math.ceil(job.expires_at)
         items_payload = []
         for item in job.items:
             ticket = _sign_dl_ticket(
@@ -462,6 +475,9 @@ class ShortcutJobManager:
         is_fb = ps.is_facebook(candidate_url) or ps.is_facebook(raw_url)
         pipeline_url = raw_url if is_fb else candidate_url
 
+        if not self._token_store.is_active(token_id):
+            return _unauthorized_response()
+
         async with self._lock:
             now = self._clock()
             self._evict_locked(now=now)
@@ -494,6 +510,8 @@ class ShortcutJobManager:
             try:
                 await asyncio.wait_for(asyncio.shield(job.task), timeout=wait)
             except TimeoutError:
+                if not self._token_store.is_active(token_id):
+                    return _unauthorized_response()
                 return web.json_response(
                     {
                         "ok": True,
@@ -507,7 +525,9 @@ class ShortcutJobManager:
                 current = asyncio.current_task()
                 if current is not None and current.cancelling() > 0:
                     raise
-                if self._jobs.get(job.job_id) is not job:
+                if not self._token_store.is_active(token_id):
+                    return _unauthorized_response()
+                if job.retired_reason == "expired" or self._clock() >= job.expires_at:
                     return web.json_response(
                         {"ok": False, "error": "not_found", "message": "Job not found or expired."},
                         status=404,
@@ -521,6 +541,8 @@ class ShortcutJobManager:
                     status=503,
                 )
 
+        if not self._token_store.is_active(token_id):
+            return _unauthorized_response()
         if job.status in ("queued", "running"):
             return web.json_response(
                 {
@@ -542,20 +564,25 @@ class ShortcutJobManager:
                     job.status = "running"
                     parse_result = await ps.parse(job.pipeline_url)
 
-                    media_items = to_list(parse_result.media)
+                    media_items = (
+                        [m for m in to_list(parse_result.media) if m is not None]
+                        if parse_result.media is not None
+                        else []
+                    )
+                    non_music_items = [m for m in media_items if not isinstance(m, (MusicFile, MusicRef))]
                     if parse_result.type in (PostType.RICHTEXT, PostType.MUSIC):
                         raise _JobLimitError(
                             422,
                             "unsupported_media",
                             "Richtext or audio-only posts are not supported.",
                         )
-                    if not media_items or all(isinstance(m, MusicFile) for m in media_items):
+                    if not non_music_items:
                         raise _JobLimitError(
                             422,
                             "unsupported_media",
                             "No downloadable photo or video found.",
                         )
-                    if len(media_items) > self._max_items:
+                    if len(non_music_items) > self._max_items:
                         raise _JobLimitError(
                             413,
                             "too_many_items",
@@ -580,31 +607,48 @@ class ShortcutJobManager:
                         normalizer = self._normalizer_factory(tmp_norm_dir)
                         job_spool_dir.mkdir(parents=True, exist_ok=True)
                         spool_items: list[SpoolItem] = []
-                        for idx, processed in enumerate(result.processed_list):
-                            if idx >= self._max_items:
+                        cumulative_bytes = 0
+                        for processed in result.processed_list:
+                            if processed.source is None or isinstance(processed.source, (MusicFile, MusicRef)):
+                                continue
+                            item_idx = len(spool_items)
+                            if item_idx >= self._max_items:
                                 raise _JobLimitError(
                                     413,
                                     "too_many_items",
                                     f"Post exceeds maximum of {self._max_items} items.",
                                 )
-                            norm = await normalizer.normalize_media_file(processed.source, index=idx)
+                            norm = await normalizer.normalize_media_file(processed.source, index=item_idx)
                             if norm.size_bytes > self._max_file_bytes:
                                 raise _JobLimitError(
                                     413,
                                     "file_too_large",
                                     f"Media item exceeds maximum size of {self._max_file_bytes} bytes.",
                                 )
+                            cumulative_bytes += norm.size_bytes
+                            if cumulative_bytes > self._max_spool_bytes:
+                                raise _JobLimitError(
+                                    413,
+                                    "file_too_large",
+                                    f"Post exceeds maximum spool size of {self._max_spool_bytes} bytes.",
+                                )
                             dest = job_spool_dir / norm.filename
                             os.replace(norm.path, dest)
                             spool_items.append(
                                 SpoolItem(
-                                    index=idx,
+                                    index=item_idx,
                                     kind=norm.kind,
                                     filename=norm.filename,
                                     content_type=norm.content_type,
                                     size_bytes=norm.size_bytes,
                                     path=dest,
                                 )
+                            )
+                        if not spool_items:
+                            raise _JobLimitError(
+                                422,
+                                "unsupported_media",
+                                "No downloadable photo or video found.",
                             )
 
                     async with self._lock:

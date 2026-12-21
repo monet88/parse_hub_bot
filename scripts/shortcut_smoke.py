@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from utils.redaction import redact_error, redact_secrets  # noqa: E402
+
 
 def _join_url(base_url: str, path: str) -> str:
     return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
@@ -67,7 +69,7 @@ async def run_smoke(
             headers=auth_headers,
         ) as resp:
             if resp.status not in (200, 202):
-                text = await resp.text()
+                text = redact_secrets(await resp.text(), (token,))[:500]
                 raise RuntimeError(f"Authenticated POST /api/v1/jobs returned HTTP {resp.status}: {text}")
             job_data: dict[str, Any] = await resp.json()
             post_status = resp.status
@@ -175,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
     except Exception as exc:
-        print(f"Smoke check failed: {exc}", file=sys.stderr)
+        print(f"Smoke check failed: {redact_error(exc, (token,))}", file=sys.stderr)
         return 1
     return 0
 

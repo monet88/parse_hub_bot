@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
+import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
@@ -13,7 +16,9 @@ from parsehub.types import ImageFile, ParseResult, PostType, VideoFile
 
 from core.shortcut_tokens import ShortcutTokenStore
 from services.gallery_media import NormalizedGalleryItem
+from services.media import ProcessedMedia
 from services.parser import ParseService
+from services.pipeline import PipelineResult
 from services.shortcut_api import create_shortcut_app
 from services.shortcut_jobs import (
     PHOTOS_SAVE_LIMIT_BYTES,
@@ -818,7 +823,7 @@ def test_waiting_create_job_handles_concurrent_eviction_and_cancel(monkeypatch: 
 
             async with manager._lock:
                 job = next(iter(manager._jobs.values()))
-                manager._retire_job_locked(job)
+                manager._retire_job_locked(job, reason="expired")
 
             resp = await req_task
             assert resp.status == 404
@@ -838,8 +843,7 @@ def test_waiting_create_job_handles_concurrent_eviction_and_cancel(monkeypatch: 
 
             async with manager._lock:
                 job2 = next(iter(manager._jobs.values()))
-                assert job2.task is not None
-                job2.task.cancel()
+                manager._retire_job_locked(job2, reason="evicted")
 
             resp2 = await req_task2
             assert resp2.status == 503
@@ -1021,5 +1025,164 @@ def test_file_stream_releases_active_streams_on_disconnect_and_cancel(monkeypatc
             assert job1.active_streams == 0
             assert j1 not in manager._pinned_jobs
             assert not spool_1.exists()
+
+    asyncio.run(scenario())
+
+
+def test_cumulative_spool_cap_mixed_music_skip_revocation_and_ceil_ticket(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    from parsehub.types import ImageFile, MusicFile
+
+    monkeypatch.setattr("core.shortcut_tokens.SHORTCUT_TOKENS_FILE", tmp_path / "tokens.yaml")
+    store = ShortcutTokenStore()
+    dl_dir = tmp_path / "downloads"
+    now = [1000.2]
+
+    u_cum = "https://www.xiaohongshu.com/explore/cum_over"
+    u_mix = "https://www.xiaohongshu.com/explore/mix_music"
+    u_empty = "https://www.xiaohongshu.com/explore/empty_processed"
+    u_revoke = "https://www.xiaohongshu.com/explore/revoke_inflight"
+    u_ceil = "https://www.xiaohongshu.com/explore/ceil_ticket"
+
+    class CustomPipeline:
+        def __init__(self, url: str, *args: Any, parse_result: Any = None, **kwargs: Any) -> None:
+            self.url = url
+            self.parse_result = parse_result
+            self.out_dir = tmp_path / f"pipe_{secrets.token_hex(4)}"
+
+        def __enter__(self) -> CustomPipeline:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            shutil.rmtree(self.out_dir, ignore_errors=True)
+
+        async def run(self) -> PipelineResult:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+            if self.url == u_empty:
+                return PipelineResult(parse_result=self.parse_result, processed_list=[], output_dir=self.out_dir)
+            media_list = list(self.parse_result.media)
+            processed = []
+            for idx, m in enumerate(media_list):
+                p = self.out_dir / f"raw_{idx}.bin"
+                p.write_bytes(b"x" * 12)
+                m.path = p
+                processed.append(ProcessedMedia(m, [p]))
+            return PipelineResult(parse_result=self.parse_result, processed_list=processed, output_dir=self.out_dir)
+
+    class CustomNormalizer:
+        def __init__(self, output_dir: Path) -> None:
+            self.output_dir = Path(output_dir)
+
+        async def normalize_media_file(self, media_file: Any, *, index: int = 0) -> NormalizedGalleryItem:
+            if isinstance(media_file, MusicFile):
+                raise AssertionError("MusicFile must be skipped before calling normalizer")
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            out = self.output_dir / f"item_{index}.jpg"
+            payload = b"D" * 60
+            out.write_bytes(payload)
+            return NormalizedGalleryItem(
+                path=out, kind="image", content_type="image/jpeg", filename=out.name, size_bytes=len(payload)
+            )
+
+    revoke_started = asyncio.Event()
+    release_revoke = asyncio.Event()
+
+    class MixedParseService(FakeParseService):
+        async def parse(self, url: str) -> Any:
+            if url == u_revoke:
+                revoke_started.set()
+                await release_revoke.wait()
+            return await super().parse(url)
+
+    p_cum = SimpleNamespace(
+        platform=Platform.XHS,
+        type=PostType.IMAGE,
+        media=[
+            ImageFile(path=tmp_path / "c0.jpg", width=10, height=10),
+            ImageFile(path=tmp_path / "c1.jpg", width=10, height=10),
+        ],
+    )
+    p_mix = SimpleNamespace(
+        platform=Platform.XHS,
+        type=PostType.MULTIMEDIA,
+        media=[
+            MusicFile(path=tmp_path / "bgm.mp3", duration=1),
+            ImageFile(path=tmp_path / "p0.jpg", width=10, height=10),
+        ],
+    )
+    p_empty = SimpleNamespace(
+        platform=Platform.XHS,
+        type=PostType.IMAGE,
+        media=[ImageFile(path=tmp_path / "e0.jpg", width=10, height=10)],
+    )
+    p_ok = SimpleNamespace(
+        platform=Platform.XHS,
+        type=PostType.IMAGE,
+        media=[ImageFile(path=tmp_path / "k0.jpg", width=10, height=10)],
+    )
+    ps = MixedParseService(
+        raw_url_map={u: u for u in (u_cum, u_mix, u_empty, u_revoke, u_ceil)},
+        parse_map={u_cum: p_cum, u_mix: p_mix, u_empty: p_empty, u_revoke: p_ok, u_ceil: p_ok},
+    )
+
+    async def scenario() -> None:
+        _, secret = await store.create("iphone")
+        _, secret2 = await store.create("ipad")
+        manager = ShortcutJobManager(
+            token_store=store,
+            parse_service_factory=lambda: ps,  # type: ignore[arg-type, return-value]
+            pipeline_factory=CustomPipeline,  # type: ignore[arg-type]
+            normalizer_factory=CustomNormalizer,  # type: ignore[arg-type]
+            download_dir=dl_dir,
+            max_file_bytes=70,
+            max_spool_bytes=100,
+            job_ttl=0.5,
+            clock=lambda: now[0],
+        )
+        app = create_shortcut_app(token_store=store, extensions=[create_jobs_extension(manager)])
+        async with TestClient(TestServer(app)) as client:
+            # 1. Cumulative job size (60 + 60 > 100) fails 413 even though each item <= 70
+            r_cum = await client.post(
+                "/api/v1/jobs", json={"url": u_cum}, headers={"Authorization": f"Bearer {secret}"}
+            )
+            assert r_cum.status == 413
+
+            # 2. Mixed MusicFile + ImageFile skips MusicFile and indexes ImageFile at 0
+            r_mix = await client.post(
+                "/api/v1/jobs", json={"url": u_mix}, headers={"Authorization": f"Bearer {secret}"}
+            )
+            assert r_mix.status == 200
+            b_mix = await r_mix.json()
+            assert [item["index"] for item in b_mix["items"]] == [0]
+
+            # 3. Empty processed_list returns 422 instead of ready with items=[]
+            r_empty = await client.post(
+                "/api/v1/jobs", json={"url": u_empty}, headers={"Authorization": f"Bearer {secret}"}
+            )
+            assert r_empty.status == 422
+
+            # 4. Fractional job_ttl=0.5 uses math.ceil so ?dl= ticket works immediately
+            r_ceil = await client.post(
+                "/api/v1/jobs", json={"url": u_ceil}, headers={"Authorization": f"Bearer {secret}"}
+            )
+            assert r_ceil.status == 200
+            ticket_url = (await r_ceil.json())["items"][0]["ticket_download_path"]
+            r_dl = await client.get(ticket_url)
+            assert r_dl.status == 200
+
+            # 5. Revoking token while POST /api/v1/jobs?wait=5 is waiting returns 401
+            req_rev = asyncio.create_task(
+                client.post(
+                    "/api/v1/jobs?wait=5",
+                    json={"url": u_revoke},
+                    headers={"Authorization": f"Bearer {secret2}"},
+                )
+            )
+            await revoke_started.wait()
+            await store.revoke("ipad")
+            release_revoke.set()
+            r_rev = await req_rev
+            assert r_rev.status == 401
 
     asyncio.run(scenario())

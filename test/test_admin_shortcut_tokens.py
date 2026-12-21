@@ -2,6 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -151,7 +152,8 @@ def test_admin_shortcut_tokens_lifecycle_and_live_http(
     secret_msg = sent_messages[-1][1]
     assert "iPhone-Shortcut" in secret_msg
     secret = store.active_secrets()[0]
-    assert f"`{secret}`" in secret_msg
+    assert f"<code>{secret}</code>" in secret_msg
+    assert str(sent_messages[-1][2].get("parse_mode")) == "ParseMode.HTML"
     assert len(edited_pages) == 1
     rendered_after_create = _dump_rich(edited_pages[-1])
     assert "iPhone-Shortcut" in rendered_after_create
@@ -290,3 +292,80 @@ def test_admin_shortcut_tokens_non_admin_denied_and_en_vi_rendering(
         assert "Env-Seed" in page_dump
         assert not cjk_re.search(home_dump)
         assert not cjk_re.search(page_dump)
+
+
+def test_admin_shortcut_token_html_escaping_and_rpcerror_rollback(monkeypatch: Any, tmp_path: Path) -> None:
+    from pyrogram.errors import RPCError
+
+    from plugins.admin import handlers as admin
+    from plugins.admin.render import SHORTCUT_TOKENS
+
+    tokens_file = tmp_path / "shortcut_tokens.yaml"
+    monkeypatch.setattr("core.shortcut_tokens.SHORTCUT_TOKENS_FILE", tokens_file)
+    monkeypatch.setattr("core.shortcut_tokens.bs", SimpleNamespace(shortcut_api_tokens={}))
+    store = ShortcutTokenStore()
+    monkeypatch.setattr("plugins.admin.render.shortcut_token_store", store)
+    monkeypatch.setattr(admin, "shortcut_token_store", store)
+
+    async def fake_get_t(user_id: int) -> object:
+        return t_["en-us"]
+
+    monkeypatch.setattr(admin, "_get_t", fake_get_t)
+
+    sent_messages: list[tuple[int, str, dict[str, object]]] = []
+    edited_pages: list[object] = []
+    fail_secret_send = [False]
+
+    class FakeClient:
+        async def send_message(self, chat_id: int, text: str, **kwargs: object) -> SimpleNamespace:
+            if fail_secret_send[0] and "<code>" in text:
+                raise RPCError("flood wait")
+            sent_messages.append((chat_id, text, kwargs))
+            return SimpleNamespace(chat=SimpleNamespace(id=chat_id), id=900 + len(sent_messages))
+
+        async def delete_messages(self, chat_id: int, message_id: int) -> None:
+            return None
+
+        async def edit_message_text(self, chat_id: int, message_id: int, *, rich_message: object) -> None:
+            edited_pages.append(rich_message)
+
+    cli = FakeClient()
+    admin.PENDING.clear()
+
+    # 1. Backticks and <tag> in token name are HTML-escaped cleanly without corrupting secret
+    admin.PENDING[(10, 900)] = admin.PendingInput("shortcut_token", SHORTCUT_TOKENS, 10, 50, "prompt")
+    msg_special = SimpleNamespace(
+        id=1,
+        chat=SimpleNamespace(id=10),
+        from_user=SimpleNamespace(id=10),
+        reply_to_message_id=900,
+        forward_origin=None,
+        document=None,
+        text="Alice`s_<iPhone>",
+        caption=None,
+    )
+    asyncio.run(admin._handle_input(cli, msg_special))  # type: ignore[arg-type]
+    secret = store.active_secrets()[0]
+    secret_msg = sent_messages[-1][1]
+    assert "Alice`s_&lt;iPhone&gt;" in secret_msg
+    assert f"<code>{secret}</code>" in secret_msg
+
+    # 2. RPCError during secret send rolls back token and re-prompts without leaking secret
+    fail_secret_send[0] = True
+    admin.PENDING[(10, 950)] = admin.PendingInput("shortcut_token", SHORTCUT_TOKENS, 10, 50, "prompt")
+    msg_fail = SimpleNamespace(
+        id=2,
+        chat=SimpleNamespace(id=10),
+        from_user=SimpleNamespace(id=10),
+        reply_to_message_id=950,
+        forward_origin=None,
+        document=None,
+        text="Rollback-Token",
+        caption=None,
+    )
+    asyncio.run(admin._handle_input(cli, msg_fail))  # type: ignore[arg-type]
+    assert [info.name for info in store.list()] == ["Alice`s_<iPhone>"]
+    assert "Rollback-Token" not in [info.name for info in store.list()]
+    assert len(edited_pages) == 1  # not refreshed with false success notice
+    assert len(sent_messages) >= 2
+    assert secret not in sent_messages[-1][1]

@@ -1,4 +1,5 @@
 import asyncio
+import html
 import io
 import time
 from dataclasses import dataclass, field
@@ -8,6 +9,7 @@ from easy_ai18n import PreLocaleSelector
 from parsehub import Platform as ParsePlatform
 from pydantic import AnyUrl
 from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified, RPCError
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginUser
 from yaml import safe_dump
@@ -449,16 +451,22 @@ async def _handle_input(cli: Client, msg: Message) -> None:
 
     if created_token is not None:
         token_name, secret = created_token
-        await cli.send_message(
-            chat_id,
-            "\n\n".join(
-                [
-                    f"🔑 {_t(f'已创建快捷指令令牌：{token_name}')}",
-                    f"`{secret}`",
-                    _t("请立即复制保存，此密钥仅显示这一次。"),
-                ]
-            ),
-        )
+        try:
+            await cli.send_message(
+                chat_id,
+                "\n\n".join(
+                    [
+                        f"🔑 {html.escape(str(_t(f'已创建快捷指令令牌：{token_name}')))}",
+                        f"<code>{html.escape(secret)}</code>",
+                        html.escape(str(_t("请立即复制保存，此密钥仅显示这一次。"))),
+                    ]
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+        except RPCError as exc:
+            await shortcut_token_store.revoke({token_name})
+            await _prompt(cli, _t, pending, redact_error(exc, (secret,))[:1000])
+            return
 
     if test_url and pending.test_cookies:
         cookie_health.set_testing(pending.test_cookies, True)

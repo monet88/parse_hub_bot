@@ -119,3 +119,20 @@ def test_smoke_main_requires_token(monkeypatch: Any, capsys: Any) -> None:
     assert rc == 2
     captured = capsys.readouterr()
     assert "token" in (captured.out + captured.err).lower()
+
+
+def test_smoke_main_redacts_secrets_and_dl_tickets_in_errors(monkeypatch: Any, capsys: Any) -> None:
+    secret = "smoke-secret-value-123456"
+    ticket_url = "https://example.ts.net/api/v1/jobs/j1/files/0?dl=supersecretticket999"
+
+    async def failing_smoke(**kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError(f"failed Authorization: Bearer {secret} at {ticket_url}")
+
+    monkeypatch.setattr("scripts.shortcut_smoke.run_smoke", failing_smoke)
+    rc = main(["--token", secret, "--url", "https://www.xiaohongshu.com/explore/123"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert secret not in combined
+    assert "supersecretticket999" not in combined
+    assert "[REDACTED]" in combined

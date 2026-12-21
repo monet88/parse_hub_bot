@@ -67,18 +67,30 @@ class CookieHealth:
     def last_failed_url(self, platform_id: str) -> str | None:
         return self._last_failed_url.get(platform_id)
 
-    def record_success(self, cookie: str) -> None:
+    def record_success(self, cookie: str, *, platform_id: str | None = None) -> None:
         stat = self._stats.setdefault(self._key(cookie), CookieStat())
         stat.fail_streak = 0
         stat.alerted = False
         stat.last_success_at = time.time()
+        if platform_id is not None:
+            self._last_failed_url.pop(platform_id, None)
 
-    def record_failure(self, platform_id: str, cookie: str, error: Exception, url: str, *, alert: bool = True) -> None:
+    def record_failure(
+        self,
+        platform_id: str,
+        cookie: str,
+        error: Exception,
+        url: str,
+        *,
+        alert: bool = True,
+        update_last_failed_url: bool = True,
+    ) -> None:
         stat = self._stats.setdefault(self._key(cookie), CookieStat())
         stat.fail_streak += 1
         stat.last_failure_at = time.time()
         stat.last_error = redact_error(error, (cookie,) if cookie else ())
-        self._last_failed_url[platform_id] = url
+        if update_last_failed_url:
+            self._last_failed_url[platform_id] = url
 
         if not alert or stat.fail_streak < ALERT_FAIL_STREAK or stat.alerted or not self._notifier:
             return

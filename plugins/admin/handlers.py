@@ -569,5 +569,5 @@ async def _retry(cq: CallbackQuery, _t: PreLocaleSelector, pid: str) -> None:
         secret = getattr(result, "selected_cookie", None)
         if secret is not None:
             cookie = secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret)
-            cookie_health.record_success(cookie)
+            cookie_health.record_success(cookie, platform_id=pid)
     await cq.message.reply(f"✅ {_t('重试成功')}")

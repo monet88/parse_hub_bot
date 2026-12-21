@@ -8,6 +8,9 @@ import pytest
 os.environ["BOT_TOKEN"] = "123456:TEST_PLACEHOLDER_TOKEN"
 os.environ["API_ID"] = "12345"
 os.environ["API_HASH"] = "0123456789abcdef0123456789abcdef"
+# Keep a local .env COOKIE_SYNC_TEST_URLS from leaking into offline tests now
+# that core.config loads .env into os.environ again.
+os.environ.setdefault("COOKIE_SYNC_TEST_URLS", "")
 
 
 @pytest.fixture(autouse=True)

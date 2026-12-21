@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cookie sync</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Cookie sync</h1>
+      <p class="sub">Sends Facebook and Threads session cookies to the local bot.</p>
+    </header>
+
+    <button id="sync-now" type="button" class="primary">Sync now</button>
+    <p id="message" class="message" role="status" aria-live="polite" data-error="false"></p>
+
+    <section class="statuses" aria-label="Sync status">
+      <h2>Last sync</h2>
+      <div id="status-facebook" class="status" data-ok="">
+        <div class="status-head"><span class="platform">Facebook</span><time id="facebook-time" class="time">Never</time></div>
+        <p id="facebook-result" class="result">No sync yet</p>
+      </div>
+      <div id="status-threads" class="status" data-ok="">
+        <div class="status-head"><span class="platform">Threads</span><time id="threads-time" class="time">Never</time></div>
+        <p id="threads-result" class="result">No sync yet</p>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

@@ -228,7 +228,13 @@ class ParsePipeline:
 
         def record_download_failure(error: Exception) -> None:
             if is_facebook and selected_cookie:
-                cookie_health.record_failure("facebook", selected_cookie, error, self._raw_url or self._url)
+                cookie_health.record_failure(
+                    "facebook",
+                    selected_cookie,
+                    error,
+                    self._raw_url or self._url,
+                    update_last_failed_url=isinstance(error, LoginRequiredError),
+                )
 
         download_result = await self._step(
             self._t("下载"),
@@ -241,7 +247,7 @@ class ParsePipeline:
         if download_result is None:
             return None
         if is_facebook and selected_cookie:
-            cookie_health.record_success(selected_cookie)
+            cookie_health.record_success(selected_cookie, platform_id="facebook")
         logger.debug(f"下载完成: output_dir={download_result.output_dir}")
 
         # ── 3. 媒体处理 ──

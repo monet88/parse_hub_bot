@@ -11,3 +11,9 @@ The five canonical triage roles use the default label strings. See `docs/agents/
 ### Domain docs
 
 Single-context domain docs under the repo root. See `docs/agents/domain.md`.
+
+## Local checks and live E2E
+
+- Run `uv run python scripts/check.py` for ruff, mypy, pytest, extension node tests, and compose contract validation.
+- Never print plain `docker compose config` output when `.env` holds live secrets; use `uv run python scripts/check_compose.py` (redacted) or `docker compose config --quiet`.
+- Cookie sync manual Chrome checklist: `docs/testing/cookie-sync-manual-e2e.md`. `scripts/cookie_sync_smoke.py` uses isolated temporary data by default; `--live` snapshots `data/config/platform_config.yaml` first and prints the backup path.

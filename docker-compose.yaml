@@ -8,6 +8,9 @@ services:
     env_file:
       - path: .env
         required: false
+    command: ["python", "bot.py", "--cookie-sync-bind-all"]
+    ports:
+      - "127.0.0.1:8787:8787"
     volumes:
       - data:/app/data
       - logs:/app/logs

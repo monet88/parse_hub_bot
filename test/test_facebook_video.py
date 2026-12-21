@@ -465,6 +465,7 @@ def test_pipeline_stops_immediately_on_login_required_and_records_one_failure(
     assert stat is not None and stat.fail_streak == 1
     assert stat.last_error is not None and "secretvalue123" not in stat.last_error
     assert len(reporter.errors) == 1
+    assert health.last_failed_url("facebook") == result.raw_url
 
 
 def test_pipeline_retries_generic_download_failure_then_records_one_failure(
@@ -491,10 +492,12 @@ def test_pipeline_retries_generic_download_failure_then_records_one_failure(
     assert stat is not None and stat.fail_streak == 1
     assert stat.last_error is not None and "boom" in stat.last_error
     assert len(reporter.errors) == 1
+    assert health.last_failed_url("facebook") is None
 
 
 def test_pipeline_records_success_only_after_download_succeeds(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     health = CookieHealth()
+    health.record_failure("facebook", COOKIE, ParseError("seed"), "https://www.facebook.com/watch/?v=0", alert=False)
     result = FacebookVideoParseResult(url="https://www.facebook.com/reel/123", title="T", selected_cookie=COOKIE)
     fake_video = VideoFile(path=tmp_path / "video.mp4", width=640, height=360, duration=12)
 
@@ -508,6 +511,7 @@ def test_pipeline_records_success_only_after_download_succeeds(monkeypatch: pyte
     assert stat is not None
     assert stat.last_success_at is not None
     assert stat.fail_streak == 0
+    assert health.last_failed_url("facebook") is None
     assert reporter.errors == []
 
 
@@ -761,3 +765,4 @@ def test_pipeline_retries_transient_content_unavailable_error(monkeypatch: pytes
     assert calls == 3
     stat = health.get(COOKIE)
     assert stat is not None and stat.fail_streak == 1
+    assert health.last_failed_url("facebook") is None

@@ -184,6 +184,35 @@ ALLOWED_USER_IDS= # 允许使用解析、内联、游客和用户设置的 TG �
 - `豆瓣`
 - `微信视频号`（需要填腾讯元宝 yuanbao.tencent.com 登录后的 Cookie）
 
+### 🔄 Cookie 同步（Chrome 扩展）
+
+Facebook 和 Threads 的 Cookie 可以通过仓库内的未打包 Chrome MV3 扩展 `extension/cookie-sync/` 自动同步：扩展读取已登录 Chrome 配置中的会话 Cookie，提交到 Bot 的本机回环端点，校验通过后替换 `data/config/platform_config.yaml` 中对应平台的 Cookie 池。仅支持 `facebook` 与 `threads`；端点随 Bot 启动自动启用，无需 Token、端口或扩展设置，只需加载一次扩展。当某平台已在配置中存有 Cookie 且 Bot 因该 Cookie 失效而解析失败（Facebook 为需要登录/鉴权失败，Threads 为带 Cookie 的解析失败）时，校验会自动优先使用该最近失败链接（包括 Facebook 短链/分享链接解析失败时记录的链接）；全新安装尚无 Cookie，或重启后尚未产生此类失败链接时，若需要用已变化的 Cookie 主动校验同步，仍需先通过 `/admin` 放入种子 Cookie 或按下方说明配置可选校验链接。
+
+#### 使用
+
+1. 启动 Bot（见下方「启动方式」）。Bot 启动成功后，同步端点自动在 `127.0.0.1:8787` 监听。
+2. 在 Chrome 打开 `chrome://extensions`，开启「开发者模式」，点击「加载已解压的扩展程序」，选择仓库中的 `extension/cookie-sync/` 目录（只需加载一次）。
+3. 点击工具栏中的扩展图标，在弹窗点 **Sync now**。扩展固定向 `http://127.0.0.1:8787/cookie-sync` 提交，无需填写任何设置。
+
+#### 启动方式
+
+- **原生运行**：`uv sync` 后执行 `uv run bot.py`。Bot 启动成功后自动在 `127.0.0.1:8787` 监听，无需其他配置。宿主回环的 `8787` 端口必须空闲；若被占用，绑定失败会中止启动并触发已启动资源的清理。
+- **Docker Compose（推荐）**：执行 `docker compose up -d --build`。`docker-compose.yaml` 通过容器命令 `--cookie-sync-bind-all` 让容器内只在 Docker 转发时监听 `0.0.0.0`，并将端口固定发布为 `127.0.0.1:8787:8787`；宿主机只绑定 `127.0.0.1`，不会暴露到局域网或公网。原生运行不读取任何主机绑定环境变量，始终绑定 `127.0.0.1`。
+- **`docker run`**：需要 Cookie 同步时添加 `-p 127.0.0.1:8787:8787`，并在镜像名后执行 `python bot.py --cookie-sync-bind-all`，即可在宿主机 `127.0.0.1:8787` 访问。
+
+> 🔒 本地信任边界：同步端点面向单人使用的本机环境，仅通过宿主机回环地址 `127.0.0.1:8787` 访问，不需要 Token；端点仍会校验 `Host`/`Origin`、严格限制请求头与请求体的大小和格式、校验 Cookie 结构与会话字段，并在替换前做仅元数据校验。请不要把端口发布到 `0.0.0.0` 或公网，也不要经反向代理暴露。
+
+#### 可选：校验链接
+
+`COOKIE_SYNC_TEST_URLS` 在正常恢复流程中可留空：当 Bot 已记录该平台由 Cookie 引起的解析失败（Facebook 为需要登录/鉴权失败，Threads 为带 Cookie 的解析失败）时，校验会自动优先使用最近一次失败的链接。全新启动或重启后尚未产生失败链接、且 Cookie 已变化时，需要为对应平台配置至少一个校验链接才能主动校验同步；否则 **Sync now** 会返回“验证不可用/未配置”的脱敏提示，并保留旧 Cookie 不变。配置方式是在 `.env` 中设置 `平台 ID -> URL` 的 JSON 对象（如 `'{"facebook":"https://www.facebook.com/...","threads":"https://www.threads.com/@user/post/..."}'`），留空或未设置等同 `{}`。链接必须指向需要登录才能访问的真实内容页，公开页面无法验证 Cookie；Threads 链接必须是完整的 `https://www.threads.com/...` 或 `https://threads.com/...`，不支持 `threads.net` 或不带协议的 `threads.com/...`。
+
+#### 校验、回退与限制
+
+- 只有校验通过的新 Cookie 才会替换对应平台的 Cookie 池；校验失败或服务不可用时保留原 Cookie，扩展弹窗仅显示脱敏后的结果。Cookie 同步不会修改 `data/config/access.yaml`（`/admin` 的「允许用户」），允许用户配置不受影响；也不会改动代理或其他平台配置。
+- 手动回退方式保持不变：仍可在 `/admin` 手动替换 Cookie 并用「一键测试」验证；**失效告警**（Cookie health）仍会在 Cookie 连续解析失败 3 次时通知管理员。
+- 自动触发只会在浏览器 Cookie payload 变化时提交；如果只是 Bot 侧配置变化（例如在 `/admin` 替换 Cookie、重置 `platform_config.yaml`，或 Cookie health 进入失败状态）而浏览器 Cookie 没变，自动触发会跳过相同 payload，请手动点一次 **Sync now** 重新推送。
+- Cookie 同步只复制当前 Chrome 已登录的会话 Cookie，不能登录、不能创建 refresh token，也不能自动续期已过期的浏览器会话；浏览器会话失效时需在 Chrome 重新登录。Chrome 未运行时不会同步，重新打开后补同步；扩展还会在相关 Cookie 变化（约 4 秒防抖）和每 5 分钟定时检查时同步。
+
 <details>
 <summary>📄 手动编辑配置文件</summary>
 
@@ -304,12 +333,13 @@ platforms:
 
 ### 开发规范
 
-提交代码前请至少执行:
+执行 `uv sync` 后，提交代码前运行完整本地检查:
 
 ```bash
-ruff format && ruff check --fix && uv run mypy
-uv run pytest
+uv run python scripts/check.py
 ```
+
+该命令会运行 `ruff check`、`mypy`、`pytest`、扩展的 `node --test`，以及脱敏的 Docker Compose 契约检查。`.env` 含真实密钥时，请使用 `uv run python scripts/check_compose.py`，不要直接打印 `docker compose config` 的完整输出。
 
 ## 📄 开源协议
 

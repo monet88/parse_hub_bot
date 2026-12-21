@@ -5,6 +5,7 @@ from parsehub.utils.helpers import SecretCookie
 
 _COOKIE_LINE_RE = re.compile(r"^[^\n]*使用的 Cookie:[^\n]*(?:\n|$)", re.MULTILINE)
 _PROXY_CREDENTIALS_RE = re.compile(r"""(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/?"'#]+@""")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer)\s+[^\s]+")
 
 
 def _configured_cookie_strings() -> list[str]:
@@ -54,6 +55,7 @@ def redact_secrets(text: object, extra_secrets: Iterable[str] = ()) -> str:
     for token in sorted(tokens, key=len, reverse=True):
         result = result.replace(token, "[REDACTED]")
 
+    result = _BEARER_RE.sub(r"\1 [REDACTED]", result)
     return _PROXY_CREDENTIALS_RE.sub(r"\1[REDACTED]@", result)
 
 

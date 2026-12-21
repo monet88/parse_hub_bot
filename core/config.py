@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -47,6 +48,10 @@ class BotSettings(BaseSettings):
 
     demo_mode: bool = Field(default=False, description="启用演示模式")
 
+    cookie_sync_test_urls: Annotated[dict[str, str], NoDecode] = Field(
+        default_factory=dict, description="Cookie 同步校验链接, JSON 对象: 平台 -> URL"
+    )
+
     def model_post_init(self, __context: Any) -> None:
         """模型初始化后的操作"""
         self.sessions_path.mkdir(parents=True, exist_ok=True)
@@ -87,6 +92,30 @@ class BotSettings(BaseSettings):
         p = Path(v) if isinstance(v, str) else v
         p.mkdir(exist_ok=True, parents=True)
         return p
+
+    @field_validator("cookie_sync_test_urls", mode="before")
+    @classmethod
+    def cookie_sync_test_urls_init(cls, v: Any) -> dict[str, str]:
+        if v is None:
+            return {}
+        if isinstance(v, str):
+            if not v.strip():
+                return {}
+            try:
+                v = json.loads(v)
+            except json.JSONDecodeError as e:
+                raise ValueError("COOKIE_SYNC_TEST_URLS must be a JSON object") from e
+        if not isinstance(v, dict):
+            raise ValueError("COOKIE_SYNC_TEST_URLS must be a JSON object mapping platform IDs to URLs")
+        urls: dict[str, str] = {}
+        for key, value in v.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise ValueError("COOKIE_SYNC_TEST_URLS must map platform IDs to URL strings")
+            urls[key] = value
+        unknown = sorted(set(urls) - {"facebook", "threads"})
+        if unknown:
+            raise ValueError(f"COOKIE_SYNC_TEST_URLS contains unsupported platforms: {', '.join(unknown)}")
+        return urls
 
 
 bs = BotSettings()  # type: ignore[call-arg]

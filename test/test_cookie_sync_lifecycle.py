@@ -1,0 +1,371 @@
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from pyrogram import Client
+
+import bot as bot_module
+import plugins.parse.handlers as parse_handlers
+from bot import Bot
+
+
+def make_bot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, bind_all: bool = False, **cfg_overrides: Any
+) -> Bot:
+    def fake_client_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(Client, "__init__", fake_client_init)
+    bot = Bot(cookie_sync_bind_all=bind_all)
+    cfg = SimpleNamespace(
+        download_dir=tmp_path / "downloads",
+        debug_skip_cleanup=True,
+    )
+    for key, value in cfg_overrides.items():
+        setattr(cfg, key, value)
+    bot.cfg = cfg  # type: ignore[assignment]
+    return bot
+
+
+def install_fakes(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    *,
+    fail_menu: bool = False,
+    fail_admin_menu: bool = False,
+    fail_super_start: bool = False,
+    fail_super_stop: bool = False,
+) -> None:
+    async def fake_init_db() -> None:
+        events.append("init_db")
+
+    def fake_start_cleanup() -> None:
+        events.append("cleanup_start")
+
+    async def fake_stop_cleanup() -> None:
+        events.append("cleanup_stop")
+
+    def fake_set_notifier(fn: Any) -> None:
+        events.append("set_notifier")
+
+    async def fake_super_start(self: Any, *args: Any, **kwargs: Any) -> None:
+        events.append("super.start")
+        if fail_super_start:
+            raise RuntimeError("super start failed")
+
+    async def fake_super_stop(self: Any, *args: Any, **kwargs: Any) -> None:
+        events.append("super.stop")
+        if fail_super_stop:
+            raise RuntimeError("super stop failed")
+
+    async def fake_cancel_background_tasks() -> None:
+        events.append("cancel_background")
+
+    async def fake_cancel_tracked_tasks() -> None:
+        events.append("cancel_tracked")
+
+    async def fake_close_db() -> None:
+        events.append("close_db")
+
+    monkeypatch.setattr(bot_module, "init_db", fake_init_db)
+    monkeypatch.setattr(bot_module.parse_cache, "start_cleanup", fake_start_cleanup)
+    monkeypatch.setattr(bot_module.parse_cache, "stop_cleanup", fake_stop_cleanup)
+    monkeypatch.setattr(bot_module.cookie_health, "set_notifier", fake_set_notifier)
+    monkeypatch.setattr(Client, "start", fake_super_start)
+    monkeypatch.setattr(Client, "stop", fake_super_stop)
+    monkeypatch.setattr(bot_module, "cancel_tracked_tasks", fake_cancel_tracked_tasks)
+    monkeypatch.setattr(bot_module, "close_db", fake_close_db)
+    monkeypatch.setattr(parse_handlers, "cancel_background_tasks", fake_cancel_background_tasks)
+
+    async def fake_set_menu(self: Any) -> None:
+        events.append("set_menu")
+        if fail_menu:
+            raise RuntimeError("menu failed")
+
+    async def fake_set_admin_menu(self: Any) -> None:
+        events.append("set_admin_menu")
+        if fail_admin_menu:
+            raise RuntimeError("admin menu failed")
+
+    monkeypatch.setattr(Bot, "set_menu", fake_set_menu)
+    monkeypatch.setattr(Bot, "set_admin_menu", fake_set_admin_menu)
+
+
+def make_endpoint_class(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    *,
+    fail_start: bool = False,
+    fail_stop: bool = False,
+) -> type[Any]:
+    class RecordingEndpoint:
+        instances: list[Any] = []
+
+        def __init__(
+            self,
+            host: str = "127.0.0.1",
+            port: int = 8787,
+            service: Any = None,
+        ) -> None:
+            self.host = host
+            self.port = port
+            self.service = service
+            self.stop_calls = 0
+            RecordingEndpoint.instances.append(self)
+
+        async def start(self) -> None:
+            events.append("endpoint.start")
+            if fail_start:
+                raise RuntimeError("endpoint start failed")
+
+        async def stop(self) -> None:
+            self.stop_calls += 1
+            events.append("endpoint.stop")
+            if fail_stop:
+                raise RuntimeError("endpoint stop failed")
+
+    monkeypatch.setattr(bot_module, "CookieSyncEndpoint", RecordingEndpoint)
+    return RecordingEndpoint
+
+
+def test_start_starts_endpoint_by_default_only_after_menus(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events)
+    endpoint_cls = make_endpoint_class(monkeypatch, events)
+    bot = make_bot(monkeypatch, tmp_path)
+
+    result = asyncio.run(bot.start())
+
+    assert result is bot
+    assert events == [
+        "init_db",
+        "cleanup_start",
+        "set_notifier",
+        "super.start",
+        "set_menu",
+        "set_admin_menu",
+        "endpoint.start",
+    ]
+    assert len(endpoint_cls.instances) == 1
+    endpoint = endpoint_cls.instances[0]
+    assert endpoint.host == "127.0.0.1"
+    assert endpoint.port == 8787
+    assert endpoint.service is bot_module.cookie_sync_service
+    assert bot.cookie_sync_endpoint is endpoint
+    assert not hasattr(endpoint, "token")
+
+
+def test_native_start_fixed_loopback_ignoring_legacy_host_token_and_port_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events)
+    endpoint_cls = make_endpoint_class(monkeypatch, events)
+    monkeypatch.setenv("COOKIE_SYNC_HOST", "0.0.0.0")
+    monkeypatch.setenv("COOKIE_SYNC_TOKEN", "legacy-secret")
+    monkeypatch.setenv("COOKIE_SYNC_PORT", "9999")
+    bot = make_bot(monkeypatch, tmp_path)
+
+    asyncio.run(bot.start())
+
+    assert len(endpoint_cls.instances) == 1
+    endpoint = endpoint_cls.instances[0]
+    assert endpoint.host == "127.0.0.1"
+    assert endpoint.port == 8787
+    assert endpoint.service is bot_module.cookie_sync_service
+    assert not hasattr(endpoint, "token")
+
+
+def test_container_bind_all_flag_uses_all_interfaces_on_fixed_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events)
+    endpoint_cls = make_endpoint_class(monkeypatch, events)
+    bot = make_bot(monkeypatch, tmp_path, bind_all=True)
+
+    asyncio.run(bot.start())
+
+    assert len(endpoint_cls.instances) == 1
+    endpoint = endpoint_cls.instances[0]
+    assert endpoint.host == "0.0.0.0"
+    assert endpoint.port == 8787
+    assert endpoint.service is bot_module.cookie_sync_service
+
+
+@pytest.mark.parametrize(
+    ("fail_menu", "fail_admin_menu", "expected_events"),
+    [
+        (True, False, ["super.start", "set_menu"]),
+        (False, True, ["super.start", "set_menu", "set_admin_menu"]),
+    ],
+)
+def test_start_does_not_start_endpoint_when_menu_setup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fail_menu: bool,
+    fail_admin_menu: bool,
+    expected_events: list[str],
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events, fail_menu=fail_menu, fail_admin_menu=fail_admin_menu)
+    endpoint_cls = make_endpoint_class(monkeypatch, events)
+    bot = make_bot(monkeypatch, tmp_path)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(bot.start())
+
+    assert endpoint_cls.instances == []
+    assert bot.cookie_sync_endpoint is None
+    start_prefix = ["init_db", "cleanup_start", "set_notifier", "super.start", "set_menu"]
+    if not fail_menu:
+        start_prefix.append("set_admin_menu")
+    assert events[: len(start_prefix)] == start_prefix
+    assert events[-5:] == ["super.stop", "cleanup_stop", "cancel_background", "cancel_tracked", "close_db"]
+    assert "endpoint.start" not in events
+
+
+def test_start_leaves_endpoint_unset_when_listener_bind_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events)
+    make_endpoint_class(monkeypatch, events, fail_start=True)
+    bot = make_bot(monkeypatch, tmp_path)
+
+    with pytest.raises(RuntimeError, match="endpoint start failed"):
+        asyncio.run(bot.start())
+
+    assert bot.cookie_sync_endpoint is None
+    assert events[-6:] == [
+        "endpoint.start",
+        "super.stop",
+        "cleanup_stop",
+        "cancel_background",
+        "cancel_tracked",
+        "close_db",
+    ]
+
+
+def test_start_cleans_up_when_super_start_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events, fail_super_start=True)
+    endpoint_cls = make_endpoint_class(monkeypatch, events)
+    bot = make_bot(monkeypatch, tmp_path)
+
+    with pytest.raises(RuntimeError, match="super start failed"):
+        asyncio.run(bot.start())
+
+    assert endpoint_cls.instances == []
+    assert bot.cookie_sync_endpoint is None
+    assert events == [
+        "init_db",
+        "cleanup_start",
+        "set_notifier",
+        "super.start",
+        "super.stop",
+        "cleanup_stop",
+        "cancel_background",
+        "cancel_tracked",
+        "close_db",
+    ]
+
+
+def test_stop_continues_teardown_when_super_stop_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events, fail_super_stop=True)
+    bot = make_bot(monkeypatch, tmp_path)
+
+    with pytest.raises(RuntimeError, match="super stop failed"):
+        asyncio.run(bot.stop())
+
+    assert events == [
+        "super.stop",
+        "cleanup_stop",
+        "cancel_background",
+        "cancel_tracked",
+        "close_db",
+    ]
+
+
+def test_stop_stops_listener_first_in_try_finally_and_preserves_teardown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events)
+    endpoint_cls = make_endpoint_class(monkeypatch, events)
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    (downloads / "residue.bin").write_bytes(b"residue")
+    bot = make_bot(
+        monkeypatch,
+        tmp_path,
+        download_dir=downloads,
+        debug_skip_cleanup=False,
+    )
+    endpoint = endpoint_cls(host="127.0.0.1", port=0, service=None)
+    bot.cookie_sync_endpoint = endpoint
+
+    result = asyncio.run(bot.stop())
+
+    assert result is bot
+    assert events == [
+        "endpoint.stop",
+        "super.stop",
+        "cleanup_stop",
+        "cancel_background",
+        "cancel_tracked",
+        "close_db",
+    ]
+    assert endpoint.stop_calls == 1
+    assert bot.cookie_sync_endpoint is None
+    assert not downloads.exists()
+
+    events.clear()
+    asyncio.run(bot.stop())
+    assert events == ["super.stop", "cleanup_stop", "cancel_background", "cancel_tracked", "close_db"]
+    assert endpoint.stop_calls == 1
+
+
+def test_stop_continues_teardown_when_endpoint_stop_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events)
+    endpoint_cls = make_endpoint_class(monkeypatch, events, fail_stop=True)
+    bot = make_bot(monkeypatch, tmp_path)
+    endpoint = endpoint_cls(host="127.0.0.1", port=0, service=None)
+    bot.cookie_sync_endpoint = endpoint
+
+    with pytest.raises(RuntimeError, match="endpoint stop failed"):
+        asyncio.run(bot.stop())
+
+    assert events == [
+        "endpoint.stop",
+        "super.stop",
+        "cleanup_stop",
+        "cancel_background",
+        "cancel_tracked",
+        "close_db",
+    ]
+    assert bot.cookie_sync_endpoint is None
+
+
+def test_stop_without_endpoint_keeps_existing_teardown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events)
+    bot = make_bot(monkeypatch, tmp_path)
+
+    asyncio.run(bot.stop())
+
+    assert events == ["super.stop", "cleanup_stop", "cancel_background", "cancel_tracked", "close_db"]

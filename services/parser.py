@@ -1,6 +1,8 @@
 import re
-from typing import Self
+import subprocess
+from typing import Literal, Self
 
+import httpx
 from parsehub import ParseHub, Platform
 from parsehub.errors import ParseHubError
 from parsehub.types import (
@@ -34,6 +36,46 @@ _CANDIDATE_URL_RE = re.compile(
     rf"/(?=[{_URL_CHARS}]*[a-z0-9])[{_URL_CHARS}]+)"
 )
 _TRAILING_PUNCTUATION = ".,;:!?'`)}>"
+
+_TRANSIENT_TYPES = (TimeoutError, OSError, subprocess.SubprocessError, httpx.HTTPError)
+_HTTP_503_RE = re.compile(r"(?i)\bHTTP(?:\s+Error)?\s+(?:407|429|5\d{2})\b")
+_HTTP_4XX_RE = re.compile(r"(?i)\bHTTP(?:\s+Error)?\s+(?!407\b|429\b)4\d{2}\b")
+_TRANSPORT_503_RE = re.compile(  # verified vs yt_dlp/networking/{_requests,_urllib,_curlcffi,_helper}.py & socks.py
+    r"(?i)(?:\b(?:ProxyError|SSLError|CertificateVerifyError|TransportError|IncompleteRead|"
+    r"ConnectTimeoutError|ReadTimeoutError|MaxRetryError|NewConnectionError|NameResolutionError|"
+    r"URLError|CurlError)\b|curl:\s*\(\d+\)|tunnel connection failed|"
+    r"\b(?:proxy\s+(?:error|fail\w*|connection|server|refused|unreachable|auth\w*)|connect to proxy)\b|"
+    r"\bsocks[45]?\b.*?\b(?:error|fail\w*|reject\w*|unreachable|refused)\b|"
+    r"\b(?:timed?\s*out|(?:socket|connect(?:ion)?|read|request|network|ssl|tls)\s+timeout)\b|"
+    r"getaddrinfo failed|name or service not known|temporary failure in name resolution|"
+    r"nodename nor servname|no address associated with hostname|failed to resolve|"
+    r"\bdns\s+(?:error|fail\w*|lookup|resolution)\b|network is unreachable|no route to host|"
+    r"host is unreachable|connection (?:refused|reset|aborted|closed)|remote end closed connection|"
+    r"unexpected eof|error reading response|\bSSL:\s*[A-Z0-9_]+|\bTLS(?:/SSL)?\s+(?:handshake|connect|error))"
+)
+
+
+def classify_validation_error(exc: BaseException) -> Literal[422, 503]:
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, _TRANSIENT_TYPES):
+            return 503
+        msg = cur.message if isinstance(cur, ParseHubError) else str(cur)
+        if _HTTP_503_RE.search(msg) or (not _HTTP_4XX_RE.search(msg) and _TRANSPORT_503_RE.search(msg)):
+            return 503
+        for att in getattr(cur, "attempts", ()) or ():
+            if isinstance(err := getattr(att, "error", None), BaseException):
+                stack.append(err)
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        elif not cur.__suppress_context__ and cur.__context__ is not None:
+            stack.append(cur.__context__)
+    return 422 if isinstance(exc, ParseHubError) else 503
 
 
 def _trim_url(url: str) -> str:
@@ -165,7 +207,7 @@ class ParseService:
                     if failed := _cookie_failure(pr):
                         cookie_health.record_failure(p.id, cookie_value, failed.error, candidate_url)
                     else:
-                        cookie_health.record_success(cookie_value)
+                        cookie_health.record_success(cookie_value, platform_id=p.id)
                 return pr
             except Exception as e:
                 logger.warning(
@@ -211,8 +253,8 @@ class ParseService:
                     raise
         raise
 
-    async def test_cookie(self, url: str, cookie: str) -> None:
-        """用指定 cookie 解析一次, 结果计入该 cookie 的统计"""
+    async def test_cookie(self, url: str, cookie: str, *, record_health: bool = True) -> None:
+        """用指定 cookie 解析一次; record_health=False 时只做元数据校验, 不写 CookieHealth"""
         match = self._first_supported_candidate(url)
         if match is None:
             raise ValueError("不支持的平台")
@@ -223,20 +265,24 @@ class ParseService:
                 canonical = await resolve_facebook_url(candidate_url, cookie=cookie, proxy=proxy)
                 await parse_facebook_video(canonical, cookie=cookie, proxy=proxy)
             except Exception as e:
-                cookie_health.record_failure("facebook", cookie, e, candidate_url, alert=False)
+                if record_health:
+                    cookie_health.record_failure("facebook", cookie, e, candidate_url, alert=False)
                 raise
-            cookie_health.record_success(cookie)
+            if record_health:
+                cookie_health.record_success(cookie, platform_id="facebook")
             return
         try:
             pr = await self.parser.parse(candidate_url, cookie=cookie, proxy=pl_cfg.roll_parser_proxy(p.id))
         except Exception as e:
-            if _used_cookie(e):
+            if record_health and _used_cookie(e):
                 cookie_health.record_failure(p.id, cookie, e, candidate_url, alert=False)
             raise
         if failed := _cookie_failure(pr):
-            cookie_health.record_failure(p.id, cookie, failed.error, candidate_url, alert=False)
+            if record_health:
+                cookie_health.record_failure(p.id, cookie, failed.error, candidate_url, alert=False)
             raise failed.error
-        cookie_health.record_success(cookie)
+        if record_health:
+            cookie_health.record_success(cookie, platform_id=p.id)
 
     async def get_raw_url(self, url: str, clean_all: bool = True) -> str:
         match = self._first_supported_candidate(url)

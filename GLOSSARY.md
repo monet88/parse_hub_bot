@@ -34,6 +34,32 @@ _Avoid_: personal cookies, per-user credentials
 The common platform-facing identity used for every **Team member**'s fetches, using the **Shared platform credentials** and configured proxy policy.
 _Avoid_: team account, shared login
 
+### Credential synchronization
+
+**Cookie-requiring platform**:
+A **Supported platform** whose downloads need **Shared platform credentials**; currently Facebook and Threads.
+_Avoid_: login platform, cookie platform
+
+**Cookie sync**:
+The **Owner**'s transfer of current browser session cookies from a logged-in Chrome profile for a **Cookie-requiring platform** into the bot. It replaces **Shared platform credentials** only after validation and never signs in or renews a session.
+_Avoid_: cookie refresh, auto-renewal, token refresh, auto-login
+
+**Candidate cookie**:
+A browser cookie string submitted through **Cookie sync** for a **Cookie-requiring platform**, not yet accepted as **Shared platform credentials**.
+_Avoid_: new cookie, pending cookie
+
+**Validation URL**:
+A login-requiring **Supported platform** content URL used to verify a **Candidate cookie** through metadata-only parsing before it can replace **Shared platform credentials**; it comes from `COOKIE_SYNC_TEST_URLS` or the platform's last cookie-attributed failed content link.
+_Avoid_: test link, sample link
+
+**Cookie sync endpoint**:
+The loopback-only boundary at `127.0.0.1:8787`, requiring no token, through which the **Cookie sync extension** submits a **Candidate cookie** to the bot for the single **Owner**.
+_Avoid_: webhook, public API
+
+**Cookie sync extension**:
+The unpacked Chrome MV3 extension loaded once in the **Owner**'s logged-in Chrome profile that submits **Candidate cookies** for **Cookie-requiring platforms** to the fixed **Cookie sync endpoint** (`http://127.0.0.1:8787/cookie-sync`).
+_Avoid_: cookie bot, browser bot
+
 ### Media requests
 
 **Supported platform**:

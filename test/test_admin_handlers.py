@@ -41,14 +41,14 @@ def test_retry_facebook_records_cookie_health_success(monkeypatch: pytest.Monkey
         replies.append(text)
 
     cq = SimpleNamespace(message=SimpleNamespace(reply=reply), answer=answer)
-    recorded: list[str] = []
+    recorded: list[tuple[str, str | None]] = []
 
     class FakeHealth:
         def last_failed_url(self, pid: str) -> str:
             return "https://www.facebook.com/watch/?v=1"
 
-        def record_success(self, cookie: str) -> None:
-            recorded.append(cookie)
+        def record_success(self, cookie: str, *, platform_id: str | None = None) -> None:
+            recorded.append((cookie, platform_id))
 
     class FakeParseService:
         async def parse(self, url: str) -> object:
@@ -57,7 +57,7 @@ def test_retry_facebook_records_cookie_health_success(monkeypatch: pytest.Monkey
     monkeypatch.setattr(admin, "cookie_health", FakeHealth())
     monkeypatch.setattr(admin, "ParseService", FakeParseService)
     asyncio.run(admin._retry(cq, lambda s: s, "facebook"))  # type: ignore[arg-type]
-    assert recorded == ["c_user=1; xs=secret"]
+    assert recorded == [("c_user=1; xs=secret", "facebook")]
     assert replies == ["✅ 重试成功"]
     assert len(answers) == 1
 

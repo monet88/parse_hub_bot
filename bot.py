@@ -1,5 +1,6 @@
 import asyncio
 import shutil
+import sys
 from functools import partial
 from typing import Any
 
@@ -15,7 +16,7 @@ from i18n import ISO639_MAP
 from log import logger, setup_logging
 from plugins.admin.alert import send_cookie_alert
 from plugins.helpers import ADMIN_COMMANDS, COMMANDS
-from services import cookie_health, parse_cache
+from services import CookieSyncEndpoint, cookie_health, cookie_sync_service, parse_cache
 from utils.helpers import cancel_tracked_tasks
 from utils.redaction import redact_error
 
@@ -27,8 +28,10 @@ if bs.debug:
 
 
 class Bot(Client):
-    def __init__(self) -> None:
+    def __init__(self, *, cookie_sync_bind_all: bool = False) -> None:
         self.cfg = bs
+        self.cookie_sync_bind_all = cookie_sync_bind_all
+        self.cookie_sync_endpoint: CookieSyncEndpoint | None = None
 
         super().__init__(
             self.cfg.bot_session_name,
@@ -47,23 +50,67 @@ class Bot(Client):
 
         parse_cache.start_cleanup()
         cookie_health.set_notifier(partial(send_cookie_alert, self))
-        await super().start(*args, **kwargs)
-        await self.set_menu()
-        await self.set_admin_menu()
+        try:
+            await super().start(*args, **kwargs)
+            await self.set_menu()
+            await self.set_admin_menu()
+            await self._start_cookie_sync()
+        except Exception:
+            try:
+                await self.stop()
+            except Exception:
+                logger.exception("Startup cleanup failed")
+            raise
         return self
 
     async def stop(self, *args: Any, **kwargs: Any) -> Client:
         from plugins.parse.handlers import cancel_background_tasks
 
-        await super().stop(*args, **kwargs)
-        await parse_cache.stop_cleanup()
-        await cancel_background_tasks()
-        await cancel_tracked_tasks()
-        await close_db()
-        # 结束时清理下载残留
-        if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:
-            shutil.rmtree(self.cfg.download_dir, ignore_errors=True)
+        endpoint = getattr(self, "cookie_sync_endpoint", None)
+        self.cookie_sync_endpoint = None
+        first_error: BaseException | None = None
+        if endpoint is not None:
+            try:
+                await endpoint.stop()
+            except BaseException as exc:
+                first_error = exc
+        try:
+            await super().stop(*args, **kwargs)
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+        cleanup_steps: tuple[tuple[str, Any], ...] = (
+            ("parse_cache.stop_cleanup", parse_cache.stop_cleanup),
+            ("cancel_background_tasks", cancel_background_tasks),
+            ("cancel_tracked_tasks", cancel_tracked_tasks),
+            ("close_db", close_db),
+        )
+        for name, step in cleanup_steps:
+            try:
+                await step()
+            except BaseException as exc:
+                logger.error(f"Shutdown cleanup failed: step={name}, error={redact_error(exc)}")
+                if first_error is None:
+                    first_error = exc
+        try:
+            if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:
+                shutil.rmtree(self.cfg.download_dir, ignore_errors=True)
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+        if first_error is not None:
+            raise first_error
         return self
+
+    async def _start_cookie_sync(self) -> None:
+        host = "0.0.0.0" if self.cookie_sync_bind_all else "127.0.0.1"
+        endpoint = CookieSyncEndpoint(
+            host=host,
+            port=8787,
+            service=cookie_sync_service,
+        )
+        await endpoint.start()
+        self.cookie_sync_endpoint = endpoint
 
     async def set_menu(self) -> None:
         commands = await self.get_bot_commands()
@@ -99,5 +146,8 @@ class Bot(Client):
 
 
 if __name__ == "__main__":
-    bot = Bot()
+    bind_all = "--cookie-sync-bind-all" in sys.argv[1:]
+    if bind_all:
+        sys.argv = [sys.argv[0], *(arg for arg in sys.argv[1:] if arg != "--cookie-sync-bind-all")]
+    bot = Bot(cookie_sync_bind_all=bind_all)
     bot.run()

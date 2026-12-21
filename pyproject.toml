@@ -48,6 +48,8 @@ dev = [
     "easy-ai18n[builder]>=1.2.1",
     "mypy>=2.1.0",
     "pytest>=9.1.1",
+    "pytest-timeout>=2.4.0",
+    "ruff>=0.15.0",
 ]
 
 [tool.mypy]
@@ -64,6 +66,8 @@ no_implicit_optional = true
 testpaths = ["test"]
 pythonpath = ["."]
 python_files = ["test_*.py"]
+timeout = 60
+timeout_method = "thread"
 
 [tool.pyright]
 venvPath = "."

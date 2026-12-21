@@ -26,6 +26,7 @@ from .settings import (
     SettingsService,
     UserSettingsTarget,
 )
+from .shortcut_api import ShortcutEndpoint
 from .user import UserService
 
 __all__ = [
@@ -56,6 +57,7 @@ __all__ = [
     "StatusReporter",
     "cookie_health",
     "CookieSyncEndpoint",
+    "ShortcutEndpoint",
     "CookieSyncResult",
     "CookieSyncService",
     "cookie_sync_service",

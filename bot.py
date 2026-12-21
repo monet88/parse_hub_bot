@@ -16,7 +16,7 @@ from i18n import ISO639_MAP
 from log import logger, setup_logging
 from plugins.admin.alert import send_cookie_alert
 from plugins.helpers import ADMIN_COMMANDS, COMMANDS
-from services import CookieSyncEndpoint, cookie_health, cookie_sync_service, parse_cache
+from services import CookieSyncEndpoint, ShortcutEndpoint, cookie_health, cookie_sync_service, parse_cache
 from utils.helpers import cancel_tracked_tasks
 from utils.redaction import redact_error
 
@@ -28,10 +28,12 @@ if bs.debug:
 
 
 class Bot(Client):
-    def __init__(self, *, cookie_sync_bind_all: bool = False) -> None:
+    def __init__(self, *, cookie_sync_bind_all: bool = False, shortcut_bind_all: bool = False) -> None:
         self.cfg = bs
         self.cookie_sync_bind_all = cookie_sync_bind_all
+        self.shortcut_bind_all = shortcut_bind_all
         self.cookie_sync_endpoint: CookieSyncEndpoint | None = None
+        self.shortcut_endpoint: ShortcutEndpoint | None = None
 
         super().__init__(
             self.cfg.bot_session_name,
@@ -55,6 +57,7 @@ class Bot(Client):
             await self.set_menu()
             await self.set_admin_menu()
             await self._start_cookie_sync()
+            await self._start_shortcut_api()
         except Exception:
             try:
                 await self.stop()
@@ -68,12 +71,16 @@ class Bot(Client):
 
         endpoint = getattr(self, "cookie_sync_endpoint", None)
         self.cookie_sync_endpoint = None
+        shortcut_endpoint = getattr(self, "shortcut_endpoint", None)
+        self.shortcut_endpoint = None
         first_error: BaseException | None = None
-        if endpoint is not None:
-            try:
-                await endpoint.stop()
-            except BaseException as exc:
-                first_error = exc
+        for ep in (endpoint, shortcut_endpoint):
+            if ep is not None:
+                try:
+                    await ep.stop()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
         try:
             await super().stop(*args, **kwargs)
         except BaseException as exc:
@@ -112,6 +119,16 @@ class Bot(Client):
         await endpoint.start()
         self.cookie_sync_endpoint = endpoint
 
+    async def _start_shortcut_api(self) -> None:
+        host = "0.0.0.0" if self.shortcut_bind_all else "127.0.0.1"
+        endpoint = ShortcutEndpoint(
+            host=host,
+            port=8788,
+            bind_all=self.shortcut_bind_all,
+        )
+        await endpoint.start()
+        self.shortcut_endpoint = endpoint
+
     async def set_menu(self) -> None:
         commands = await self.get_bot_commands()
         expected = [(k, str(v[self.cfg.language])) for k, v in COMMANDS.items()]
@@ -146,8 +163,12 @@ class Bot(Client):
 
 
 if __name__ == "__main__":
-    bind_all = "--cookie-sync-bind-all" in sys.argv[1:]
-    if bind_all:
-        sys.argv = [sys.argv[0], *(arg for arg in sys.argv[1:] if arg != "--cookie-sync-bind-all")]
-    bot = Bot(cookie_sync_bind_all=bind_all)
+    cookie_sync_bind_all = "--cookie-sync-bind-all" in sys.argv[1:]
+    shortcut_bind_all = "--shortcut-bind-all" in sys.argv[1:]
+    if cookie_sync_bind_all or shortcut_bind_all:
+        sys.argv = [
+            sys.argv[0],
+            *(arg for arg in sys.argv[1:] if arg not in ("--cookie-sync-bind-all", "--shortcut-bind-all")),
+        ]
+    bot = Bot(cookie_sync_bind_all=cookie_sync_bind_all, shortcut_bind_all=shortcut_bind_all)
     bot.run()

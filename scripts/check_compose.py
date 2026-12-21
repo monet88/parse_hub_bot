@@ -6,13 +6,23 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_PORT = {
-    "mode": "ingress",
-    "host_ip": "127.0.0.1",
-    "target": 8787,
-    "published": "8787",
-    "protocol": "tcp",
-}
+EXPECTED_PORTS = [
+    {
+        "mode": "ingress",
+        "host_ip": "127.0.0.1",
+        "target": 8787,
+        "published": "8787",
+        "protocol": "tcp",
+    },
+    {
+        "mode": "ingress",
+        "host_ip": "127.0.0.1",
+        "target": 8788,
+        "published": "8788",
+        "protocol": "tcp",
+    },
+]
+EXPECTED_COMMAND = ["python", "bot.py", "--cookie-sync-bind-all", "--shortcut-bind-all"]
 
 
 def validate_compose(data: Any) -> list[str]:
@@ -23,10 +33,10 @@ def validate_compose(data: Any) -> list[str]:
     service = services.get("bot") if isinstance(services, dict) else None
     if not isinstance(service, dict):
         return ["missing services.bot"]
-    if service.get("ports") != [EXPECTED_PORT]:
-        errors.append("bot must publish only 127.0.0.1:8787:8787")
-    if service.get("command") != ["python", "bot.py", "--cookie-sync-bind-all"]:
-        errors.append("bot command must pass --cookie-sync-bind-all")
+    if service.get("ports") != EXPECTED_PORTS:
+        errors.append("bot must publish only 127.0.0.1:8787:8787 and 127.0.0.1:8788:8788")
+    if service.get("command") != EXPECTED_COMMAND:
+        errors.append("bot command must pass --cookie-sync-bind-all and --shortcut-bind-all")
     environment = service.get("environment")
     if isinstance(environment, dict) and any(
         str(key).startswith("COOKIE_SYNC_") and str(key) != "COOKIE_SYNC_TEST_URLS" for key in environment
@@ -78,7 +88,7 @@ def main() -> int:
         for error in errors:
             print(f"check_compose: {error}")
         return 1
-    print("check_compose: OK (host 127.0.0.1:8787, bind-all command, named data/logs volumes)")
+    print("check_compose: OK (host 127.0.0.1:8787 & 127.0.0.1:8788, bind-all command, named data/logs volumes)")
     return 0
 
 

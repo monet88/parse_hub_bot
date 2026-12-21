@@ -17,6 +17,7 @@ from log import logger, setup_logging
 from plugins.admin.alert import send_cookie_alert
 from plugins.helpers import ADMIN_COMMANDS, COMMANDS
 from services import CookieSyncEndpoint, ShortcutEndpoint, cookie_health, cookie_sync_service, parse_cache
+from services.shortcut_jobs import SPOOL_DIR_NAME
 from utils.helpers import cancel_tracked_tasks
 from utils.redaction import redact_error
 
@@ -52,6 +53,7 @@ class Bot(Client):
 
         parse_cache.start_cleanup()
         cookie_health.set_notifier(partial(send_cookie_alert, self))
+        shutil.rmtree(self.cfg.download_dir / SPOOL_DIR_NAME, ignore_errors=True)
         try:
             await super().start(*args, **kwargs)
             await self.set_menu()
@@ -100,6 +102,7 @@ class Bot(Client):
                 if first_error is None:
                     first_error = exc
         try:
+            shutil.rmtree(self.cfg.download_dir / SPOOL_DIR_NAME, ignore_errors=True)
             if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:
                 shutil.rmtree(self.cfg.download_dir, ignore_errors=True)
         except BaseException as exc:

@@ -1,0 +1,19 @@
+# Coding Standards
+
+Review-time invariants for `parse_hub_bot` (used by `code-review`; automated lint/type/compose rules live in `pyproject.toml` and `scripts/check.py`).
+
+## Asyncio & Subprocesses
+- **Cancellation-safe cleanup:** Release stream leases, locks, or refcounts synchronously inside `finally:` (or `asyncio.shield` if async cleanup is unavoidable) so client disconnects never leak pinned state.
+- **Process-tree teardown:** On `TimeoutError` or `BaseException`, shield subprocess tree termination (`asyncio.shield`) and issue synchronous `proc.kill()` on `CancelledError` so `ffmpeg`/`yt-dlp` never orphan.
+
+## Media & FFmpeg
+- **Exact stream mapping:** Pass probed `ffprobe` stream indices (`-map 0:{idx}`) instead of positional `0:v:0` so embedded `attached_pic` cover streams are never selected as video.
+- **Target client compatibility:** Gate video stream-copy on pixel format (`pix_fmt` 4:2:0 for iOS Photos) as well as codec; decode animated WebP frame-by-frame via Pillow rather than assuming single-pass `ffmpeg` WebP support.
+
+## Bounded State & Eviction
+- **Self-eviction guard:** Protect the just-completed or currently served job (`protect_job_id`) when enforcing capacity/TTL caps so a `200 ready` response never immediately `404`s.
+- **Bounded external buckets:** Cap every in-memory map keyed by external input (client IPs, pending prompts, jobs) and prune expired empty entries.
+
+## Secrets & Test Isolation
+- **Atomic secret files:** On POSIX, create secret temp files with `os.open(..., 0o600)` before writing; strip raw values from YAML/Pydantic errors (`include_input=False`) and keep secrets out of panel notices and exports.
+- **Global test isolation:** Every new live-managed config store must register an `autouse` isolation fixture in `test/conftest.py` so host `.env` or `data/config/*.yaml` never leak into `pytest`.

@@ -1,4 +1,5 @@
 import re
+import sys
 from collections.abc import Iterable
 
 from parsehub.utils.helpers import SecretCookie
@@ -6,14 +7,61 @@ from parsehub.utils.helpers import SecretCookie
 _COOKIE_LINE_RE = re.compile(r"^[^\n]*使用的 Cookie:[^\n]*(?:\n|$)", re.MULTILINE)
 _PROXY_CREDENTIALS_RE = re.compile(r"""(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/?"'#]+@""")
 _BEARER_RE = re.compile(r"(?i)\b(Bearer)\s+[^\s]+")
+_DL_TICKET_RE = re.compile(r"([?&]dl=)[^&\s\"'<>]+")
+
+
+def _loaded_bs() -> object | None:
+    for mod_name in ("core", "core.config"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "bs"):
+            return getattr(mod, "bs", None)
+    return None
+
+
+def _configured_shortcut_tokens() -> list[str]:
+    secrets: list[str] = []
+    min_len = 16
+    cfg_mod = sys.modules.get("core.config")
+    if cfg_mod is not None:
+        configured_min = getattr(cfg_mod, "SHORTCUT_MIN_TOKEN_LENGTH", None)
+        if isinstance(configured_min, int) and configured_min > 0:
+            min_len = configured_min
+
+    bs_obj = _loaded_bs()
+    api_tokens = getattr(bs_obj, "shortcut_api_tokens", None) if bs_obj is not None else None
+    if isinstance(api_tokens, dict):
+        secrets.extend(v for v in api_tokens.values() if isinstance(v, str) and len(v) >= min_len)
+
+    tokens_mod = sys.modules.get("core.shortcut_tokens")
+    store = getattr(tokens_mod, "shortcut_token_store", None) if tokens_mod is not None else None
+    if store is not None:
+        try:
+            secrets.extend(v for v in store.active_secrets() if isinstance(v, str) and len(v) >= min_len)
+        except Exception:
+            pass
+    return secrets
+
+
+def _configured_bot_secrets() -> list[str]:
+    bs_obj = _loaded_bs()
+    if bs_obj is None:
+        return []
+    secrets: list[str] = []
+    for attr in ("bot_token", "api_hash"):
+        value = getattr(bs_obj, attr, None)
+        if isinstance(value, str) and len(value) >= 8:
+            secrets.append(value)
+    return secrets
 
 
 def _configured_cookie_strings() -> list[str]:
-    # Lazy import: core.platform_config also logs through this helper while
-    # pl_cfg itself is still being constructed.
-    try:
-        from core import pl_cfg
-    except Exception:
+    pl_cfg = None
+    for mod_name in ("core", "core.platform_config"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "pl_cfg"):
+            pl_cfg = getattr(mod, "pl_cfg", None)
+            break
+    if pl_cfg is None or not hasattr(pl_cfg, "platforms"):
         return []
     cookies: list[str] = []
     for platform in pl_cfg.platforms.values():
@@ -48,7 +96,7 @@ def redact_secrets(text: object, extra_secrets: Iterable[str] = ()) -> str:
 
     if isinstance(extra_secrets, str):
         extra_secrets = (extra_secrets,)
-    tokens: set[str] = set()
+    tokens: set[str] = {secret for secret in (*_configured_shortcut_tokens(), *_configured_bot_secrets()) if secret}
     for cookie in (*_configured_cookie_strings(), *extra_secrets):
         if cookie:
             tokens |= {token for token in _cookie_tokens(str(cookie)) if token}
@@ -56,6 +104,7 @@ def redact_secrets(text: object, extra_secrets: Iterable[str] = ()) -> str:
         result = result.replace(token, "[REDACTED]")
 
     result = _BEARER_RE.sub(r"\1 [REDACTED]", result)
+    result = _DL_TICKET_RE.sub(r"\1[REDACTED]", result)
     return _PROXY_CREDENTIALS_RE.sub(r"\1[REDACTED]@", result)
 
 

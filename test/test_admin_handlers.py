@@ -241,12 +241,27 @@ def test_admin_users_panel_add_by_text_forward_and_delete(
     assert is_parse_allowed(303) is True
     assert build_page(t_["en-us"], USERS) is not None
 
-    # 5. Navigating away with open clears lingering prompts
+    # 5. Navigating away with open clears and deletes lingering prompts; stale replies are deleted safely
     admin.PENDING[(10, 350)] = admin.PendingInput("users", USERS, 10, 50, "prompt")
     cq_open = SimpleNamespace(data="adm|open|home", from_user=SimpleNamespace(id=10), message=panel_msg, answer=answer)
     asyncio.run(admin.admin_callback(cli, cq_open))  # type: ignore[arg-type]
     assert (10, 350) not in admin.PENDING
+    assert (10, 350) in deleted
     assert asyncio.run(admin._pending_input(None, cli, msg_fwd)) is False  # type: ignore[arg-type]
+
+    stale_reply = SimpleNamespace(
+        id=351,
+        chat=SimpleNamespace(id=10),
+        from_user=SimpleNamespace(id=10),
+        reply_to_message_id=350,
+        forward_origin=None,
+        document=None,
+        text="secret-cookie-leak",
+        caption=None,
+    )
+    assert asyncio.run(admin._pending_input(None, cli, stale_reply)) is True  # type: ignore[arg-type]
+    asyncio.run(admin._handle_input(cli, stale_reply))  # type: ignore[arg-type]
+    assert (10, 351) in deleted
 
     # 6. Expired pending prompts are pruned and never intercept later forwards
     expired = admin.PendingInput("users", USERS, 10, 50, "prompt", expires_at=0.0)
@@ -254,7 +269,7 @@ def test_admin_users_panel_add_by_text_forward_and_delete(
     assert asyncio.run(admin._pending_input(None, cli, msg_fwd)) is False  # type: ignore[arg-type]
     assert (10, 360) not in admin.PENDING
 
-    # 7. Closing panel with Done clears lingering prompts so later forwards are not intercepted
+    # 7. Closing panel with Done clears lingering prompts and marks panel closed
     admin.PENDING[(10, 400)] = admin.PendingInput("users", USERS, 10, 50, "prompt")
     panel_msg.reply_to_message = None
     panel_msg.delete = answer
@@ -263,8 +278,53 @@ def test_admin_users_panel_add_by_text_forward_and_delete(
     assert (10, 400) not in admin.PENDING
     assert asyncio.run(admin._pending_input(None, cli, msg_fwd)) is False  # type: ignore[arg-type]
 
+    # 8. _refresh_panel skips editing closed or navigated panels without spawning duplicates
+    edits_before = len(edited_pages)
+    stale_pending = admin.PendingInput("users", USERS, 10, 50, "prompt", panel_gen=0)
+    asyncio.run(admin._refresh_panel(cli, t_["en-us"], stale_pending, "done"))  # type: ignore[arg-type]
+    assert len(edited_pages) == edits_before
 
-def test_en_us_translations_cover_all_ui_strings_without_cjk_or_broken_placeholders() -> None:
+    # 9. _prompt HTML-escapes error strings containing <tags>
+    sent_prompt_kwargs: list[dict[str, Any]] = []
+    orig_send = cli.send_message
+
+    async def capture_send(chat_id: int, text: str, **kwargs: Any) -> SimpleNamespace:
+        sent_prompt_kwargs.append(kwargs)
+        return await orig_send(chat_id, text, **kwargs)
+
+    cli.send_message = capture_send  # type: ignore[method-assign]
+    asyncio.run(admin._prompt(cli, t_["en-us"], admin.PendingInput("users", USERS, 10, 99, "prompt"), "<bad_tag>"))  # type: ignore[arg-type]
+    assert "&lt;bad_tag&gt;" in prompts[-1]
+    assert str(sent_prompt_kwargs[-1].get("parse_mode")) == "ParseMode.HTML"
+
+    # 10. delpf clears selection, bumps PANEL_GEN, and deletes lingering prompts
+    gen_before = admin.PANEL_GEN.get((10, 50), 0)
+    admin.PENDING[(10, 410)] = admin.PendingInput("users", USERS, 10, 50, "prompt", panel_gen=gen_before)
+    admin.SELECTIONS[(10, 50)] = ("facebook", {"c": {"abc"}})
+    monkeypatch.setattr(admin.platform_config_service, "edit", lambda fn: asyncio.sleep(0))
+    cq_delpf = SimpleNamespace(
+        data="adm|delpf|facebook", from_user=SimpleNamespace(id=10), message=panel_msg, answer=answer
+    )
+    asyncio.run(admin.admin_callback(cli, cq_delpf))  # type: ignore[arg-type]
+    assert (10, 410) in deleted
+    assert (10, 50) not in admin.SELECTIONS
+    assert admin.PANEL_GEN[(10, 50)] == gen_before + 1
+
+    # 11. cancel records STALE_PROMPTS and suppresses RPCError when deleting prompt
+    from pyrogram.errors import RPCError
+
+    async def fail_delete() -> None:
+        raise RPCError("message already deleted")
+
+    admin.PENDING[(10, 420)] = admin.PendingInput("users", USERS, 10, 50, "prompt")
+    cancel_msg = SimpleNamespace(id=420, chat=SimpleNamespace(id=10), delete=fail_delete)
+    cq_cancel = SimpleNamespace(data="adm|cancel", from_user=SimpleNamespace(id=10), message=cancel_msg, answer=answer)
+    asyncio.run(admin.admin_callback(cli, cq_cancel))  # type: ignore[arg-type]
+    assert (10, 420) not in admin.PENDING
+    assert (10, 420) in admin.STALE_PROMPTS
+
+
+def test_translations_cover_all_ui_strings_without_cjk_or_broken_placeholders() -> None:
     import ast
     import re
 
@@ -272,7 +332,10 @@ def test_en_us_translations_cover_all_ui_strings_without_cjk_or_broken_placehold
     from yaml import safe_load
 
     repo_root = Path(__file__).resolve().parents[1]
-    en_map = safe_load((repo_root / "i18n" / "en-us.yaml").read_text(encoding="utf-8")) or {}
+    locale_maps = {
+        lang: safe_load((repo_root / "i18n" / f"{lang}.yaml").read_text(encoding="utf-8")) or {}
+        for lang in ("en-us", "vi-vn")
+    }
     parser = ASTParser(func_names=["t_", "_t"], sep=" ")
     cjk_re = re.compile(r"[\u4e00-\u9fff]")
 
@@ -282,8 +345,11 @@ def test_en_us_translations_cover_all_ui_strings_without_cjk_or_broken_placehold
         src = py.read_text(encoding="utf-8")
         for item in parser.extract_all(node=ast.parse(src), source_path=py, source=src):
             key = item.string.id
-            assert key in en_map, f"Missing en-us translation for {py}: {item.string!r} ({key})"
-            translated = str(en_map[key])
-            assert not cjk_re.search(translated), f"Chinese leftover in en-us {key}: {translated!r}"
-            for placeholder in item.variables:
-                assert placeholder in translated, f"Placeholder {placeholder} missing in en-us {key}: {translated!r}"
+            for lang, lang_map in locale_maps.items():
+                assert key in lang_map, f"Missing {lang} translation for {py}: {item.string!r} ({key})"
+                translated = str(lang_map[key])
+                assert not cjk_re.search(translated), f"Chinese leftover in {lang} {key}: {translated!r}"
+                for placeholder in item.variables:
+                    assert placeholder in translated, (
+                        f"Placeholder {placeholder} missing in {lang} {key}: {translated!r}"
+                    )

@@ -16,7 +16,8 @@ from i18n import ISO639_MAP
 from log import logger, setup_logging
 from plugins.admin.alert import send_cookie_alert
 from plugins.helpers import ADMIN_COMMANDS, COMMANDS
-from services import CookieSyncEndpoint, cookie_health, cookie_sync_service, parse_cache
+from services import CookieSyncEndpoint, ShortcutEndpoint, cookie_health, cookie_sync_service, parse_cache
+from services.shortcut_jobs import SPOOL_DIR_NAME
 from utils.helpers import cancel_tracked_tasks
 from utils.redaction import redact_error
 
@@ -28,10 +29,13 @@ if bs.debug:
 
 
 class Bot(Client):
-    def __init__(self, *, cookie_sync_bind_all: bool = False) -> None:
+    def __init__(self, *, cookie_sync_bind_all: bool = False, shortcut_bind_all: bool = False) -> None:
         self.cfg = bs
         self.cookie_sync_bind_all = cookie_sync_bind_all
+        self.shortcut_bind_all = shortcut_bind_all
         self.cookie_sync_endpoint: CookieSyncEndpoint | None = None
+        self.shortcut_endpoint: ShortcutEndpoint | None = None
+        self._cleanup_downloads_on_stop = True
 
         super().__init__(
             self.cfg.bot_session_name,
@@ -55,11 +59,16 @@ class Bot(Client):
             await self.set_menu()
             await self.set_admin_menu()
             await self._start_cookie_sync()
-        except Exception:
+            shutil.rmtree(self.cfg.download_dir / SPOOL_DIR_NAME, ignore_errors=True)
+            await self._start_shortcut_api()
+        except BaseException:
+            self._cleanup_downloads_on_stop = False
             try:
                 await self.stop()
-            except Exception:
-                logger.exception("Startup cleanup failed")
+            except BaseException as exc:
+                logger.error(f"Startup cleanup failed: {redact_error(exc)}")
+            finally:
+                self._cleanup_downloads_on_stop = True
             raise
         return self
 
@@ -68,12 +77,16 @@ class Bot(Client):
 
         endpoint = getattr(self, "cookie_sync_endpoint", None)
         self.cookie_sync_endpoint = None
+        shortcut_endpoint = getattr(self, "shortcut_endpoint", None)
+        self.shortcut_endpoint = None
         first_error: BaseException | None = None
-        if endpoint is not None:
-            try:
-                await endpoint.stop()
-            except BaseException as exc:
-                first_error = exc
+        for ep in (endpoint, shortcut_endpoint):
+            if ep is not None:
+                try:
+                    await ep.stop()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
         try:
             await super().stop(*args, **kwargs)
         except BaseException as exc:
@@ -92,12 +105,14 @@ class Bot(Client):
                 logger.error(f"Shutdown cleanup failed: step={name}, error={redact_error(exc)}")
                 if first_error is None:
                     first_error = exc
-        try:
-            if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:
-                shutil.rmtree(self.cfg.download_dir, ignore_errors=True)
-        except BaseException as exc:
-            if first_error is None:
-                first_error = exc
+        if getattr(self, "_cleanup_downloads_on_stop", True):
+            try:
+                shutil.rmtree(self.cfg.download_dir / SPOOL_DIR_NAME, ignore_errors=True)
+                if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:
+                    shutil.rmtree(self.cfg.download_dir, ignore_errors=True)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
         if first_error is not None:
             raise first_error
         return self
@@ -111,6 +126,16 @@ class Bot(Client):
         )
         await endpoint.start()
         self.cookie_sync_endpoint = endpoint
+
+    async def _start_shortcut_api(self) -> None:
+        host = "0.0.0.0" if self.shortcut_bind_all else "127.0.0.1"
+        endpoint = ShortcutEndpoint(
+            host=host,
+            port=8788,
+            bind_all=self.shortcut_bind_all,
+        )
+        await endpoint.start()
+        self.shortcut_endpoint = endpoint
 
     async def set_menu(self) -> None:
         commands = await self.get_bot_commands()
@@ -146,8 +171,12 @@ class Bot(Client):
 
 
 if __name__ == "__main__":
-    bind_all = "--cookie-sync-bind-all" in sys.argv[1:]
-    if bind_all:
-        sys.argv = [sys.argv[0], *(arg for arg in sys.argv[1:] if arg != "--cookie-sync-bind-all")]
-    bot = Bot(cookie_sync_bind_all=bind_all)
+    cookie_sync_bind_all = "--cookie-sync-bind-all" in sys.argv[1:]
+    shortcut_bind_all = "--shortcut-bind-all" in sys.argv[1:]
+    if cookie_sync_bind_all or shortcut_bind_all:
+        sys.argv = [
+            sys.argv[0],
+            *(arg for arg in sys.argv[1:] if arg not in ("--cookie-sync-bind-all", "--shortcut-bind-all")),
+        ]
+    bot = Bot(cookie_sync_bind_all=cookie_sync_bind_all, shortcut_bind_all=shortcut_bind_all)
     bot.run()

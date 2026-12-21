@@ -43,6 +43,7 @@ English
   Vietnamese (`vi-vn`) translations including `/admin`
 - 🔄 **Zero-config local Chrome cookie sync** — Unpacked MV3 extension (`extension/cookie-sync/`) syncs logged-in
   Facebook and Threads session cookies to the bot's local `127.0.0.1:8787` endpoint after metadata-only validation
+- 📱 **iOS Shortcut HTTP download API** — Token-gated HTTP endpoint (`127.0.0.1:8788`, exposed via Tailscale Funnel) to save photos and videos directly into iOS Photos; see the [iOS Shortcut setup guide](docs/guides/ios-shortcut-setup.md)
 - ⚡ **Inline & guest modes** — Parse a link from any chat via `@BotUsername <link>` (all inline answers set
   `is_personal=True`; enable `/setinline` and `/setinlinefeedback` in `@BotFather`) or mention `@BotUsername`
 - 🖼️ **Telegram-ready media & clean result UX** — Automatic transcoding, long-image splitting, large-video

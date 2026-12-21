@@ -1,4 +1,5 @@
 import asyncio
+import html
 import io
 import time
 from dataclasses import dataclass, field
@@ -8,6 +9,7 @@ from easy_ai18n import PreLocaleSelector
 from parsehub import Platform as ParsePlatform
 from pydantic import AnyUrl
 from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified, RPCError
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginUser
 from yaml import safe_dump
@@ -15,13 +17,16 @@ from yaml import safe_dump
 from core import PlatformConfigError, PlatformsConfig, bs, pl_cfg
 from core.access import AccessConfigError, add_allowed_users, reload_access_config, remove_allowed_users
 from core.platform_config import MaskedSecretStr, Platform, url_str
+from core.shortcut_tokens import ShortcutTokenDuplicateError, ShortcutTokenError, shortcut_token_store
 from db import get_session
 from i18n import t_
-from plugins.admin.inputs import InputError, parse_cookies, parse_proxies, parse_user_ids
+from plugins.admin.inputs import InputError, parse_cookies, parse_proxies, parse_shortcut_token_name, parse_user_ids
 from plugins.admin.render import (
     COOKIES,
     GLOBAL,
     HOME,
+    SHORTCUT_TOKEN_LIST,
+    SHORTCUT_TOKENS,
     USER_LIST,
     USERS,
     Selection,
@@ -59,25 +64,61 @@ class PendingInput:
     proxy_kind: str | None = None
     cookie_index: int | None = None
     test_cookies: list[str] | None = None
+    panel_gen: int | None = None
     expires_at: float = field(default_factory=lambda: time.monotonic() + PENDING_TTL_SECONDS)
 
 
 PENDING: dict[tuple[int, int], PendingInput] = {}
 """(chat_id, 提示消息 id) -> 等待中的输入"""
 
+STALE_PROMPTS: dict[tuple[int, int], float] = {}
+"""已过期或被替换/关闭的提示消息 id -> 过期清理时间戳"""
+
+PANEL_GEN: dict[tuple[int, int], int] = {}
+CLOSED_PANELS: set[tuple[int, int]] = set()
+_STALE_PROMPT_RETENTION_SECONDS = 86400.0
+_MAX_TRACKED_PANELS = 256
+
 SELECTIONS: dict[tuple[int, int], tuple[str, Selection]] = {}
 """(chat_id, 面板消息 id) -> (页面, 多选状态); 离开页面即清空"""
 
 
-def _prune_pending() -> None:
+def _record_stale_prompts(keys: list[tuple[int, int]], now: float) -> None:
+    for key in [k for k, exp in STALE_PROMPTS.items() if now > exp]:
+        STALE_PROMPTS.pop(key, None)
+    for key in keys:
+        STALE_PROMPTS[key] = now + _STALE_PROMPT_RETENTION_SECONDS
+    while len(STALE_PROMPTS) > _MAX_TRACKED_PANELS:
+        STALE_PROMPTS.pop(next(iter(STALE_PROMPTS)), None)
+
+
+def _prune_pending() -> list[tuple[int, int]]:
     now = time.monotonic()
-    for key in [k for k, v in PENDING.items() if now > v.expires_at]:
+    removed = [k for k, v in PENDING.items() if now > v.expires_at]
+    for key in removed:
         PENDING.pop(key, None)
+    _record_stale_prompts(removed, now)
+    return removed
 
 
-def _clear_panel_pending(chat_id: int, message_id: int) -> None:
-    for key in [k for k, v in PENDING.items() if v.panel_chat_id == chat_id and v.panel_message_id == message_id]:
+def _clear_panel_pending(chat_id: int, message_id: int) -> list[tuple[int, int]]:
+    now = time.monotonic()
+    removed = [k for k, v in PENDING.items() if v.panel_chat_id == chat_id and v.panel_message_id == message_id]
+    for key in removed:
         PENDING.pop(key, None)
+    _record_stale_prompts(removed, now)
+    return removed
+
+
+async def _delete_prompt_messages(cli: Client, keys: list[tuple[int, int]]) -> None:
+    deleter = getattr(cli, "delete_messages", None)
+    if not callable(deleter):
+        return
+    for chat_id, message_id in keys:
+        try:
+            await deleter(chat_id, message_id)
+        except Exception:
+            pass
 
 
 def _selection(chat_id: int, message_id: int, page: str, *, create: bool = False) -> Selection:
@@ -103,7 +144,11 @@ async def admin(_: Client, msg: Message) -> None:
     if not msg.from_user:
         return
     _t = await _get_t(msg.from_user.id)
-    await msg.reply_rich(rich_message=build_page(_t, HOME))
+    m = await msg.reply_rich(rich_message=build_page(_t, HOME))
+    if m:
+        panel_key = (_chat_id(m), m.id)
+        CLOSED_PANELS.discard(panel_key)
+        PANEL_GEN[panel_key] = PANEL_GEN.get(panel_key, 0) + 1
 
 
 def _set_proxies(cfg: PlatformsConfig, pid: str, kind: str, urls: list[AnyUrl] | None) -> None:
@@ -137,8 +182,11 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
         match act:
             case "open":
                 page = args[0]
-                SELECTIONS.pop((chat_id, cq.message.id), None)
-                _clear_panel_pending(chat_id, cq.message.id)
+                panel_key = (chat_id, cq.message.id)
+                CLOSED_PANELS.discard(panel_key)
+                PANEL_GEN[panel_key] = PANEL_GEN.get(panel_key, 0) + 1
+                SELECTIONS.pop(panel_key, None)
+                await _delete_prompt_messages(cli, _clear_panel_pending(chat_id, cq.message.id))
                 if len(args) == 3:
                     refs = list_values(pl_cfg, page, args[1])
                     if picked := {c for c in refs if cookie_ref(c) == args[2]}:
@@ -168,7 +216,9 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 pid, key = args[0], args[1]
                 page = pid
                 selected = _selection(chat_id, cq.message.id, pid).get(key, set())
-                if pid == USERS and key == USER_LIST:
+                if pid == SHORTCUT_TOKENS and key == SHORTCUT_TOKEN_LIST:
+                    await shortcut_token_store.revoke(selected)
+                elif pid == USERS and key == USER_LIST:
                     await remove_allowed_users(int(v) for v in selected)
                 else:
 
@@ -189,9 +239,15 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                     cfg.platforms.pop(pid, None)
 
                 await platform_config_service.edit(delete_platform)
+                panel_key = (chat_id, cq.message.id)
+                CLOSED_PANELS.discard(panel_key)
+                PANEL_GEN[panel_key] = PANEL_GEN.get(panel_key, 0) + 1
+                SELECTIONS.pop(panel_key, None)
+                await _delete_prompt_messages(cli, _clear_panel_pending(chat_id, cq.message.id))
             case "reload":
                 await platform_config_service.reload()
                 await reload_access_config()
+                await shortcut_token_store.reload()
             case "test":
                 await _answer_proxy_test(cq, _t, args[0], args[1], int(args[2]))
                 return
@@ -205,28 +261,39 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 await _export_config(cli, cq.message)
                 await cq.answer()
                 return
-            case "addp" | "addc" | "repc" | "testc" | "testsel" | "import" | "addu":
+            case "addp" | "addc" | "repc" | "testc" | "testsel" | "import" | "addu" | "addst":
                 await _send_prompt(cli, cq, _t, act, args)
                 await cq.answer()
                 return
             case "cancel":
-                PENDING.pop((_chat_id(cq.message), cq.message.id), None)
-                await cq.message.delete()
+                prompt_key = (_chat_id(cq.message), cq.message.id)
+                PENDING.pop(prompt_key, None)
+                _record_stale_prompts([prompt_key], time.monotonic())
+                try:
+                    await cq.message.delete()
+                except RPCError:
+                    pass
                 await cq.answer()
                 return
             case "retry":
                 await _retry(cq, _t, args[0])
                 return
             case "done":
-                SELECTIONS.pop((chat_id, cq.message.id), None)
-                _clear_panel_pending(chat_id, cq.message.id)
+                panel_key = (chat_id, cq.message.id)
+                PANEL_GEN[panel_key] = PANEL_GEN.get(panel_key, 0) + 1
+                CLOSED_PANELS.add(panel_key)
+                if len(CLOSED_PANELS) > _MAX_TRACKED_PANELS:
+                    CLOSED_PANELS.clear()
+                    CLOSED_PANELS.add(panel_key)
+                SELECTIONS.pop(panel_key, None)
+                await _delete_prompt_messages(cli, _clear_panel_pending(chat_id, cq.message.id))
                 await _close_panel(cq.message)
                 await cq.answer()
                 return
             case _:
                 await cq.answer()
                 return
-    except (InputError, PlatformConfigError, AccessConfigError) as e:
+    except (InputError, PlatformConfigError, AccessConfigError, ShortcutTokenError) as e:
         await cq.answer(redact_error(e)[:200], show_alert=True)
         return
 
@@ -279,6 +346,9 @@ async def _export_config(cli: Client, msg: Message) -> None:
 async def _send_prompt(cli: Client, cq: CallbackQuery, _t: PreLocaleSelector, act: str, args: list[str]) -> None:
     if not cq.message:
         return
+    panel_chat_id = _chat_id(cq.message)
+    CLOSED_PANELS.discard((panel_chat_id, cq.message.id))
+    panel_gen = PANEL_GEN.get((panel_chat_id, cq.message.id), 0)
     if act == "import":
         prompt = "\n\n".join(
             [
@@ -286,7 +356,7 @@ async def _send_prompt(cli: Client, cq: CallbackQuery, _t: PreLocaleSelector, ac
                 _t("发送 platform_config.yaml 文件，或直接粘贴 YAML 内容。导入后会整份替换当前配置"),
             ]
         )
-        await _prompt(cli, _t, PendingInput("import", HOME, _chat_id(cq.message), cq.message.id, prompt))
+        await _prompt(cli, _t, PendingInput("import", HOME, panel_chat_id, cq.message.id, prompt, panel_gen=panel_gen))
         return
     if act == "addu":
         prompt = "\n\n".join(
@@ -295,12 +365,25 @@ async def _send_prompt(cli: Client, cq: CallbackQuery, _t: PreLocaleSelector, ac
                 _t("发送数字用户 ID（支持逗号、空格或换行批量输入），或直接转发该用户的消息"),
             ]
         )
-        await _prompt(cli, _t, PendingInput("users", USERS, _chat_id(cq.message), cq.message.id, prompt))
+        await _prompt(cli, _t, PendingInput("users", USERS, panel_chat_id, cq.message.id, prompt, panel_gen=panel_gen))
+        return
+    if act == "addst":
+        prompt = "\n\n".join(
+            [
+                format_label(_t("创建快捷指令令牌")),
+                _t("发送令牌名称（例如 iPhone、Guest-Alice），创建后密钥仅在单独消息中发送一次"),
+            ]
+        )
+        await _prompt(
+            cli,
+            _t,
+            PendingInput("shortcut_token", SHORTCUT_TOKENS, panel_chat_id, cq.message.id, prompt, panel_gen=panel_gen),
+        )
         return
     pid = args[0]
     name = _t("全局默认") if pid == GLOBAL else platform_name(pid)
     pending = PendingInput(
-        kind="", pid=pid, panel_chat_id=_chat_id(cq.message), panel_message_id=cq.message.id, prompt=""
+        kind="", pid=pid, panel_chat_id=panel_chat_id, panel_message_id=cq.message.id, prompt="", panel_gen=panel_gen
     )
     if act == "addp":
         kind = kind_label(_t, args[1])
@@ -349,12 +432,15 @@ async def _send_prompt(cli: Client, cq: CallbackQuery, _t: PreLocaleSelector, ac
 
 
 async def _prompt(cli: Client, _t: PreLocaleSelector, pending: PendingInput, error: str | None = None) -> None:
-    _prune_pending()
+    stale = _prune_pending() + _clear_panel_pending(pending.panel_chat_id, pending.panel_message_id)
+    if stale:
+        await _delete_prompt_messages(cli, list(dict.fromkeys(stale)))
     pending.expires_at = time.monotonic() + PENDING_TTL_SECONDS
-    text = f"❌ {error}\n\n{pending.prompt}" if error else pending.prompt
+    text = f"❌ {html.escape(error)}\n\n{pending.prompt}" if error else pending.prompt
     m = await cli.send_message(
         pending.panel_chat_id,
         text,
+        parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton(_t("取消"), callback_data=cb("cancel"))]],
             force_reply=True,
@@ -376,8 +462,21 @@ def _find_pending_key(msg: Message) -> tuple[int, int] | None:
     return None
 
 
+def _find_stale_reply_key(msg: Message) -> tuple[int, int] | None:
+    if not msg.reply_to_message_id:
+        return None
+    key = (_chat_id(msg), msg.reply_to_message_id)
+    exp = STALE_PROMPTS.get(key)
+    if exp is None:
+        return None
+    if time.monotonic() > exp:
+        STALE_PROMPTS.pop(key, None)
+        return None
+    return key
+
+
 async def _pending_input(_: object, __: Client, msg: Message) -> bool:
-    return _find_pending_key(msg) is not None
+    return _find_pending_key(msg) is not None or _find_stale_reply_key(msg) is not None
 
 
 pending_input_filter = filters.create(_pending_input)
@@ -393,33 +492,70 @@ async def admin_input(cli: Client, msg: Message) -> None:
 
 async def _handle_input(cli: Client, msg: Message) -> None:
     key = _find_pending_key(msg)
-    if not msg.from_user or key is None:
+    if not msg.from_user:
+        return
+    if key is None:
+        stale_key = _find_stale_reply_key(msg)
+        if stale_key is not None:
+            STALE_PROMPTS.pop(stale_key, None)
+            await _delete_prompt_messages(cli, [(_chat_id(msg), msg.id), stale_key])
         return
     chat_id, prompt_msg_id = key
     pending = PENDING.pop(key)
     _t = await _get_t(msg.from_user.id)
 
     notice = error = test_url = None
+    created_token: tuple[str, str] | None = None
     try:
-        if pending.kind == "users":
-            notice = await _apply_users_input(_t, msg)
-        else:
-            raw = await _read_input(_t, msg)
-            if pending.kind == "cookie_test":
-                test_url = _parse_test_url(_t, pending.pid, raw)
+        try:
+            if pending.kind == "users":
+                notice = await _apply_users_input(_t, msg)
             else:
-                notice = await _apply_input(_t, pending, raw)
-    except (InputError, PlatformConfigError, AccessConfigError) as e:
-        error = redact_error(e, pending.test_cookies or ())[:1000]
-    finally:
-        for message_id in (msg.id, prompt_msg_id):
-            try:
-                await cli.delete_messages(chat_id, message_id)
-            except RPCError:
-                pass
+                raw = await _read_input(_t, msg)
+                if pending.kind == "cookie_test":
+                    test_url = _parse_test_url(_t, pending.pid, raw)
+                elif pending.kind == "shortcut_token":
+                    token_name = parse_shortcut_token_name(_t, raw)
+                    try:
+                        info, secret = await shortcut_token_store.create(token_name)
+                    except ShortcutTokenDuplicateError as e:
+                        raise InputError(_t(f"令牌名称已存在: {token_name}")) from e
+                    created_token = (info.name, secret)
+                    notice = f"✅ {_t(f'已创建令牌 {info.name}，密钥已单独发送')}"
+                else:
+                    notice = await _apply_input(_t, pending, raw)
+        except (InputError, PlatformConfigError, AccessConfigError, ShortcutTokenError) as e:
+            error = redact_error(e, pending.test_cookies or ())[:1000]
+        finally:
+            await _delete_prompt_messages(cli, [(chat_id, msg.id), (chat_id, prompt_msg_id)])
+    except BaseException:
+        if created_token is not None:
+            await asyncio.shield(shortcut_token_store.revoke({created_token[0]}))
+        raise
     if error is not None:
         await _prompt(cli, _t, pending, error)
         return
+
+    if created_token is not None:
+        token_name, secret = created_token
+        try:
+            await cli.send_message(
+                chat_id,
+                "\n\n".join(
+                    [
+                        f"🔑 {html.escape(str(_t(f'已创建快捷指令令牌：{token_name}')))}",
+                        f"<code>{html.escape(secret)}</code>",
+                        html.escape(str(_t("请立即复制保存，此密钥仅显示这一次。"))),
+                    ]
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+        except BaseException as exc:
+            await asyncio.shield(shortcut_token_store.revoke({token_name}))
+            if isinstance(exc, (RPCError, TimeoutError, OSError)):
+                await _prompt(cli, _t, pending, redact_error(exc, (secret,))[:1000])
+                return
+            raise
 
     if test_url and pending.test_cookies:
         cookie_health.set_testing(pending.test_cookies, True)
@@ -447,13 +583,16 @@ async def _apply_users_input(_t: PreLocaleSelector, msg: Message) -> str:
 
 
 async def _refresh_panel(cli: Client, _t: PreLocaleSelector, pending: PendingInput, notice: str | None) -> None:
+    panel_key = (pending.panel_chat_id, pending.panel_message_id)
+    if panel_key in CLOSED_PANELS:
+        return
+    if pending.panel_gen is not None and PANEL_GEN.get(panel_key, 0) != pending.panel_gen:
+        return
     page = build_page(_t, pending.pid, notice, _selection(pending.panel_chat_id, pending.panel_message_id, pending.pid))
     try:
         await cli.edit_message_text(pending.panel_chat_id, pending.panel_message_id, rich_message=page)
-    except MessageNotModified:
+    except (MessageNotModified, RPCError):
         pass
-    except RPCError:
-        await cli.send_rich_message(pending.panel_chat_id, page)
 
 
 def _parse_test_url(_t: PreLocaleSelector, pid: str, raw: str) -> str:
@@ -563,7 +702,7 @@ async def _retry(cq: CallbackQuery, _t: PreLocaleSelector, pid: str) -> None:
         result = await ParseService().parse(url)
     except Exception as e:
         err = redact_error(e)
-        await cq.message.reply(f"❌ {_t(f'重试仍然失败: {err}')}")
+        await cq.message.reply(f"❌ {_t(f'重试仍然失败: {err}')}", parse_mode=ParseMode.DISABLED)
         return
     if result.platform == ParsePlatform.FACEBOOK:
         secret = getattr(result, "selected_cookie", None)

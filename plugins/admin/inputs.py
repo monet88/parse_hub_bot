@@ -5,7 +5,10 @@ import re
 from easy_ai18n import PreLocaleSelector
 from pydantic import AnyUrl, TypeAdapter, ValidationError
 
+from core.config import SHORTCUT_MAX_TOKEN_NAME_LENGTH
 from core.platform_config import PROXY_SCHEMES
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 class InputError(ValueError):
@@ -54,3 +57,15 @@ def parse_user_ids(_t: PreLocaleSelector, raw: str) -> list[int]:
         if uid not in ids:
             ids.append(uid)
     return ids
+
+
+def parse_shortcut_token_name(_t: PreLocaleSelector, raw: str) -> str:
+    """解析快捷指令令牌名称"""
+    name = raw.strip()
+    if not name:
+        raise InputError(_t("没有收到令牌名称"))
+    if len(name) > SHORTCUT_MAX_TOKEN_NAME_LENGTH:
+        raise InputError(_t(f"令牌名称不能超过 {SHORTCUT_MAX_TOKEN_NAME_LENGTH} 个字符"))
+    if "|" in name or _CONTROL_CHAR_RE.search(name):
+        raise InputError(_t("令牌名称不能包含换行、竖线或控制字符"))
+    return name

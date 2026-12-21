@@ -319,3 +319,30 @@ def test_parse_fallback_warning_keeps_subsequent_attempt_after_cookie_line(monke
     assert "使用的 Cookie" not in messages
     assert "first fail" in messages
     assert "second fail detail" in messages
+
+
+def test_redact_secrets_does_not_import_shortcut_tokens_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(sys.modules, "core.shortcut_tokens", raising=False)
+    assert redact_secrets("plain log line") == "plain log line"
+    assert "core.shortcut_tokens" not in sys.modules
+
+
+def test_redact_secrets_scrubs_bot_token_and_api_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    import core
+
+    monkeypatch.setattr(
+        core,
+        "bs",
+        SimpleNamespace(
+            bot_token="987654:SECRET_BOT_TOKEN_XYZ",
+            api_hash="abcdef0123456789abcdef0123456789",
+            shortcut_api_tokens={},
+        ),
+    )
+    out = redact_secrets(
+        "url=https://api.telegram.org/bot987654:SECRET_BOT_TOKEN_XYZ/getMe "
+        "hash=abcdef0123456789abcdef0123456789"
+    )
+    assert "987654:SECRET_BOT_TOKEN_XYZ" not in out
+    assert "abcdef0123456789abcdef0123456789" not in out
+    assert out.count("[REDACTED]") == 2

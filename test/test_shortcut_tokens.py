@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import os
 from pathlib import Path
 from typing import Any
@@ -108,6 +109,8 @@ def test_token_store_yaml_syntax_error_redacts_secrets(
 
     with pytest.raises(ShortcutTokenError) as exc_info:
         asyncio.run(store.reload())
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
     assert leaked not in str(exc_info.value)
     assert "[REDACTED]" in str(exc_info.value)
 
@@ -130,12 +133,16 @@ def test_token_store_errors_never_leak_short_quoted_or_list_secrets(
             'tokens:\n  - list-secret-1\n  - "spaced list secret"',
             ["list-secret-1", "spaced list secret"],
         ),
-        ('extra: "secret extra value"', ["secret extra value"]),
+        ('tokens:\n  alice: *myaliassecret999\n', ["myaliassecret999"]),
+        ("tokens: {alice: flowsecretval1, bob: [}", ["flowsecretval1"]),
+        ('supersecretkeyname: "secret extra value"', ["supersecretkeyname", "secret extra value"]),
     ]
     for content, forbidden in cases:
         tokens_file.write_text(content, encoding="utf-8")
         with pytest.raises(ShortcutTokenError) as exc_info:
             asyncio.run(store.reload())
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
         msg = str(exc_info.value)
         assert "[REDACTED]" in msg
         for secret in forbidden:
@@ -165,6 +172,40 @@ def test_token_config_save_posix_uses_atomic_0600_open(
     assert mode == 0o600
     assert target.exists()
     assert not opened_path.exists()
+
+
+def test_token_config_save_posix_ebusy_fallback_uses_0600_open(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "shortcut_tokens.yaml"
+    secret = "b" * MIN_TOKEN_LENGTH
+    cfg = ShortcutTokensConfig(tokens={"iphone": secret})
+    calls: list[tuple[Path, int, int]] = []
+    real_open = os.open
+
+    def tracking_open(path: Any, flags: int, mode: int = 0o777) -> int:
+        calls.append((Path(path), flags, mode))
+        return real_open(path, flags, mode)
+
+    def busy_replace(src: Path | str, dst: Path | str) -> None:
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "replace", busy_replace)
+    cfg.save(target)
+
+    assert len(calls) == 2
+    tmp_path_opened, tmp_flags, tmp_mode = calls[0]
+    fallback_path_opened, fallback_flags, fallback_mode = calls[1]
+    assert tmp_path_opened.name.startswith(".shortcut_tokens.yaml.") and tmp_path_opened.name.endswith(".tmp")
+    assert tmp_flags == (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0))
+    assert tmp_mode == 0o600
+    assert fallback_path_opened.as_posix() == target.as_posix()
+    assert fallback_flags == (os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))
+    assert fallback_mode == 0o600
+    assert not tmp_path_opened.exists()
+    assert secret in target.read_text(encoding="utf-8")
 
 
 def test_bot_settings_hides_shortcut_secret_input_on_validation_error(monkeypatch: pytest.MonkeyPatch) -> None:

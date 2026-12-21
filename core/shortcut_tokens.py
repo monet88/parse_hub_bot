@@ -31,6 +31,9 @@ _RAW_YAML_SCALAR_RE = re.compile(
     r"""(?m)(?:^[^:\n]+:[ \t]*|^[ \t]*-[ \t]+)(?:"([^"\n]+)"|'([^'\n]+)'|([^\n#]+))"""
 )
 _QUOTED_SCALAR_RE = re.compile(r"""(?:"([^"\n]+)"|'([^'\n]+)')""")
+_YAML_INDICATOR_TOKEN_RE = re.compile(r"[*&!]+([^\s,\[\]{}'\"#:]+)")
+_FLOW_SPLIT_RE = re.compile(r"[\[\]{},:]+")
+_TRAILING_COMMENT_RE = re.compile(r"\s+#.*$")
 
 
 class ShortcutTokenError(ValueError):
@@ -59,13 +62,21 @@ def _extract_raw_yaml_scalars(raw_text: str) -> list[str]:
         raw = next((g for g in match.groups() if g), "").strip()
         if len(raw) >= 3:
             values.add(raw)
-            stripped = raw.strip("[]{}'\" \t")
+            stripped = raw.strip("[]{}'\" \t*&!")
             if len(stripped) >= 3:
                 values.add(stripped)
+        for part in _FLOW_SPLIT_RE.split(raw):
+            cleaned = _TRAILING_COMMENT_RE.sub("", part).strip("[]{}'\" \t*&!")
+            if len(cleaned) >= 3:
+                values.add(cleaned)
     for match in _QUOTED_SCALAR_RE.finditer(raw_text):
         raw = next((g for g in match.groups() if g), "").strip()
         if len(raw) >= 3:
             values.add(raw)
+    for match in _YAML_INDICATOR_TOKEN_RE.finditer(raw_text):
+        token = match.group(1).strip()
+        if len(token) >= 3:
+            values.add(token)
     return list(values)
 
 
@@ -74,7 +85,14 @@ def _redact_yaml_error(err: object, raw_text: str) -> str:
     if isinstance(err, ValidationError):
         lines: list[str] = []
         for item in err.errors(include_input=False, include_url=False):
-            loc = ".".join(str(part) for part in item.get("loc", ())) or "<root>"
+            raw_loc = item.get("loc", ())
+            loc = (
+                ".".join(
+                    str(part) if idx == 0 and part == "tokens" else "[REDACTED]"
+                    for idx, part in enumerate(raw_loc)
+                )
+                or "<root>"
+            )
             msg = item.get("msg", "validation error")
             lines.append(f"{loc}: {msg} ([REDACTED])")
         return redact_secrets("\n".join(lines) or "Validation error ([REDACTED])", extra)
@@ -92,8 +110,27 @@ def _redact_yaml_error(err: object, raw_text: str) -> str:
     return redact_secrets(err, extra)
 
 
+def _write_posix_0600(path: Path, text: str, *, exclusive: bool) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        fchmod = getattr(os, "fchmod", None)
+        if fchmod is not None:
+            with suppress(OSError):
+                fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+    except BaseException:
+        if fd != -1:
+            os.close(fd)
+        if exclusive:
+            path.unlink(missing_ok=True)
+        raise
+
+
 class ShortcutTokensConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     tokens: dict[str, str] = Field(default_factory=dict)
 
@@ -125,39 +162,31 @@ class ShortcutTokensConfig(BaseModel):
         if not file.exists():
             return cls()
         text = file.read_text(encoding="utf-8")
+        syntax_error: str | None = None
+        data: Any = None
         try:
             data = safe_load(text)
         except YAMLError as e:
-            raise ShortcutTokenError(f"Invalid shortcut_tokens.yaml syntax:\n{_redact_yaml_error(e, text)}") from e
+            syntax_error = f"Invalid shortcut_tokens.yaml syntax:\n{_redact_yaml_error(e, text)}"
+        if syntax_error is not None:
+            raise ShortcutTokenError(syntax_error)
         if not data:
             return cls()
         if not isinstance(data, dict):
             raise ShortcutTokenError("shortcut_tokens.yaml top-level must be a mapping")
+        config_error: str | None = None
         try:
             return cls(**data)
         except Exception as e:
-            raise ShortcutTokenError(f"Invalid shortcut_tokens.yaml config:\n{_redact_yaml_error(e, text)}") from e
+            config_error = f"Invalid shortcut_tokens.yaml config:\n{_redact_yaml_error(e, text)}"
+        raise ShortcutTokenError(config_error or "Invalid shortcut_tokens.yaml config")
 
     def save(self, file: Path) -> None:
         file.parent.mkdir(parents=True, exist_ok=True)
         text = safe_dump({"tokens": self.tokens}, allow_unicode=True, sort_keys=False)
         tmp = file.with_name(f".{file.name}.{secrets.token_hex(6)}.tmp")
         if os.name != "nt":
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(tmp, flags, 0o600)
-            try:
-                fchmod = getattr(os, "fchmod", None)
-                if fchmod is not None:
-                    with suppress(OSError):
-                        fchmod(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fd = -1
-                    fh.write(text)
-            except BaseException:
-                if fd != -1:
-                    os.close(fd)
-                tmp.unlink(missing_ok=True)
-                raise
+            _write_posix_0600(tmp, text, exclusive=True)
         else:
             tmp.write_text(text, encoding="utf-8")
             with suppress(OSError):
@@ -169,9 +198,9 @@ class ShortcutTokensConfig(BaseModel):
             if e.errno != errno.EBUSY:
                 raise
             if os.name != "nt":
-                with suppress(OSError):
-                    os.chmod(file, 0o600)
-            file.write_text(text, encoding="utf-8")
+                _write_posix_0600(file, text, exclusive=False)
+            else:
+                file.write_text(text, encoding="utf-8")
         with suppress(OSError):
             os.chmod(file, 0o600)
 

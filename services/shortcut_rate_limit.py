@@ -5,6 +5,7 @@ import math
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from aiohttp import web
 
@@ -29,6 +30,23 @@ def _parse_ip(raw: str | None) -> _IPAddress | None:
     return parsed
 
 
+def _header_values(headers: Any, name: str) -> list[str]:
+    getall = getattr(headers, "getall", None)
+    if callable(getall):
+        return list(getall(name, ()))
+    raw = headers.get(name)
+    return [raw] if raw else []
+
+
+def _rightmost_header_token(headers: Any, name: str) -> str | None:
+    for raw in reversed(_header_values(headers, name)):
+        for part in reversed(raw.split(",")):
+            token = part.strip()
+            if token:
+                return token
+    return None
+
+
 def extract_client_ip(request: web.Request, *, bind_all: bool, trust_cf_header: bool) -> str:
     """Extract client IP from request, trusting proxy headers only from trusted peers."""
     peer = _parse_ip(request.remote)
@@ -40,21 +58,15 @@ def extract_client_ip(request: web.Request, *, bind_all: bool, trust_cf_header: 
         return str(peer)
 
     if trust_cf_header:
-        cf_ip = _parse_ip(request.headers.get("CF-Connecting-IP"))
-        if cf_ip is not None:
-            return str(cf_ip)
+        cf_token = _rightmost_header_token(request.headers, "CF-Connecting-IP")
+        if cf_token is not None:
+            cf_ip = _parse_ip(cf_token)
+            return str(cf_ip) if cf_ip is not None else str(peer)
 
-    getall = getattr(request.headers, "getall", None)
-    if callable(getall):
-        xff_values = list(getall("X-Forwarded-For", ()))
-    else:
-        raw_xff = request.headers.get("X-Forwarded-For")
-        xff_values = [raw_xff] if raw_xff else []
-    for xff in reversed(xff_values):
-        for part in reversed(xff.split(",")):
-            parsed = _parse_ip(part)
-            if parsed is not None:
-                return str(parsed)
+    xff_token = _rightmost_header_token(request.headers, "X-Forwarded-For")
+    if xff_token is not None:
+        xff_ip = _parse_ip(xff_token)
+        return str(xff_ip) if xff_ip is not None else str(peer)
 
     return str(peer)
 

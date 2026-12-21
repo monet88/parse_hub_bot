@@ -266,3 +266,41 @@ def test_multi_header_xff_uses_last_header_and_429_refreshes_lru() -> None:
     assert "10.0.0.1" in limiter._ip_hits
     assert "10.0.0.2" not in limiter._ip_hits
     assert limiter.check("tok1", "10.0.0.1") is not None
+
+
+def test_extract_client_ip_fails_closed_on_malformed_rightmost_xff_and_duplicate_cf() -> None:
+    from multidict import CIMultiDict
+
+    bad_xff_unknown = _mock_request("127.0.0.1", {"X-Forwarded-For": "198.51.100.10, unknown"})
+    assert extract_client_ip(bad_xff_unknown, bind_all=False, trust_cf_header=False) == "127.0.0.1"
+
+    bad_xff_port = _mock_request("127.0.0.1", {"X-Forwarded-For": "198.51.100.10, 203.0.113.5:4321"})
+    assert extract_client_ip(bad_xff_port, bind_all=False, trust_cf_header=False) == "127.0.0.1"
+
+    multi_bad_xff = CIMultiDict(
+        [
+            ("X-Forwarded-For", "198.51.100.10"),
+            ("X-Forwarded-For", "unknown"),
+        ]
+    )
+    fake_multi_xff = SimpleNamespace(remote="127.0.0.1", headers=multi_bad_xff)
+    assert extract_client_ip(fake_multi_xff, bind_all=False, trust_cf_header=False) == "127.0.0.1"  # type: ignore[arg-type]
+
+    dup_cf_valid = CIMultiDict(
+        [
+            ("CF-Connecting-IP", "198.51.100.10"),
+            ("CF-Connecting-IP", "192.0.2.88"),
+        ]
+    )
+    fake_cf_valid = SimpleNamespace(remote="127.0.0.1", headers=dup_cf_valid)
+    assert extract_client_ip(fake_cf_valid, bind_all=False, trust_cf_header=True) == "192.0.2.88"  # type: ignore[arg-type]
+
+    dup_cf_invalid = CIMultiDict(
+        [
+            ("CF-Connecting-IP", "198.51.100.10"),
+            ("CF-Connecting-IP", "not-an-ip"),
+            ("X-Forwarded-For", "203.0.113.44"),
+        ]
+    )
+    fake_cf_invalid = SimpleNamespace(remote="127.0.0.1", headers=dup_cf_invalid)
+    assert extract_client_ip(fake_cf_invalid, bind_all=False, trust_cf_header=True) == "127.0.0.1"  # type: ignore[arg-type]

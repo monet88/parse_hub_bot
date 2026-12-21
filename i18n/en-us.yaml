@@ -1,3 +1,4 @@
+0045a473943a: Open "Allowed Users" → tap "Add User"
 0203186350ef: Global default proxy not set, connecting directly
 024738655610: Inline "Original URL" option
 0452214502d6: Import Configuration
@@ -76,6 +77,8 @@
 49a51f68b8cd: Add User
 4ab3bb20832a: Add {kind} of {name}
 4e9ce9dfe13d: Hide Title
+4f41dbef2b01: Send their numeric Telegram user ID (comma, space, or newline separated),
+  or forward a message from them (takes effect immediately, no restart needed)
 4fb5f29ee802: Please add a link or reply to a message
 4fbdbeb0f163: '>**To ensure a good experience for all users, rate limiting is currently
   enabled**
@@ -175,6 +178,7 @@
 
 
   **Open source at: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
+92e3a830ae9a: Help & usage guide
 945599b91845: Disable parsing progress
 95451f30604f: '{ago} succeeded'
 95b351c86267: Edit
@@ -224,10 +228,12 @@ c07a3c850982: Replace the cookie number {number} of {name}
 c11154582f8a: Hide Introduction
 c2236f70c559: Bypass cache parsing
 c25add78a072: "{t} \n```\n{error}```"
+c4103c82356f: Send /admin in a private chat with the bot to open the admin panel
 c4ee311078aa: Automatically delete user-sent links after parsing is complete. In groups,
   the bot needs permission to delete messages.
 c7cf968fe303: Dedicated proxy pool is empty, will fallback to global default proxy
 cabc0250bb93: Changes take effect immediately, no restart needed.
+cc6069a0d4c3: How to add allowed users
 cd6f79e7bff1: Panel
 d060b3bd861e: No cookies received
 d17813a860db: Graphic/multimedia content is sent using Telegram rich text, no longer
@@ -266,6 +272,7 @@ ea7999d00285: Global default proxy
 eaa3cd851501: Custom Copy
 ebd48bca8b00: 'Invalid proxy address: {line}'
 eeaf2cf99827: Parse proxy
+ef5e00fc1036: To remove someone, select them in "Allowed Users" and tap Delete
 f047ff589a7a: Pack and send with parsing information
 f136c494af8c: Create Telegraph page
 f26ef9142458: Download

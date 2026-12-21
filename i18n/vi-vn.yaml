@@ -1,3 +1,4 @@
+0045a473943a: Vào "Allowed Users" → bấm "Add User"
 0203186350ef: 代理 mặc định toàn cục chưa được thiết lập, kết nối trực tiếp thực tế
 024738655610: Tùy chọn "URL gốc" nội tuyến
 0452214502d6: Nhập cấu hình
@@ -68,6 +69,8 @@
 4981287fe504: Nền tảng
 4ab3bb20832a: Thêm {kind} của {name}
 4e9ce9dfe13d: Ẩn tiêu đề
+4f41dbef2b01: Gửi ID số Telegram của họ (ngăn cách bằng dấu phẩy, khoảng trắng hoặc
+  xuống dòng), hoặc forward 1 tin nhắn từ họ (áp dụng ngay, không cần khởi động lại)
 4fb5f29ee802: Vui lòng thêm liên kết hoặc trả lời một tin nhắn
 4fbdbeb0f163: '>**Để đảm bảo trải nghiệm sử dụng cho tất cả người dùng, hiện tại đã
   kích hoạt giới hạn tốc độ**
@@ -165,6 +168,7 @@
 
 
   **Địa chỉ mã nguồn mở: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
+92e3a830ae9a: Hướng dẫn sử dụng
 945599b91845: Vô hiệu hóa tiến trình phân tích
 95451f30604f: '{ago} thành công'
 95b351c86267: Chỉnh sửa
@@ -209,10 +213,12 @@ c07a3c850982: Thay thế cookie thứ {number} của {name}
 c11154582f8a: Ẩn phần giới thiệu
 c2236f70c559: Bypass cache parsing
 c25add78a072: "{t} \n```\n{error}```"
+c4103c82356f: Gửi /admin trong chat riêng với bot để mở bảng quản trị
 c4ee311078aa: Sau khi phân tích xong sẽ tự động xóa liên kết do người dùng gửi. Trong
   nhóm cần bot có quyền xóa tin nhắn.
 c7cf968fe303: Bể chứa proxy riêng đang trống, sẽ quay về proxy mặc định toàn cục
 cabc0250bb93: Sửa đổi có hiệu lực ngay lập tức, không cần khởi động lại.
+cc6069a0d4c3: Cách thêm người khác dùng Bot
 d060b3bd861e: Không nhận được cookie
 d17813a860db: Nội dung hình ảnh/đa phương tiện sử dụng Telegram Rich Text để gửi,
   không còn sử dụng nhóm phương tiện nữa
@@ -248,6 +254,7 @@ ea7999d00285: Proxy mặc định toàn cục
 eaa3cd851501: Tùy chỉnh văn bản
 ebd48bca8b00: 'Địa chỉ proxy không hợp lệ: {line}'
 eeaf2cf99827: Phân giải proxy
+ef5e00fc1036: Để gỡ quyền, chọn người đó trong "Allowed Users" rồi bấm xóa
 f047ff589a7a: Gửi gói kèm thông tin phân tích
 f136c494af8c: Tạo trang Telegraph
 f26ef9142458: Tải xuống

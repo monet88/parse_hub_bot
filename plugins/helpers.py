@@ -13,6 +13,7 @@ from parsehub import ParseHub, Platform
 from parsehub.types import AnyParseResult, RichTextParseResult
 from pyrogram import Client
 from pyrogram.types import (
+    InputRichBlock,
     InputRichBlockDetails,
     InputRichBlockList,
     InputRichBlockListItem,
@@ -37,6 +38,7 @@ logger = logger.bind(name="Helpers")
 
 COMMANDS = {
     "start": t_("开始"),
+    "help": t_("帮助"),
     "jx": t_("解析并预览内容"),
     "raw": t_("发送原文件, 避免画质压缩"),
     "zip": t_("打包发送, 附带解析信息"),
@@ -93,9 +95,10 @@ def _platform_table(lang: str) -> InputRichBlockTable:
     return InputRichBlockTable(cells=[header, *rows], is_bordered=True, is_striped=True)
 
 
-def build_help_rich_message(lang: str) -> InputRichMessage:
+def build_help_rich_message(lang: str, *, is_admin: bool = False) -> InputRichMessage:
     """以 RichMessage blocks 形式构建 /help 富文本文档"""
     command_lines = [
+        ("help", ""),
         ("jx", f" <{t_('链接')[lang]}>"),
         ("raw", f" <{t_('链接')[lang]}>"),
         ("zip", f" <{t_('链接')[lang]}>"),
@@ -146,23 +149,60 @@ def build_help_rich_message(lang: str) -> InputRichMessage:
             ]
         )
     )
+    if is_admin:
+        command_items.append(
+            InputRichBlockListItem(
+                blocks=[
+                    InputRichBlockParagraph(
+                        _r(
+                            [
+                                RichTextCode(_r("/admin")),
+                                f" - {ADMIN_COMMANDS['admin'][lang]}",
+                            ]
+                        )
+                    )
+                ]
+            )
+        )
 
-    return InputRichMessage(
-        blocks=[
-            InputRichBlockParagraph(text=_r(t_("发送分享链接以进行解析")[lang])),
+    blocks: list[InputRichBlock] = [
+        InputRichBlockParagraph(text=_r(t_("发送分享链接以进行解析")[lang])),
+        InputRichBlockDetails(
+            summary=_r(t_("支持的平台")[lang]),
+            blocks=[_platform_table(lang)],
+        ),
+        InputRichBlockDetails(
+            summary=_r(t_("命令列表")[lang]),
+            blocks=[InputRichBlockList(items=command_items)],
+        ),
+    ]
+    if is_admin:
+        admin_steps = (
+            t_("在私聊发送 /admin 打开管理面板")[lang],
+            t_("进入「允许用户」→ 点击「添加用户」")[lang],
+            t_("发送对方数字用户 ID（支持逗号/空格/换行批量添加），或直接转发该用户的消息（立即生效，无需重启）")[lang],
+            t_("如需移除，在「允许用户」中勾选后点击删除")[lang],
+        )
+        blocks.append(
             InputRichBlockDetails(
-                summary=_r(t_("支持的平台")[lang]),
-                blocks=[_platform_table(lang)],
-            ),
-            InputRichBlockDetails(
-                summary=_r(t_("命令列表")[lang]),
-                blocks=[InputRichBlockList(items=command_items)],
-            ),
-            InputRichBlockParagraph(
-                _r(RichTextBold(_r([t_("开源地址")[lang], ": ", RichTextUrl(_r("GitHub"), GITHUB_REPO_URL)])))
-            ),
-        ]
+                summary=_r(t_("添加其他用户使用 Bot")[lang]),
+                blocks=[
+                    InputRichBlockList(
+                        items=[
+                            InputRichBlockListItem(blocks=[InputRichBlockParagraph(text=_r(step))])
+                            for step in admin_steps
+                        ]
+                    )
+                ],
+                is_open=True,
+            )
+        )
+    blocks.append(
+        InputRichBlockParagraph(
+            _r(RichTextBold(_r([t_("开源地址")[lang], ": ", RichTextUrl(_r("GitHub"), GITHUB_REPO_URL)])))
+        )
     )
+    return InputRichMessage(blocks=blocks)
 
 
 def build_caption(

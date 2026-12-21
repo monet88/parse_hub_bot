@@ -131,6 +131,70 @@ def test_unauthorized_start_handler_is_silent(monkeypatch: pytest.MonkeyPatch) -
     assert send.called is False
 
 
+def test_help_menu_and_admin_user_guide(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pyrogram.enums import ChatType
+
+    from plugins import start as start_mod
+    from plugins.helpers import COMMANDS, build_help_rich_message
+
+    assert "help" in COMMANDS
+    assert str(COMMANDS["help"]["en-us"]) == "Help & usage guide"
+    assert str(COMMANDS["help"]["vi-vn"]) == "Hướng dẫn sử dụng"
+
+    user_doc = build_help_rich_message("en-us", is_admin=False)
+    admin_doc = build_help_rich_message("en-us", is_admin=True)
+    vi_admin_doc = build_help_rich_message("vi-vn", is_admin=True)
+
+    assert "How to add allowed users" not in repr(user_doc)
+    assert "/admin" not in repr(user_doc)
+    assert "/help" in repr(user_doc)
+    assert "How to add allowed users" in repr(admin_doc)
+    assert "/admin" in repr(admin_doc)
+    assert "Send /admin in a private chat" in repr(admin_doc)
+    assert 'Open "Allowed Users" → tap "Add User"' in repr(admin_doc)
+    assert "Cách thêm người khác dùng Bot" in repr(vi_admin_doc)
+    assert 'Vào "Allowed Users" → bấm "Add User"' in repr(vi_admin_doc)
+
+    sent: list[object] = []
+
+    class FakeSession:
+        async def __aenter__(self) -> "FakeSession":
+            return self
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+    class FakeUserService:
+        def __init__(self, session: object) -> None:
+            pass
+
+        async def get_lang(self, user_id: int) -> str:
+            return "en-us"
+
+    async def send_rich_message(*, chat_id: int, rich_message: object) -> None:
+        sent.append(rich_message)
+
+    monkeypatch.setattr("core.access.bs", SimpleNamespace(allowed_user_ids=[10, 20], admin_ids=[10]))
+    monkeypatch.setattr(start_mod, "bs", SimpleNamespace(admin_ids=[10]))
+    monkeypatch.setattr(start_mod, "get_session", FakeSession)
+    monkeypatch.setattr(start_mod, "UserService", FakeUserService)
+    cli = SimpleNamespace(send_rich_message=send_rich_message)
+
+    for uid, chat_id, chat_type in (
+        (20, 1, ChatType.PRIVATE),
+        (10, 1, ChatType.PRIVATE),
+        (10, -1001, ChatType.GROUP),
+    ):
+        msg = SimpleNamespace(from_user=SimpleNamespace(id=uid), chat=SimpleNamespace(id=chat_id, type=chat_type))
+        asyncio.run(start_mod.start(cli, msg))  # type: ignore[arg-type]
+
+    assert len(sent) == 3
+    assert "How to add allowed users" not in repr(sent[0])
+    assert "How to add allowed users" in repr(sent[1])
+    assert "How to add allowed users" not in repr(sent[2])
+    assert "/admin" not in repr(sent[2])
+
+
 def test_unauthorized_lang_command_and_callback_are_silent(monkeypatch: pytest.MonkeyPatch) -> None:
     deny_all(monkeypatch)
     from plugins.lang import select_lang, selected_lang

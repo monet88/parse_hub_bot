@@ -34,7 +34,7 @@ _HEVC_COPY_CONTAINERS = frozenset({"mp4", "mov", "matroska"})
 MAX_ANIMATED_WEBP_FRAMES = 600
 _FFMPEG_JPEG_VF = (
     "format=rgba,split=2[bg][fg];"
-    "[bg]drawbox=x=0:y=0:w=iw:h=ih:color=white@1:t=fill[w];"
+    "[bg]format=rgb24,drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill[w];"
     "[w][fg]overlay=format=auto,format=yuvj420p"
 )
 
@@ -368,8 +368,9 @@ class GalleryMediaNormalizer:
         extract_task = asyncio.create_task(
             asyncio.to_thread(self._extract_webp_frames_sync, src, frames_dir, cancel_event)
         )
+        extract_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         try:
-            concat_file = await extract_task
+            concat_file = await asyncio.shield(extract_task)
             await self._run_subprocess(
                 *self._build_h264_mp4_cmd(["-f", "concat", "-safe", "0", "-i", str(concat_file)], tmp),
                 timeout=self.ffmpeg_timeout,
@@ -387,8 +388,13 @@ class GalleryMediaNormalizer:
         finally:
             cancel_event.set()
             if not extract_task.done():
-                with suppress(BaseException):
+                try:
                     await asyncio.shield(extract_task)
+                except asyncio.CancelledError:
+                    extract_task.add_done_callback(lambda _t: shutil.rmtree(frames_dir, ignore_errors=True))
+                    raise
+                except Exception:
+                    pass
             shutil.rmtree(frames_dir, ignore_errors=True)
 
     @staticmethod

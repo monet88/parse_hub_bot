@@ -1210,8 +1210,10 @@ def test_dl_ticket_delimiter_expiry_and_safe_spool_filename(tmp_path: Path) -> N
     token_id = "tok.with.dots:and:colons"
     ticket = _sign_dl_ticket(key, job_id="job1", index=0, token_id=token_id, exp_ms=1_500_000)
     assert _verify_dl_ticket(key, ticket, job_id="job1", index=0, now=1499.999) == token_id
-    # Exact expiry boundary rejects immediately (no ~1s leeway)
+    # Exact expiry boundary rejects immediately (no ~1s leeway), and non-ASCII signature returns None
     assert _verify_dl_ticket(key, ticket, job_id="job1", index=0, now=1500.000) is None
+    exp_part, tid_part, _ = ticket.split(".")
+    assert _verify_dl_ticket(key, f"{exp_part}.{tid_part}.🔑bad_sig", job_id="job1", index=0, now=1499.0) is None
 
     used: set[str] = set()
     first = _safe_spool_filename("../evil/../../photo.jpg", index=0, used=used)

@@ -482,18 +482,61 @@ def test_isobmff_still_image_not_routed_to_video_and_ffmpeg_jpeg_alpha_white(
     monkeypatch.setattr(normalizer, "_probe_media", fake_probe)
     assert asyncio.run(normalizer._is_video_container(fake_avif)) is False
 
-    # RGBA PNG directly through _ffmpeg_image_to_jpeg composites transparency onto white
+    # RGBA PNG directly through _ffmpeg_image_to_jpeg composites translucent alpha onto white
     rgba_png = tmp_path / "alpha.png"
-    img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
-    for x in range(16):
-        for y in range(8, 16):
+    img = Image.new("RGBA", (24, 16), (0, 0, 0, 1))
+    for x in range(8, 16):
+        for y in range(16):
+            img.putpixel((x, y), (0, 0, 0, 128))
+    for x in range(16, 24):
+        for y in range(16):
             img.putpixel((x, y), (255, 0, 0, 255))
     img.save(rgba_png, format="PNG")
     out_item = asyncio.run(normalizer._ffmpeg_image_to_jpeg(rgba_png, index=11))
     with Image.open(out_item.path) as out_img:
         assert out_img.format == "JPEG"
-        top_px = out_img.getpixel((8, 2))
-        assert isinstance(top_px, tuple) and top_px >= (245, 245, 245)
+        a1_px = out_img.getpixel((4, 8))
+        a128_px = out_img.getpixel((12, 8))
+        red_px = out_img.getpixel((20, 8))
+        assert isinstance(a1_px, tuple) and a1_px >= (245, 245, 245)
+        assert isinstance(a128_px, tuple) and all(115 <= c <= 140 for c in a128_px)
+        assert isinstance(red_px, tuple) and red_px[0] > 230 and red_px[1] < 20
+
+
+def test_animated_webp_cancel_waits_for_thread_before_rmtree(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import threading
+
+    out_dir = tmp_path / "out_cancel"
+    normalizer = GalleryMediaNormalizer(out_dir)
+    src = tmp_path / "anim.webp"
+    src.write_bytes(b"stub")
+
+    entered = threading.Event()
+    frames_still_existed = [False]
+
+    def slow_extract(
+        _src: Path, frames_dir: Path, cancel_event: threading.Event | None = None, *, max_frames: int = 600
+    ) -> Path:
+        entered.set()
+        assert cancel_event is not None and cancel_event.wait(timeout=5.0)
+        frames_still_existed[0] = frames_dir.exists()
+        raise GalleryMediaError("cancelled in worker")
+
+    monkeypatch.setattr(normalizer, "_extract_webp_frames_sync", slow_extract)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(normalizer._animated_webp_to_mp4(src, index=0))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert frames_still_existed[0] is True
+    assert not list(out_dir.glob(".tmp_frames_*"))
 
 
 def test_hevc_copy_fallback_empty_audio_codec_and_decompression_bomb(

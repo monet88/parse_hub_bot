@@ -297,6 +297,32 @@ def test_admin_users_panel_add_by_text_forward_and_delete(
     assert "&lt;bad_tag&gt;" in prompts[-1]
     assert str(sent_prompt_kwargs[-1].get("parse_mode")) == "ParseMode.HTML"
 
+    # 10. delpf clears selection, bumps PANEL_GEN, and deletes lingering prompts
+    gen_before = admin.PANEL_GEN.get((10, 50), 0)
+    admin.PENDING[(10, 410)] = admin.PendingInput("users", USERS, 10, 50, "prompt", panel_gen=gen_before)
+    admin.SELECTIONS[(10, 50)] = ("facebook", {"c": {"abc"}})
+    monkeypatch.setattr(admin.platform_config_service, "edit", lambda fn: asyncio.sleep(0))
+    cq_delpf = SimpleNamespace(
+        data="adm|delpf|facebook", from_user=SimpleNamespace(id=10), message=panel_msg, answer=answer
+    )
+    asyncio.run(admin.admin_callback(cli, cq_delpf))  # type: ignore[arg-type]
+    assert (10, 410) in deleted
+    assert (10, 50) not in admin.SELECTIONS
+    assert admin.PANEL_GEN[(10, 50)] == gen_before + 1
+
+    # 11. cancel records STALE_PROMPTS and suppresses RPCError when deleting prompt
+    from pyrogram.errors import RPCError
+
+    async def fail_delete() -> None:
+        raise RPCError("message already deleted")
+
+    admin.PENDING[(10, 420)] = admin.PendingInput("users", USERS, 10, 50, "prompt")
+    cancel_msg = SimpleNamespace(id=420, chat=SimpleNamespace(id=10), delete=fail_delete)
+    cq_cancel = SimpleNamespace(data="adm|cancel", from_user=SimpleNamespace(id=10), message=cancel_msg, answer=answer)
+    asyncio.run(admin.admin_callback(cli, cq_cancel))  # type: ignore[arg-type]
+    assert (10, 420) not in admin.PENDING
+    assert (10, 420) in admin.STALE_PROMPTS
+
 
 def test_translations_cover_all_ui_strings_without_cjk_or_broken_placeholders() -> None:
     import ast

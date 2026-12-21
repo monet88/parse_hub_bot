@@ -187,7 +187,7 @@ def _verify_dl_ticket(key: bytes, ticket: str, *, job_id: str, index: int, now: 
         return None
     payload = json.dumps([job_id, index, token_id, exp_ms], separators=(",", ":")).encode("utf-8")
     expected_sig = hmac.new(key, payload, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected_sig, provided_sig):
+    if not provided_sig.isascii() or not hmac.compare_digest(expected_sig, provided_sig):
         return None
     return token_id
 

@@ -239,6 +239,11 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                     cfg.platforms.pop(pid, None)
 
                 await platform_config_service.edit(delete_platform)
+                panel_key = (chat_id, cq.message.id)
+                CLOSED_PANELS.discard(panel_key)
+                PANEL_GEN[panel_key] = PANEL_GEN.get(panel_key, 0) + 1
+                SELECTIONS.pop(panel_key, None)
+                await _delete_prompt_messages(cli, _clear_panel_pending(chat_id, cq.message.id))
             case "reload":
                 await platform_config_service.reload()
                 await reload_access_config()
@@ -261,8 +266,13 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 await cq.answer()
                 return
             case "cancel":
-                PENDING.pop((_chat_id(cq.message), cq.message.id), None)
-                await cq.message.delete()
+                prompt_key = (_chat_id(cq.message), cq.message.id)
+                PENDING.pop(prompt_key, None)
+                _record_stale_prompts([prompt_key], time.monotonic())
+                try:
+                    await cq.message.delete()
+                except RPCError:
+                    pass
                 await cq.answer()
                 return
             case "retry":

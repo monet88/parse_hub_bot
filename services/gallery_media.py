@@ -162,9 +162,12 @@ class GalleryMediaNormalizer:
         acodec = str(astream.get("codec_name") or "").lower() if astream is not None else None
 
         is_h264_8bit = vcodec == "h264" and pix_fmt == "yuv420p" and bits in ("", "8")
-        is_hevc = vcodec in ("hevc", "h265")
+        is_hevc = vcodec in ("hevc", "h265") and pix_fmt in ("yuv420p", "yuv420p10le", "p010le")
         video_compat = is_h264_8bit or is_hevc
         audio_compat = acodec in (None, "aac")
+
+        v_idx = vstream.get("index")
+        v_map = f"0:{v_idx}" if isinstance(v_idx, int) and not isinstance(v_idx, bool) and v_idx >= 0 else "0:v:0"
 
         dest = self._output_path(index, ".mp4")
         tmp = self._temp_path(index, ".mp4")
@@ -176,10 +179,12 @@ class GalleryMediaNormalizer:
             "-i",
             str(src),
             "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
+            v_map,
         ]
+        if astream is not None:
+            a_idx = astream.get("index")
+            a_map = f"0:{a_idx}" if isinstance(a_idx, int) and not isinstance(a_idx, bool) and a_idx >= 0 else "0:a:0"
+            cmd.extend(["-map", a_map])
         if video_compat and audio_compat:
             cmd.extend(["-c", "copy"])
             if is_hevc:
@@ -272,38 +277,23 @@ class GalleryMediaNormalizer:
     async def _animated_webp_to_mp4(self, src: Path, *, index: int) -> NormalizedGalleryItem:
         dest = self._output_path(index, ".mp4")
         tmp = self._temp_path(index, ".mp4")
+        frames_dir = self.output_dir / f".tmp_frames_{uuid.uuid4().hex[:8]}"
+        frames_dir.mkdir(parents=True, exist_ok=True)
         try:
-            try:
-                await self._run_subprocess(
-                    *self._build_h264_mp4_cmd(["-i", str(src)], tmp),
-                    timeout=self.ffmpeg_timeout,
-                )
-            except GalleryMediaError:
-                tmp.unlink(missing_ok=True)
-                await self._animated_webp_frames_to_mp4(src, tmp)
-
+            concat_file = await asyncio.to_thread(self._extract_webp_frames_sync, src, frames_dir)
+            await self._run_subprocess(
+                *self._build_h264_mp4_cmd(["-f", "concat", "-safe", "0", "-i", str(concat_file)], tmp),
+                timeout=self.ffmpeg_timeout,
+            )
             if not tmp.exists() or tmp.stat().st_size == 0:
                 raise GalleryMediaError(f"ffmpeg produced empty MP4 for animated WebP {src.name}")
             os.replace(tmp, dest)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
-        return self._build_item(dest, kind="video", content_type="video/mp4")
-
-    async def _animated_webp_frames_to_mp4(self, src: Path, tmp_mp4: Path) -> None:
-        frames_dir = self.output_dir / f".tmp_frames_{uuid.uuid4().hex[:8]}"
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            fps = await asyncio.to_thread(self._extract_webp_frames_sync, src, frames_dir)
-            await self._run_subprocess(
-                *self._build_h264_mp4_cmd(
-                    ["-framerate", f"{fps:.3f}", "-i", str(frames_dir / "frame_%05d.png")],
-                    tmp_mp4,
-                ),
-                timeout=self.ffmpeg_timeout,
-            )
         finally:
             shutil.rmtree(frames_dir, ignore_errors=True)
+        return self._build_item(dest, kind="video", content_type="video/mp4")
 
     @staticmethod
     def _build_h264_mp4_cmd(input_args: list[str], output: Path) -> list[str]:
@@ -322,16 +312,29 @@ class GalleryMediaNormalizer:
         ]
 
     @staticmethod
-    def _extract_webp_frames_sync(src: Path, frames_dir: Path) -> float:
-        durations_ms: list[int] = []
-        with Image.open(src) as img:
-            for idx, frame in enumerate(ImageSequence.Iterator(img)):
-                durations_ms.append(int(frame.info.get("duration", 100) or 100))
-                rgba = frame.convert("RGBA")
-                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                Image.alpha_composite(bg, rgba).convert("RGB").save(frames_dir / f"frame_{idx:05d}.png")
-        avg_ms = sum(durations_ms) / max(len(durations_ms), 1)
-        return max(1.0, min(60.0, 1000.0 / max(avg_ms, 16.0)))
+    def _extract_webp_frames_sync(src: Path, frames_dir: Path) -> Path:
+        lines = ["ffconcat version 1.0"]
+        last_name: str | None = None
+        try:
+            with Image.open(src) as img:
+                for idx, frame in enumerate(ImageSequence.Iterator(img)):
+                    rgba = frame.convert("RGBA")
+                    dur_ms = int(frame.info.get("duration") or img.info.get("duration") or 100)
+                    dur_sec = max(0.016, dur_ms / 1000.0)
+                    name = f"frame_{idx:05d}.png"
+                    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    Image.alpha_composite(bg, rgba).convert("RGB").save(frames_dir / name)
+                    lines.append(f"file '{name}'")
+                    lines.append(f"duration {dur_sec:.3f}")
+                    last_name = name
+        except (OSError, SyntaxError, ValueError) as exc:
+            raise GalleryMediaError(f"Failed to decode animated WebP {src.name}: {exc}") from exc
+        if last_name is None:
+            raise GalleryMediaError(f"No frames extracted from animated WebP {src.name}")
+        lines.append(f"file '{last_name}'")
+        concat_file = frames_dir / "frames.txt"
+        concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return concat_file
 
     async def _ffmpeg_image_to_jpeg(self, src: Path, *, index: int) -> NormalizedGalleryItem:
         dest = self._output_path(index, ".jpg")
@@ -360,6 +363,23 @@ class GalleryMediaNormalizer:
             raise
         return self._build_item(dest, kind="image", content_type="image/jpeg")
 
+    @staticmethod
+    async def _cleanup_subprocess(
+        proc: asyncio.subprocess.Process,
+        tasks: list[asyncio.Task[bytes]],
+    ) -> None:
+        for t in tasks:
+            t.cancel()
+        term_task = asyncio.create_task(_terminate_process_tree(proc))
+        term_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        try:
+            await asyncio.shield(term_task)
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            raise
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _run_subprocess(self, *cmd: str, timeout: float, capture_stdout: bool = False) -> bytes:
         kwargs: dict[str, Any] = {
             "stdout": asyncio.subprocess.PIPE if capture_stdout else asyncio.subprocess.DEVNULL,
@@ -380,16 +400,10 @@ class GalleryMediaNormalizer:
         try:
             await asyncio.wait_for(asyncio.gather(proc.wait(), *tasks), timeout=timeout)
         except TimeoutError:
-            await _terminate_process_tree(proc)
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await self._cleanup_subprocess(proc, tasks)
             raise GalleryMediaError(f"{cmd[0]} timed out after {timeout}s") from None
         except BaseException:
-            await _terminate_process_tree(proc)
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await self._cleanup_subprocess(proc, tasks)
             raise
 
         stderr_bytes = await stderr_task

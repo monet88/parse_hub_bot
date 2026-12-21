@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from core.config import bs
@@ -79,6 +80,53 @@ def test_sliding_window_rate_limiter_token_and_ip_limits() -> None:
     assert limiter.check("token_a", "198.51.100.1") is None
     assert limiter.check("token_c", "198.51.100.1") is None
     assert "token_b" not in limiter._token_hits
+
+
+def test_sliding_window_rate_limiter_validation_and_ip_bucket_cap() -> None:
+    for kwargs in (
+        {"token_limit": 0},
+        {"token_limit": -1},
+        {"ip_limit": 0},
+        {"window_seconds": 0.0},
+        {"window_seconds": -5.0},
+        {"window_seconds": float("nan")},
+        {"window_seconds": float("inf")},
+        {"max_ip_buckets": 0},
+    ):
+        with pytest.raises(ValueError):
+            SlidingWindowRateLimiter(**kwargs)
+
+    now = [100.0]
+    limiter = SlidingWindowRateLimiter(
+        token_limit=100,
+        ip_limit=10,
+        window_seconds=60.0,
+        clock=lambda: now[0],
+        max_ip_buckets=3,
+    )
+    assert limiter.check("tok", "198.51.100.1") is None
+    now[0] = 101.0
+    assert limiter.check("tok", "198.51.100.2") is None
+    now[0] = 102.0
+    assert limiter.check("tok", "198.51.100.3") is None
+    # Refresh ip1 so ip2 becomes the oldest inactive bucket
+    now[0] = 103.0
+    assert limiter.check("tok", "198.51.100.1") is None
+
+    # Adding ip4 at cap evicts oldest inactive (ip2) and keeps len <= max_ip_buckets
+    now[0] = 104.0
+    assert limiter.check("tok", "198.51.100.4") is None
+    assert len(limiter._ip_hits) == 3
+    assert "198.51.100.2" not in limiter._ip_hits
+    assert set(limiter._ip_hits) == {"198.51.100.1", "198.51.100.3", "198.51.100.4"}
+
+    # When an older bucket expires (102 + 60 = 162), adding ip5 drops expired ip3 first
+    now[0] = 162.5
+    assert limiter.check("tok", "198.51.100.5") is None
+    assert len(limiter._ip_hits) <= 3
+    assert "198.51.100.3" not in limiter._ip_hits
+    assert "198.51.100.4" in limiter._ip_hits
+    assert "198.51.100.5" in limiter._ip_hits
 
 
 def test_http_rate_limit_per_token_per_ip_and_cf_header(monkeypatch: Any, tmp_path: Path) -> None:

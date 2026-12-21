@@ -4,7 +4,10 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-from aiohttp.test_utils import TestClient, TestServer
+import aiohttp
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from parsehub import DownloadResult, Platform
 from parsehub.types import ImageFile, ParseResult, PostType, VideoFile
 
@@ -843,5 +846,180 @@ def test_waiting_create_job_handles_concurrent_eviction_and_cancel(monkeypatch: 
             body2 = await resp2.json()
             assert body2["ok"] is False
             assert body2["error"] == "job_evicted"
+
+    asyncio.run(scenario())
+
+
+def test_newly_ready_job_not_self_evicted_under_pinned_spool_pressure(monkeypatch: Any, tmp_path: Path) -> None:
+    monkeypatch.setattr("core.shortcut_tokens.SHORTCUT_TOKENS_FILE", tmp_path / "tokens.yaml")
+    store = ShortcutTokenStore()
+    dl_dir = tmp_path / "downloads"
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    vid0 = src_dir / "v0.mp4"
+    vid0.write_bytes(b"0" * 16)
+    vid1 = src_dir / "v1.mp4"
+    vid1.write_bytes(b"1" * 16)
+
+    u0 = "https://www.xiaohongshu.com/explore/pinned_a"
+    u1 = "https://www.xiaohongshu.com/explore/pinned_b"
+    ps = FakeParseService(
+        raw_url_map={u0: u0, u1: u1},
+        parse_map={
+            u0: FakeParseResult(
+                url=u0, post_type=PostType.VIDEO, media=[VideoFile(path=vid0, width=1, height=1, duration=1)]
+            ),
+            u1: FakeParseResult(
+                url=u1, post_type=PostType.VIDEO, media=[VideoFile(path=vid1, width=1, height=1, duration=1)]
+            ),
+        },
+    )
+
+    async def scenario() -> None:
+        _, secret = await store.create("iphone")
+        manager = ShortcutJobManager(
+            token_store=store,
+            parse_service_factory=lambda: ps,  # type: ignore[arg-type, return-value]
+            normalizer_factory=lambda out: FakeNormalizer(out),  # type: ignore[arg-type, return-value]
+            download_dir=dl_dir,
+            max_spool_bytes=24,  # pinned j0 (16B) + new j1 (16B) = 32B > 24B
+        )
+        app = create_shortcut_app(token_store=store, extensions=[create_jobs_extension(manager)])
+        async with TestClient(TestServer(app)) as client:
+            r0 = await client.post("/api/v1/jobs", json={"url": u0}, headers={"Authorization": f"Bearer {secret}"})
+            assert r0.status == 200
+            j0 = (await r0.json())["job_id"]
+            async with manager._lock:
+                manager._jobs[j0].active_streams = 1
+
+            r1 = await client.post("/api/v1/jobs", json={"url": u1}, headers={"Authorization": f"Bearer {secret}"})
+            assert r1.status == 200
+            body1 = await r1.json()
+            assert body1["status"] == "ready"
+            j1 = body1["job_id"]
+
+            async with manager._lock:
+                assert j0 in manager._pinned_jobs
+                assert j1 in manager._jobs
+                spool_1 = manager._jobs[j1].spool_dir
+                assert spool_1 is not None and spool_1.is_dir()
+
+            dl = await client.get(body1["items"][0]["ticket_download_path"])
+            assert dl.status == 200
+            assert await dl.read() == b"0123456789ABCDEF"
+
+    asyncio.run(scenario())
+
+
+def test_file_stream_releases_active_streams_on_disconnect_and_cancel(monkeypatch: Any, tmp_path: Path) -> None:
+    monkeypatch.setattr("core.shortcut_tokens.SHORTCUT_TOKENS_FILE", tmp_path / "tokens.yaml")
+    store = ShortcutTokenStore()
+    dl_dir = tmp_path / "downloads"
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    vid = src_dir / "v.mp4"
+    vid.write_bytes(b"STREAM_DATA_1234")
+
+    u0 = "https://www.xiaohongshu.com/explore/stream_disc"
+    u1 = "https://www.xiaohongshu.com/explore/stream_cancel"
+    ps = FakeParseService(
+        raw_url_map={u0: u0, u1: u1},
+        parse_map={
+            u0: FakeParseResult(
+                url=u0, post_type=PostType.VIDEO, media=[VideoFile(path=vid, width=1, height=1, duration=1)]
+            ),
+            u1: FakeParseResult(
+                url=u1, post_type=PostType.VIDEO, media=[VideoFile(path=vid, width=1, height=1, duration=1)]
+            ),
+        },
+    )
+
+    async def scenario() -> None:
+        _, secret = await store.create("iphone")
+        manager = ShortcutJobManager(
+            token_store=store,
+            parse_service_factory=lambda: ps,  # type: ignore[arg-type, return-value]
+            normalizer_factory=lambda out: FakeNormalizer(out),  # type: ignore[arg-type, return-value]
+            download_dir=dl_dir,
+        )
+        app = create_shortcut_app(token_store=store, extensions=[create_jobs_extension(manager)])
+        async with TestClient(TestServer(app)) as client:
+            r0 = await client.post("/api/v1/jobs", json={"url": u0}, headers={"Authorization": f"Bearer {secret}"})
+            assert r0.status == 200
+            body0 = await r0.json()
+            j0 = body0["job_id"]
+            ticket_path0 = body0["items"][0]["ticket_download_path"]
+
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def failing_prepare(self: Any, request: Any) -> Any:
+                entered.set()
+                await release.wait()
+                raise ConnectionResetError("client disconnected")
+
+            monkeypatch.setattr(web.FileResponse, "prepare", failing_prepare)
+            req_task = asyncio.create_task(client.get(ticket_path0))
+            await entered.wait()
+
+            async with manager._lock:
+                job0 = manager._jobs[j0]
+                spool_0 = job0.spool_dir
+                assert job0.active_streams == 1
+                assert spool_0 is not None and spool_0.is_dir()
+                manager._retire_job_locked(job0)
+                assert j0 in manager._pinned_jobs
+                assert spool_0.is_dir()
+
+            release.set()
+            try:
+                resp = await req_task
+                await resp.read()
+            except aiohttp.ClientError:
+                pass
+            await asyncio.sleep(0.05)
+
+            assert job0.active_streams == 0
+            assert j0 not in manager._pinned_jobs
+            assert not spool_0.exists()
+
+            # Cancellation during prepare also releases active_streams synchronously
+            r1 = await client.post("/api/v1/jobs", json={"url": u1}, headers={"Authorization": f"Bearer {secret}"})
+            assert r1.status == 200
+            body1 = await r1.json()
+            j1 = body1["job_id"]
+            ticket_path1 = body1["items"][0]["ticket_download_path"]
+            ticket1 = ticket_path1.split("?dl=", 1)[1]
+
+            entered.clear()
+
+            async def hanging_prepare(self: Any, request: Any) -> Any:
+                entered.set()
+                await asyncio.Future()
+
+            monkeypatch.setattr(web.FileResponse, "prepare", hanging_prepare)
+            mock_req = make_mocked_request(
+                "GET",
+                f"/api/v1/jobs/{j1}/files/0?dl={ticket1}",
+                match_info={"job_id": j1, "index": "0"},
+            )
+            cancel_task = asyncio.create_task(manager.handle_get_file(mock_req))
+            await entered.wait()
+
+            async with manager._lock:
+                job1 = manager._jobs[j1]
+                spool_1 = job1.spool_dir
+                assert job1.active_streams == 1
+                assert spool_1 is not None and spool_1.is_dir()
+                manager._retire_job_locked(job1)
+                assert j1 in manager._pinned_jobs
+
+            cancel_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_task
+
+            assert job1.active_streams == 0
+            assert j1 not in manager._pinned_jobs
+            assert not spool_1.exists()
 
     asyncio.run(scenario())

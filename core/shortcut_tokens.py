@@ -7,12 +7,13 @@ import os
 import re
 import secrets
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-from yaml import YAMLError, safe_dump, safe_load
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from yaml import MarkedYAMLError, YAMLError, safe_dump, safe_load
 
 from core import bs
 from core.config import (
@@ -26,7 +27,10 @@ from utils.redaction import redact_secrets
 SHORTCUT_TOKENS_FILE = bs.config_path / "shortcut_tokens.yaml"
 MIN_TOKEN_LENGTH = SHORTCUT_MIN_TOKEN_LENGTH
 
-_RAW_YAML_VALUE_RE = re.compile(r":[ \t]*['\"]?([^\s#,\[\]{}'\"]+)")
+_RAW_YAML_SCALAR_RE = re.compile(
+    r"""(?m)(?:^[^:\n]+:[ \t]*|^[ \t]*-[ \t]+)(?:"([^"\n]+)"|'([^'\n]+)'|([^\n#]+))"""
+)
+_QUOTED_SCALAR_RE = re.compile(r"""(?:"([^"\n]+)"|'([^'\n]+)')""")
 
 
 class ShortcutTokenError(ValueError):
@@ -49,8 +53,42 @@ def _make_token_info(source: Literal["panel", "env"], name: str, secret: str) ->
     return ShortcutTokenInfo(name=name, source=source, token_id=token_id)
 
 
+def _extract_raw_yaml_scalars(raw_text: str) -> list[str]:
+    values: set[str] = set()
+    for match in _RAW_YAML_SCALAR_RE.finditer(raw_text):
+        raw = next((g for g in match.groups() if g), "").strip()
+        if len(raw) >= 3:
+            values.add(raw)
+            stripped = raw.strip("[]{}'\" \t")
+            if len(stripped) >= 3:
+                values.add(stripped)
+    for match in _QUOTED_SCALAR_RE.finditer(raw_text):
+        raw = next((g for g in match.groups() if g), "").strip()
+        if len(raw) >= 3:
+            values.add(raw)
+    return list(values)
+
+
 def _redact_yaml_error(err: object, raw_text: str) -> str:
-    extra = [m.group(1) for m in _RAW_YAML_VALUE_RE.finditer(raw_text) if len(m.group(1)) >= MIN_TOKEN_LENGTH]
+    extra = _extract_raw_yaml_scalars(raw_text)
+    if isinstance(err, ValidationError):
+        lines: list[str] = []
+        for item in err.errors(include_input=False, include_url=False):
+            loc = ".".join(str(part) for part in item.get("loc", ())) or "<root>"
+            msg = item.get("msg", "validation error")
+            lines.append(f"{loc}: {msg} ([REDACTED])")
+        return redact_secrets("\n".join(lines) or "Validation error ([REDACTED])", extra)
+    if isinstance(err, MarkedYAMLError):
+        lines = []
+        if err.context:
+            lines.append(str(err.context))
+        if err.context_mark is not None:
+            lines.append(f"  line {err.context_mark.line + 1}, column {err.context_mark.column + 1}: [REDACTED]")
+        if err.problem:
+            lines.append(str(err.problem))
+        if err.problem_mark is not None:
+            lines.append(f"  line {err.problem_mark.line + 1}, column {err.problem_mark.column + 1}: [REDACTED]")
+        return redact_secrets("\n".join(lines) or "YAML parse error: [REDACTED]", extra)
     return redact_secrets(err, extra)
 
 
@@ -104,11 +142,26 @@ class ShortcutTokensConfig(BaseModel):
         file.parent.mkdir(parents=True, exist_ok=True)
         text = safe_dump({"tokens": self.tokens}, allow_unicode=True, sort_keys=False)
         tmp = file.with_name(f"{file.name}.tmp")
-        tmp.write_text(text, encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
+        if os.name != "nt":
+            tmp.unlink(missing_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                fchmod = getattr(os, "fchmod", None)
+                if fchmod is not None:
+                    with suppress(OSError):
+                        fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fd = -1
+                    fh.write(text)
+            except BaseException:
+                if fd != -1:
+                    os.close(fd)
+                tmp.unlink(missing_ok=True)
+                raise
+        else:
+            tmp.write_text(text, encoding="utf-8")
+            with suppress(OSError):
+                os.chmod(tmp, 0o600)
         try:
             os.replace(tmp, file)
         except OSError as e:
@@ -116,10 +169,8 @@ class ShortcutTokensConfig(BaseModel):
             if e.errno != errno.EBUSY:
                 raise
             file.write_text(text, encoding="utf-8")
-        try:
+        with suppress(OSError):
             os.chmod(file, 0o600)
-        except OSError:
-            pass
 
 
 class ShortcutTokenStore:

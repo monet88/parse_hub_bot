@@ -1,4 +1,5 @@
 import asyncio
+import os
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ from core.shortcut_tokens import (
     MIN_TOKEN_LENGTH,
     ShortcutTokenDuplicateError,
     ShortcutTokenError,
+    ShortcutTokensConfig,
     ShortcutTokenStore,
 )
 
@@ -108,6 +110,61 @@ def test_token_store_yaml_syntax_error_redacts_secrets(
         asyncio.run(store.reload())
     assert leaked not in str(exc_info.value)
     assert "[REDACTED]" in str(exc_info.value)
+
+
+def test_token_store_errors_never_leak_short_quoted_or_list_secrets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tokens_file = tmp_path / "shortcut_tokens.yaml"
+    monkeypatch.setattr("core.shortcut_tokens.SHORTCUT_TOKENS_FILE", tokens_file)
+    store = ShortcutTokenStore()
+
+    cases: list[tuple[str, list[str]]] = [
+        ('tokens:\n  alice: "short secret"\n  [broken', ["short secret"]),
+        ('tokens:\n  - shortsec\n  - "quoted sec"\n  [broken', ["shortsec", "quoted sec"]),
+        (
+            'tokens:\n  alice: tiny123\n  bob: "has space 12345678"\n  carol: valid-sibling-secret-999999',
+            ["tiny123", "has space 12345678", "valid-sibling-secret-999999", "sibling-secret-999999"],
+        ),
+        (
+            'tokens:\n  - list-secret-1\n  - "spaced list secret"',
+            ["list-secret-1", "spaced list secret"],
+        ),
+        ('extra: "secret extra value"', ["secret extra value"]),
+    ]
+    for content, forbidden in cases:
+        tokens_file.write_text(content, encoding="utf-8")
+        with pytest.raises(ShortcutTokenError) as exc_info:
+            asyncio.run(store.reload())
+        msg = str(exc_info.value)
+        assert "[REDACTED]" in msg
+        for secret in forbidden:
+            assert secret not in msg
+
+
+def test_token_config_save_posix_uses_atomic_0600_open(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "shortcut_tokens.yaml"
+    cfg = ShortcutTokensConfig(tokens={"iphone": "a" * MIN_TOKEN_LENGTH})
+    calls: list[tuple[Path, int, int]] = []
+    real_open = os.open
+
+    def tracking_open(path: Any, flags: int, mode: int = 0o777) -> int:
+        calls.append((Path(path), flags, mode))
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(os, "open", tracking_open)
+    cfg.save(target)
+
+    assert len(calls) == 1
+    opened_path, flags, mode = calls[0]
+    assert opened_path.name == "shortcut_tokens.yaml.tmp"
+    assert flags == (os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    assert mode == 0o600
+    assert target.exists()
+    assert not opened_path.exists()
 
 
 def test_redact_secrets_scrubs_shortcut_tokens_and_dl_tickets(

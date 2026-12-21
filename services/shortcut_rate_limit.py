@@ -3,7 +3,7 @@ from __future__ import annotations
 import ipaddress
 import math
 import time
-from collections import defaultdict, deque
+from collections import deque
 from collections.abc import Awaitable, Callable
 
 from aiohttp import web
@@ -62,13 +62,23 @@ class SlidingWindowRateLimiter:
         ip_limit: int = 20,
         window_seconds: float = 60.0,
         clock: Callable[[], float] = time.monotonic,
+        max_ip_buckets: int = 10_000,
     ) -> None:
+        if token_limit < 1:
+            raise ValueError("token_limit must be >= 1")
+        if ip_limit < 1:
+            raise ValueError("ip_limit must be >= 1")
+        if not math.isfinite(window_seconds) or window_seconds <= 0:
+            raise ValueError("window_seconds must be > 0")
+        if max_ip_buckets < 1:
+            raise ValueError("max_ip_buckets must be >= 1")
         self._token_limit = token_limit
         self._ip_limit = ip_limit
         self._window_seconds = window_seconds
         self._clock = clock
-        self._token_hits: dict[str, deque[float]] = defaultdict(deque)
-        self._ip_hits: dict[str, deque[float]] = defaultdict(deque)
+        self._max_ip_buckets = max_ip_buckets
+        self._token_hits: dict[str, deque[float]] = {}
+        self._ip_hits: dict[str, deque[float]] = {}
         self._last_sweep = self._clock()
 
     def _prune(self, bucket: deque[float], cutoff: float) -> None:
@@ -92,26 +102,52 @@ class SlidingWindowRateLimiter:
             self._prune_map(self._ip_hits, cutoff)
             self._last_sweep = now
 
-        token_bucket = self._token_hits[token_id]
-        ip_bucket = self._ip_hits[client_ip]
-        self._prune(token_bucket, cutoff)
-        self._prune(ip_bucket, cutoff)
+        token_bucket = self._token_hits.get(token_id)
+        if token_bucket is not None:
+            self._prune(token_bucket, cutoff)
+            if not token_bucket:
+                del self._token_hits[token_id]
+                token_bucket = None
+
+        ip_bucket = self._ip_hits.get(client_ip)
+        if ip_bucket is not None:
+            self._prune(ip_bucket, cutoff)
+            if not ip_bucket:
+                del self._ip_hits[client_ip]
+                ip_bucket = None
 
         waits: list[float] = []
-        if len(token_bucket) >= self._token_limit:
+        if token_bucket is not None and len(token_bucket) >= self._token_limit:
             waits.append(max(0.0, self._window_seconds - (now - token_bucket[0])))
-        if len(ip_bucket) >= self._ip_limit:
+        if ip_bucket is not None and len(ip_bucket) >= self._ip_limit:
             waits.append(max(0.0, self._window_seconds - (now - ip_bucket[0])))
 
         if waits:
-            if not token_bucket:
-                self._token_hits.pop(token_id, None)
-            if not ip_bucket:
-                self._ip_hits.pop(client_ip, None)
             return max(waits)
 
+        if ip_bucket is None and len(self._ip_hits) >= self._max_ip_buckets:
+            while self._ip_hits:
+                oldest_ip = next(iter(self._ip_hits))
+                oldest_bucket = self._ip_hits[oldest_ip]
+                if not oldest_bucket or oldest_bucket[-1] <= cutoff:
+                    del self._ip_hits[oldest_ip]
+                else:
+                    break
+            while len(self._ip_hits) >= self._max_ip_buckets:
+                oldest_ip = next(iter(self._ip_hits))
+                del self._ip_hits[oldest_ip]
+
+        if token_bucket is None:
+            token_bucket = deque()
+            self._token_hits[token_id] = token_bucket
         token_bucket.append(now)
+
+        if ip_bucket is None:
+            ip_bucket = deque()
+        else:
+            del self._ip_hits[client_ip]
         ip_bucket.append(now)
+        self._ip_hits[client_ip] = ip_bucket
         return None
 
 

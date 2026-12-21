@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -168,6 +169,14 @@ def test_animated_webp_transcoded_to_even_h264_mp4(tmp_path: Path) -> None:
     assert vstream["pix_fmt"] == "yuv420p"
     assert vstream["width"] % 2 == 0
     assert vstream["height"] % 2 == 0
+    count_probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-of", "json", str(item.path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    counted_v = next(s for s in json.loads(count_probe.stdout)["streams"] if s["codec_type"] == "video")
+    assert int(counted_v["nb_read_frames"]) >= 2
 
 
 def _gen_video(path: Path, *ffmpeg_args: str) -> None:
@@ -225,7 +234,7 @@ def test_video_hevc_hev1_retagged_to_hvc1(tmp_path: Path) -> None:
     _gen_video(
         hevc_hev1,
         "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.3",
-        "-c:v", "libx265", "-tag:v", "hev1", "-an",
+        "-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hev1", "-an",
     )
     src_info = _ffprobe_json(hevc_hev1)
     src_v = next(s for s in src_info["streams"] if s["codec_type"] == "video")
@@ -333,3 +342,125 @@ def test_ffmpeg_timeout_terminates_process_and_cleans_temp_artifacts(tmp_path: P
 
     assert not list(out_dir.glob(".tmp_*"))
     assert not (out_dir / "item_008.mp4").exists()
+
+
+def test_video_attached_pic_at_index_zero_maps_real_video_and_audio_streams(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cover = tmp_path / "cover.jpg"
+    Image.new("RGB", (64, 64), (200, 50, 50)).save(cover, format="JPEG")
+    src = tmp_path / "with_cover.mkv"
+    _gen_video(
+        src,
+        "-i", str(cover),
+        "-f", "lavfi", "-i", "testsrc=size=128x96:rate=10:duration=0.3",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+        "-map", "0:v:0",
+        "-map", "1:v:0",
+        "-map", "2:a:0",
+        "-c:v:0", "mjpeg",
+        "-c:v:1", "libx264",
+        "-pix_fmt:v:1", "yuv420p",
+        "-c:a", "aac",
+    )
+    src_info = _ffprobe_json(src)
+    assert src_info["streams"][0]["codec_name"] == "mjpeg"
+    assert src_info["streams"][1]["codec_name"] == "h264"
+    assert src_info["streams"][1]["width"] == 128
+    assert src_info["streams"][2]["codec_name"] == "aac"
+
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    orig_probe = normalizer._probe_media
+
+    async def probe_with_attached_pic(path: Path) -> dict[str, Any]:
+        data = await orig_probe(path)
+        data["streams"][0].setdefault("disposition", {})["attached_pic"] = 1
+        return data
+
+    monkeypatch.setattr(normalizer, "_probe_media", probe_with_attached_pic)
+    item = asyncio.run(normalizer.normalize_video(src, index=9))
+
+    out_info = _ffprobe_json(item.path)
+    vstreams = [s for s in out_info["streams"] if s["codec_type"] == "video"]
+    astreams = [s for s in out_info["streams"] if s["codec_type"] == "audio"]
+    assert len(vstreams) == 1
+    assert not (vstreams[0].get("disposition") or {}).get("attached_pic")
+    assert vstreams[0]["codec_name"] == "h264"
+    assert vstreams[0]["width"] == 128
+    assert vstreams[0]["height"] == 96
+    assert len(astreams) == 1
+    assert astreams[0]["codec_name"] == "aac"
+
+
+def test_video_non_420_hevc_falls_back_to_h264_yuv420p(tmp_path: Path) -> None:
+    hevc_444 = tmp_path / "hevc_444.mp4"
+    _gen_video(
+        hevc_444,
+        "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.3",
+        "-c:v", "libx265", "-pix_fmt", "yuv444p", "-an",
+    )
+    src_info = _ffprobe_json(hevc_444)
+    src_v = next(s for s in src_info["streams"] if s["codec_type"] == "video")
+    assert src_v["codec_name"] == "hevc"
+    assert src_v["pix_fmt"] == "yuv444p"
+
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    item = asyncio.run(normalizer.normalize_video(hevc_444, index=10))
+
+    out_info = _ffprobe_json(item.path)
+    out_v = next(s for s in out_info["streams"] if s["codec_type"] == "video")
+    assert out_v["codec_name"] == "h264"
+    assert out_v["pix_fmt"] == "yuv420p"
+
+
+def test_run_subprocess_double_cancel_kills_process_synchronously(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import services.gallery_media as gm
+
+    async def scenario() -> None:
+        normalizer = GalleryMediaNormalizer(tmp_path / "out")
+        proc_started = asyncio.Event()
+        term_started = asyncio.Event()
+        term_release = asyncio.Event()
+        kill_calls: list[int] = []
+        orig_create = asyncio.create_subprocess_exec
+        orig_term = gm._terminate_process_tree
+
+        async def wrapped_create(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+            proc = await orig_create(*args, **kwargs)
+            orig_kill = proc.kill
+
+            def tracked_kill() -> None:
+                kill_calls.append(proc.pid)
+                orig_kill()
+
+            monkeypatch.setattr(proc, "kill", tracked_kill)
+            proc_started.set()
+            return proc
+
+        async def slow_term(proc: asyncio.subprocess.Process) -> None:
+            term_started.set()
+            await term_release.wait()
+            await orig_term(proc)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", wrapped_create)
+        monkeypatch.setattr(gm, "_terminate_process_tree", slow_term)
+
+        task = asyncio.create_task(
+            normalizer._run_subprocess(sys.executable, "-c", "import time; time.sleep(30)", timeout=10.0)
+        )
+        await proc_started.wait()
+        task.cancel()
+        await term_started.wait()
+
+        # Second cancellation during shielded termination must still kill synchronously
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(kill_calls) >= 1
+
+        term_release.set()
+        await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())

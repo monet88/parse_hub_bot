@@ -112,25 +112,25 @@ class _SpoolJob:
     task: asyncio.Task[None] | None = None
 
 
-class _TrackedFileResponse(web.FileResponse):
-    def __init__(
-        self,
-        path: Path,
-        *,
-        headers: dict[str, str],
-        on_release: Callable[[], Awaitable[None]],
-    ) -> None:
+class _OnceFileResponse(web.FileResponse):
+    """FileResponse prepared directly inside the handler so stream refcount releases deterministically."""
+
+    def __init__(self, path: Path, *, headers: dict[str, str]) -> None:
         super().__init__(path, headers=headers)
-        self._on_release = on_release
-        self._released = False
+        self._prepared_once = False
+        self._stream_error: ConnectionError | None = None
 
     async def prepare(self, request: web.BaseRequest) -> Any:
+        if self._prepared_once:
+            if self._stream_error is not None:
+                raise self._stream_error
+            return self._payload_writer
+        self._prepared_once = True
         try:
             return await super().prepare(request)
-        finally:
-            if not self._released:
-                self._released = True
-                await self._on_release()
+        except OSError as exc:
+            self._stream_error = exc if isinstance(exc, ConnectionError) else ConnectionResetError(str(exc))
+            raise
 
 
 def _sign_dl_ticket(key: bytes, *, job_id: str, index: int, token_id: str, exp_epoch: int) -> str:
@@ -280,7 +280,21 @@ class ShortcutJobManager:
             shutil.rmtree(job.spool_dir, ignore_errors=True)
             job.spool_dir = None
 
-    def _evict_locked(self, *, now: float, reserve_job_slot: bool = False) -> None:
+    def _release_stream(self, job: _SpoolJob) -> None:
+        job.active_streams = max(0, job.active_streams - 1)
+        if job.active_streams == 0 and job.pending_delete:
+            self._pinned_jobs.pop(job.job_id, None)
+            if job.spool_dir is not None:
+                shutil.rmtree(job.spool_dir, ignore_errors=True)
+                job.spool_dir = None
+
+    def _evict_locked(
+        self,
+        now: float,
+        *,
+        reserve_job_slot: bool = False,
+        protect_job_id: str | None = None,
+    ) -> None:
         expired = [job for job in self._jobs.values() if now >= job.expires_at]
         for job in expired:
             self._retire_job_locked(job)
@@ -294,11 +308,14 @@ class ShortcutJobManager:
             return (in_flight, j.created_at)
 
         while len(self._jobs) > max_allowed:
-            victim = min(self._jobs.values(), key=_eviction_order)
+            candidates = [j for j in self._jobs.values() if j.job_id != protect_job_id]
+            if not candidates:
+                break
+            victim = min(candidates, key=_eviction_order)
             self._retire_job_locked(victim)
 
         while self._total_spool_bytes_locked() > self._max_spool_bytes and self._jobs:
-            candidates = [j for j in self._jobs.values() if j.total_bytes > 0]
+            candidates = [j for j in self._jobs.values() if j.total_bytes > 0 and j.job_id != protect_job_id]
             if not candidates:
                 break
             victim = min(candidates, key=_eviction_order)
@@ -597,7 +614,7 @@ class ShortcutJobManager:
                         job.total_bytes = sum(i.size_bytes for i in spool_items)
                         job.expires_at = now + self._job_ttl
                         job.status = "ready"
-                        self._evict_locked(now=now)
+                        self._evict_locked(now=now, protect_job_id=job.job_id)
         except asyncio.CancelledError:
             shutil.rmtree(job_spool_dir, ignore_errors=True)
             raise
@@ -627,7 +644,7 @@ class ShortcutJobManager:
         job_id = request.match_info["job_id"]
         async with self._lock:
             now = self._clock()
-            self._evict_locked(now=now)
+            self._evict_locked(now=now, protect_job_id=job_id)
             job = self._jobs.get(job_id)
             if job is None:
                 return web.json_response(
@@ -671,7 +688,7 @@ class ShortcutJobManager:
             )
 
         async with self._lock:
-            self._evict_locked(now=now)
+            self._evict_locked(now=now, protect_job_id=job_id)
             job = self._jobs.get(job_id)
             if job is None or job.status != "ready" or index >= len(job.items):
                 return web.json_response(
@@ -684,27 +701,24 @@ class ShortcutJobManager:
                     {"ok": False, "error": "not_found", "message": "File not found."},
                     status=404,
                 )
+            resp = _OnceFileResponse(
+                item.path,
+                headers={
+                    "Content-Type": item.content_type,
+                    "Content-Disposition": f'inline; filename="{item.filename}"',
+                    "Cache-Control": "private, no-store",
+                    "Accept-Ranges": "bytes",
+                },
+            )
             job.active_streams += 1
 
-        async def _release_stream() -> None:
-            async with self._lock:
-                job.active_streams = max(0, job.active_streams - 1)
-                if job.active_streams == 0 and job.pending_delete:
-                    self._pinned_jobs.pop(job.job_id, None)
-                    if job.spool_dir is not None:
-                        shutil.rmtree(job.spool_dir, ignore_errors=True)
-                        job.spool_dir = None
-
-        return _TrackedFileResponse(
-            item.path,
-            headers={
-                "Content-Type": item.content_type,
-                "Content-Disposition": f'inline; filename="{item.filename}"',
-                "Cache-Control": "private, no-store",
-                "Accept-Ranges": "bytes",
-            },
-            on_release=_release_stream,
-        )
+        try:
+            await resp.prepare(request)
+        except (ConnectionResetError, OSError):
+            pass
+        finally:
+            self._release_stream(job)
+        return resp
 
 
 def create_jobs_extension(manager: ShortcutJobManager | None = None) -> ShortcutExtension:

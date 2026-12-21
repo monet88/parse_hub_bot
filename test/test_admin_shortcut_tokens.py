@@ -398,3 +398,63 @@ def test_admin_shortcut_token_html_escaping_and_rpcerror_rollback(monkeypatch: A
     asyncio.run(admin._handle_input(cli, msg_timeout))  # type: ignore[arg-type]
     assert "Timeout-Rollback-Token" not in [info.name for info in store.list()]
     assert len(store.list()) == 1
+
+
+def test_admin_shortcut_token_accepts_direct_reply_without_reply_to_message_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from plugins.admin import handlers as admin
+    from plugins.admin.render import SHORTCUT_TOKENS
+
+    tokens_file = tmp_path / "shortcut_tokens.yaml"
+    monkeypatch.setattr("core.shortcut_tokens.SHORTCUT_TOKENS_FILE", tokens_file)
+    monkeypatch.setattr("core.shortcut_tokens.bs", SimpleNamespace(shortcut_api_tokens={}))
+    store = ShortcutTokenStore()
+    monkeypatch.setattr("plugins.admin.render.shortcut_token_store", store)
+    monkeypatch.setattr(admin, "shortcut_token_store", store)
+
+    async def fake_get_t(user_id: int) -> object:
+        return t_["en-us"]
+
+    monkeypatch.setattr(admin, "_get_t", fake_get_t)
+
+    sent_messages: list[tuple[int, str, dict[str, object]]] = []
+    deleted: list[tuple[int, int]] = []
+    edited_pages: list[object] = []
+
+    class FakeClient:
+        async def send_message(self, chat_id: int, text: str, **kwargs: object) -> SimpleNamespace:
+            sent_messages.append((chat_id, text, kwargs))
+            return SimpleNamespace(chat=SimpleNamespace(id=chat_id), id=700 + len(sent_messages))
+
+        async def delete_messages(self, chat_id: int, message_id: int) -> None:
+            deleted.append((chat_id, message_id))
+
+        async def edit_message_text(self, chat_id: int, message_id: int, *, rich_message: object) -> None:
+            edited_pages.append(rich_message)
+
+    cli = FakeClient()
+    admin.PENDING[(10, 700)] = admin.PendingInput("shortcut_token", SHORTCUT_TOKENS, 10, 50, "prompt")
+
+    slash_cmd = SimpleNamespace(
+        id=10, chat=SimpleNamespace(id=10), from_user=SimpleNamespace(id=10),
+        reply_to_message_id=None, forward_origin=None, document=None, text="/admin", caption=None,
+    )
+    unrelated_reply = SimpleNamespace(
+        id=11, chat=SimpleNamespace(id=10), from_user=SimpleNamespace(id=10),
+        reply_to_message_id=12345, forward_origin=None, document=None, text="hello", caption=None,
+    )
+    assert asyncio.run(admin._pending_input(None, cli, slash_cmd)) is False  # type: ignore[arg-type]
+    assert asyncio.run(admin._pending_input(None, cli, unrelated_reply)) is False  # type: ignore[arg-type]
+
+    direct_msg = SimpleNamespace(
+        id=12, chat=SimpleNamespace(id=10), from_user=SimpleNamespace(id=10),
+        reply_to_message_id=None, forward_origin=None, document=None, text="Iphone-monet", caption=None,
+    )
+    assert asyncio.run(admin._pending_input(None, cli, direct_msg)) is True  # type: ignore[arg-type]
+    asyncio.run(admin._handle_input(cli, direct_msg))  # type: ignore[arg-type]
+    assert [info.name for info in store.list()] == ["Iphone-monet"]
+    secret = store.active_secrets()[0]
+    assert f"<code>{secret}</code>" in sent_messages[-1][1]
+    assert (10, 12) in deleted and (10, 700) in deleted
+    assert len(edited_pages) == 1

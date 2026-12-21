@@ -459,6 +459,13 @@ def _find_pending_key(msg: Message) -> tuple[int, int] | None:
         user_keys = [k for k, v in PENDING.items() if k[0] == chat_id and v.kind == "users"]
         if user_keys:
             return max(user_keys, key=lambda k: k[1])
+    if msg.reply_to_message_id is None:
+        text = (msg.text or "").lstrip()
+        if text.startswith("/") and getattr(msg, "document", None) is None:
+            return None
+        chat_keys = [k for k in PENDING if k[0] == chat_id]
+        if chat_keys:
+            return max(chat_keys, key=lambda k: k[1])
     return None
 
 

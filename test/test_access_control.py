@@ -135,8 +135,12 @@ def test_help_menu_and_admin_user_guide(monkeypatch: pytest.MonkeyPatch) -> None
     from pyrogram.enums import ChatType
 
     from plugins import start as start_mod
-    from plugins.helpers import COMMANDS, build_help_rich_message
+    from plugins.helpers import COMMANDS, GITHUB_REPO_URL, build_help_rich_message, build_start_text
 
+    assert GITHUB_REPO_URL == "https://github.com/monet88/parse_hub_bot"
+    assert "https://github.com/monet88/parse_hub_bot" in str(build_start_text()["en-us"])
+    assert "https://github.com/monet88/parse_hub_bot" in str(build_start_text()["vi-vn"])
+    assert "z-mio" not in str(build_start_text()["en-us"])
     assert "help" in COMMANDS
     assert str(COMMANDS["help"]["en-us"]) == "Help & usage guide"
     assert str(COMMANDS["help"]["vi-vn"]) == "Hướng dẫn sử dụng"
@@ -149,6 +153,8 @@ def test_help_menu_and_admin_user_guide(monkeypatch: pytest.MonkeyPatch) -> None
     assert "/admin" not in repr(user_doc)
     assert "/help" in repr(user_doc)
     assert "How to add allowed users" in repr(admin_doc)
+    assert "https://github.com/monet88/parse_hub_bot" in repr(admin_doc)
+    assert "z-mio" not in repr(admin_doc)
     assert "/admin" in repr(admin_doc)
     assert "Send /admin in a private chat" in repr(admin_doc)
     assert 'Open "Allowed Users" → tap "Add User"' in repr(admin_doc)

@@ -69,11 +69,11 @@ def build_start_text() -> LocaleContent:
         f"/cfg <频道用户名/链接/id> - 频道配置\n"
         f"/ocfg - 旧版配置菜单\n"
         f"</blockquote>\n\n"
-        f"**开源地址: [GitHub](https://github.com/z-mio/parse_hub_bot)**"
+        f"**开源地址: [GitHub](https://github.com/monet88/parse_hub_bot)**"
     )
 
 
-GITHUB_REPO_URL = "https://github.com/z-mio/parse_hub_bot"
+GITHUB_REPO_URL = "https://github.com/monet88/parse_hub_bot"
 
 
 def _r(value: object) -> RichText:

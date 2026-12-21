@@ -48,6 +48,19 @@
 330add4a5718: Nie wysyłaj już wiadomości o postępach analizowania, po zakończeniu
   analizy wyślij bezpośrednio wynik.
 33ccc7a4682a: Nieobsługiwana platforma
+350bd4b64d0f: '
+
+
+  >**Aby zapewnić dobrą jakość korzystania wszystkim użytkownikom, obecnie włączono
+  ograniczenie szybkości**
+
+
+  >Projekt jest otwartoźródłowy, jeśli masz potrzeby częstego lub masowego przetwarzania,
+  zalecamy samodzielne uruchomienie instancji, aby uniknąć globalnych ograniczeń szybkości
+  API Telegrama
+
+
+  **Repozytorium otwartego źródła: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 3754101e31ed: Nie otrzymano adresu proxy
 3795485677d6: Konfiguracja grupy
 39b75e75d433: Miniatura wideo
@@ -70,19 +83,6 @@
 4ab3bb20832a: 'Dodaj dla {name}: {kind}'
 4e9ce9dfe13d: Ukryj tytuł
 4fb5f29ee802: Proszę dołączyć link lub odpowiedzieć na wiadomość
-4fbdbeb0f163: '
-
-
-  >**Aby zapewnić dobrą jakość korzystania wszystkim użytkownikom, obecnie włączono
-  ograniczenie szybkości**
-
-
-  >Projekt jest otwartoźródłowy, jeśli masz potrzeby częstego lub masowego przetwarzania,
-  zalecamy samodzielne uruchomienie instancji, aby uniknąć globalnych ograniczeń szybkości
-  API Telegrama
-
-
-  **Repozytorium otwartego źródła: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 5066c3cded7f: 'https://x.com/i/status/123
 
   ==Tu wpisz tekst reklamowy=='
@@ -124,10 +124,6 @@
 7853187dd3ea: Typ wsparcia
 7b48a0292498: Wyniki analizy nie pokazują tytułu posta. Artykuły wysłane przez Telegraph
   lub jako bogaty tekst nie są dotknięte.
-7eafd0a497bd: '
-
-
-  <b>Opinie i sugestie: @MisakaSisters</b>'
 7fba2391f40b: '{hours} godzin temu'
 816de50b9e0e: Wpisz link w polu czatu
 '849320560237': Włącz
@@ -139,36 +135,6 @@
 8a8672da4ab7: Nieobsługiwany element konfiguracji
 8dc878e08cd6: Wyślij link do udostępnienia w celu analizy
 8f555aa82c87: Oryginalny link
-928c258e7aae: '**Wyślij link do udostępnienia w celu analizy**
-
-
-  **Obsługiwane platformy:**
-
-  <blockquote expandable>{get_supported_platforms()}</blockquote>
-
-
-  **Lista poleceń:**
-
-  <blockquote expandable>/jx <link> - analizuj i podglądaj zawartość
-
-  /raw <link> - wyślij oryginalny plik, unikając kompresji jakości
-
-  /zip <link> - pakuj i wysyłaj, z informacjami o analizie
-
-  /jxjx <link> - omijaj pamięć podręczną podczas analizy
-
-  /lang - język
-
-  /cfg - konfiguracja
-
-  /cfg <nazwa_użytkownika_kanalu/link/id> - konfiguracja kanału
-
-  /ocfg - stare menu konfiguracji
-
-  </blockquote>
-
-
-  **Kod źródłowy: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 945599b91845: Wyłącz postęp analizy
 95451f30604f: '{ago} sukcesów'
 95b351c86267: Edytuj
@@ -216,6 +182,36 @@ c4ee311078aa: Po zakończeniu analizy link wysłany przez użytkownika jest auto
   usuwany. W grupach bot musi mieć uprawnienia do usuwania wiadomości.
 c7cf968fe303: Specjalna pula proxy jest pusta, zostanie użyte globalne domyślne proxy
 cabc0250bb93: Zmiany wchodzą w życie natychmiast, bez potrzeby restartu.
+d0219f0600ea: '**Wyślij link do udostępnienia w celu analizy**
+
+
+  **Obsługiwane platformy:**
+
+  <blockquote expandable>{get_supported_platforms()}</blockquote>
+
+
+  **Lista poleceń:**
+
+  <blockquote expandable>/jx <link> - analizuj i podglądaj zawartość
+
+  /raw <link> - wyślij oryginalny plik, unikając kompresji jakości
+
+  /zip <link> - pakuj i wysyłaj, z informacjami o analizie
+
+  /jxjx <link> - omijaj pamięć podręczną podczas analizy
+
+  /lang - język
+
+  /cfg - konfiguracja
+
+  /cfg <nazwa_użytkownika_kanalu/link/id> - konfiguracja kanału
+
+  /ocfg - stare menu konfiguracji
+
+  </blockquote>
+
+
+  **Kod źródłowy: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 d060b3bd861e: Nie otrzymano ciasteczek
 d17813a860db: Treści tekstowo-graficzne/wielomedialne są wysyłane za pomocą formatowania
   Telegram Rich Text, zamiast korzystać z grup mediów

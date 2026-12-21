@@ -45,6 +45,18 @@
 330add4a5718: Çözümleme ilerleme mesajları artık gönderilmeyecek, çözümleme tamamlandıktan
   sonra doğrudan sonuç gönderilecek.
 33ccc7a4682a: Desteklenmeyen platform
+350bd4b64d0f: '
+
+
+  >**Tüm kullanıcıların deneyimini korumak için, şu anda hız sınırı etkinleştirilmiştir**
+
+
+  >Bu proje açık kaynaklıdır, yüksek frekanslı veya toplu çözümleme ihtiyaçlarınız
+  varsa, Telegram API''nin genel hız sınırını tetiklememek için kendi örneğinizi kurmanız
+  önerilir
+
+
+  **Açık kaynak adresi: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 3754101e31ed: Vekil adresi alınamadı
 3795485677d6: Grup yapılandırması
 39b75e75d433: Video kapağı
@@ -67,18 +79,6 @@
 4ab3bb20832a: '{name} için {kind} ekle'
 4e9ce9dfe13d: Başlığı Gizle
 4fb5f29ee802: Lütfen bir link ekleyin veya bir mesaja yanıt verin
-4fbdbeb0f163: '
-
-
-  >**Tüm kullanıcıların deneyimini korumak için, şu anda hız sınırı etkinleştirilmiştir**
-
-
-  >Bu proje açık kaynaklıdır, yüksek frekanslı veya toplu çözümleme ihtiyaçlarınız
-  varsa, Telegram API''nin genel hız sınırını tetiklememek için kendi örneğinizi kurmanız
-  önerilir
-
-
-  **Açık kaynak adresi: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 5066c3cded7f: 'https://x.com/i/status/123
 
   ==Buraya metni yazın=='
@@ -120,10 +120,6 @@
 7853187dd3ea: Destek türü
 7b48a0292498: Çözümleme sonucu gönderi başlığı gösterilmez. Telegraph veya zengin
   metin ile gönderilen makaleler etkilenmez.
-7eafd0a497bd: '
-
-
-  <b>Sorun Bildirimi: @MisakaSisters</b>'
 7fba2391f40b: '{hours} saat önce'
 816de50b9e0e: Lütfen sohbet kutusuna bağlantı girin
 '849320560237': Açık
@@ -135,36 +131,6 @@
 8a8672da4ab7: Desteklenmeyen yapılandırma öğesi
 8dc878e08cd6: Çözümleme için paylaşım bağlantısı gönderin
 8f555aa82c87: Orijinal bağlantı
-928c258e7aae: '**Analiz için paylaşım bağlantısı gönderin**
-
-
-  **Desteklenen platformlar:**
-
-  <blockquote expandable>{get_supported_platforms()}</blockquote>
-
-
-  **Komut Listesi:**
-
-  <blockquote expandable>/jx <bağlantı> - İçeriği analiz et ve önizle
-
-  /raw <bağlantı> - Orijinal dosyayı gönder, kalite sıkıştırmasını önler
-
-  /zip <bağlantı> - Paket halinde gönder, analiz bilgisi ile birlikte
-
-  /jxjx <bağlantı> - Önbelleği atla ve analiz et
-
-  /lang - Dil
-
-  /cfg - Ayarlar
-
-  /cfg <kanal kullanıcı adı/bağlantı/id> - Kanal ayarları
-
-  /ocfg - Eski sürüm ayar menüsü
-
-  </blockquote>
-
-
-  **Açık Kaynak Adresi: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 945599b91845: Çözümleme ilerlemesini devre dışı bırak
 95451f30604f: '{ago} başarılı'
 95b351c86267: Düzenle
@@ -213,6 +179,36 @@ c4ee311078aa: Çözümleme tamamlandıktan sonra kullanıcı tarafından gönder
   otomatik olarak silinir. Gruplarda botun mesaj silme yetkisi olması gerekir.
 c7cf968fe303: Özel proxy havuzu boş, genel varsayılan proxy'ye düşülecek
 cabc0250bb93: Değişiklik hemen geçerli olur, yeniden başlatmaya gerek yok.
+d0219f0600ea: '**Analiz için paylaşım bağlantısı gönderin**
+
+
+  **Desteklenen platformlar:**
+
+  <blockquote expandable>{get_supported_platforms()}</blockquote>
+
+
+  **Komut Listesi:**
+
+  <blockquote expandable>/jx <bağlantı> - İçeriği analiz et ve önizle
+
+  /raw <bağlantı> - Orijinal dosyayı gönder, kalite sıkıştırmasını önler
+
+  /zip <bağlantı> - Paket halinde gönder, analiz bilgisi ile birlikte
+
+  /jxjx <bağlantı> - Önbelleği atla ve analiz et
+
+  /lang - Dil
+
+  /cfg - Ayarlar
+
+  /cfg <kanal kullanıcı adı/bağlantı/id> - Kanal ayarları
+
+  /ocfg - Eski sürüm ayar menüsü
+
+  </blockquote>
+
+
+  **Açık Kaynak Adresi: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 d060b3bd861e: Çerez alınmadı
 d17813a860db: Resim ve metin/çoklu ortam içeriği artık medya grubu yerine Telegram
   zengin metin olarak gönderilecek

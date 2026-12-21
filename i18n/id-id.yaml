@@ -47,6 +47,19 @@
 330add4a5718: Tidak lagi mengirim pesan kemajuan parsing, hasil akan dikirim langsung
   setelah parsing selesai.
 33ccc7a4682a: Platform tidak didukung
+350bd4b64d0f: '
+
+
+  >**Untuk memastikan pengalaman penggunaan semua pengguna, saat ini pembatasan kecepatan
+  telah diaktifkan**
+
+
+  >Proyek ini adalah proyek sumber terbuka, jika ada kebutuhan parsing yang sering
+  atau dalam jumlah besar, disarankan untuk mengatur instance sendiri, agar tidak
+  memicu pembatasan kecepatan global API Telegram
+
+
+  **Alamat sumber terbuka: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 3754101e31ed: Alamat proxy tidak diterima
 3795485677d6: Konfigurasi grup
 39b75e75d433: Sampul video
@@ -69,19 +82,6 @@
 4ab3bb20832a: Tambah {kind} dari {name}
 4e9ce9dfe13d: Sembunyikan judul
 4fb5f29ee802: Harap sertakan tautan atau balas pesan
-4fbdbeb0f163: '
-
-
-  >**Untuk memastikan pengalaman penggunaan semua pengguna, saat ini pembatasan kecepatan
-  telah diaktifkan**
-
-
-  >Proyek ini adalah proyek sumber terbuka, jika ada kebutuhan parsing yang sering
-  atau dalam jumlah besar, disarankan untuk mengatur instance sendiri, agar tidak
-  memicu pembatasan kecepatan global API Telegram
-
-
-  **Alamat sumber terbuka: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 5066c3cded7f: 'https://x.com/i/status/123
 
   ==Tuliskan teks di sini=='
@@ -122,10 +122,6 @@
 7853187dd3ea: Jenis dukungan
 7b48a0292498: Hasil parsing tidak menampilkan judul postingan. Artikel yang dikirim
   menggunakan Telegraph atau teks kaya tidak terpengaruh.
-7eafd0a497bd: '
-
-
-  <b>Umpan Balik Masalah: @MisakaSisters</b>'
 7fba2391f40b: '{hours} jam yang lalu'
 816de50b9e0e: Silakan masukkan tautan di kotak obrolan
 '849320560237': Hidup
@@ -137,36 +133,6 @@
 8a8672da4ab7: Opsi konfigurasi tidak didukung
 8dc878e08cd6: Kirim tautan berbagi untuk dianalisis
 8f555aa82c87: Tautan asli
-928c258e7aae: '**Kirim tautan berbagi untuk analisis**
-
-
-  **Platform yang didukung:**
-
-  <blockquote expandable>{get_supported_platforms()}</blockquote>
-
-
-  **Daftar perintah:**
-
-  <blockquote expandable>/jx <tautan> - Analisis dan pratinjau konten
-
-  /raw <tautan> - Kirim file asli, menghindari kompresi kualitas gambar
-
-  /zip <tautan> - Kirim dalam bentuk paket, disertai informasi analisis
-
-  /jxjx <tautan> - Lewati cache untuk analisis
-
-  /lang - Bahasa
-
-  /cfg - Konfigurasi
-
-  /cfg <nama pengguna/tautan/id saluran> - Konfigurasi saluran
-
-  /ocfg - Menu konfigurasi versi lama
-
-  </blockquote>
-
-
-  **Sumber terbuka: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 945599b91845: Nonaktifkan progres parsing
 95451f30604f: '{ago} berhasil'
 95b351c86267: Edit
@@ -215,6 +181,36 @@ c4ee311078aa: Tautan yang dikirim pengguna akan dihapus otomatis setelah parsing
   Di grup, bot harus memiliki izin untuk menghapus pesan.
 c7cf968fe303: Kolam proxy khusus kosong, akan kembali ke proxy default global
 cabc0250bb93: Perubahan akan langsung berlaku, tidak perlu restart.
+d0219f0600ea: '**Kirim tautan berbagi untuk analisis**
+
+
+  **Platform yang didukung:**
+
+  <blockquote expandable>{get_supported_platforms()}</blockquote>
+
+
+  **Daftar perintah:**
+
+  <blockquote expandable>/jx <tautan> - Analisis dan pratinjau konten
+
+  /raw <tautan> - Kirim file asli, menghindari kompresi kualitas gambar
+
+  /zip <tautan> - Kirim dalam bentuk paket, disertai informasi analisis
+
+  /jxjx <tautan> - Lewati cache untuk analisis
+
+  /lang - Bahasa
+
+  /cfg - Konfigurasi
+
+  /cfg <nama pengguna/tautan/id saluran> - Konfigurasi saluran
+
+  /ocfg - Menu konfigurasi versi lama
+
+  </blockquote>
+
+
+  **Sumber terbuka: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 d060b3bd861e: Tidak menerima Cookie
 d17813a860db: Konten gambar/ multimedia dikirim menggunakan teks kaya Telegram, tidak
   lagi menggunakan grup media

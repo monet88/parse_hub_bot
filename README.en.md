@@ -2,51 +2,57 @@
 
 # 🔗 ParseHubBot
 
-**Telegram Multi-Platform Content Parsing Bot**
+**Private Self-Hosted Telegram Multi-Platform Media Parser Bot**
 
 <p align="center">
-  <a href="https://github.com/z-mio/Parse_Hub_Bot/blob/main/LICENSE">
-    <img src="https://img.shields.io/github/license/z-mio/Parse_Hub_Bot?style=flat-square&color=5D6D7E" alt="License">
+  <a href="https://github.com/monet88/parse_hub_bot/blob/main/LICENSE">
+    <img src="https://img.shields.io/github/license/monet88/parse_hub_bot?style=flat-square&color=5D6D7E" alt="License">
   </a>
   <a href="https://www.python.org/">
     <img src="https://img.shields.io/badge/Python-3.12+-blue?style=flat-square&logo=python&logoColor=white" alt="Python">
-  </a>
-  <a href="https://t.me/ParseHubot">
-    <img src="https://img.shields.io/badge/Telegram-Bot-2CA5E0?style=flat-square&logo=telegram&logoColor=white" alt="Telegram Bot">
   </a>
   <a href="https://github.com/astral-sh/uv">
     <img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json&style=flat-square" alt="uv">
   </a>
 </p>
 
-[简体中文](README.md) | English
+[Tiếng Việt](README.md) |
+English
 
-[**🤖 Live Demo**](https://t.me/ParseHubot) ·
-[**📚 Related Project**](https://github.com/z-mio/ParseHub) ·
-[**🐛 Report an Issue**](https://github.com/z-mio/Parse_Hub_Bot/issues)
+[**📚 ParseHub Core**](https://github.com/z-mio/ParseHub) ·
+[**🐛 Report an Issue**](https://github.com/monet88/parse_hub_bot/issues)
 
 </div>
 
 ---
 
-> Official bot: [@ParseHubot](https://t.me/ParseHubot)
+## 📌 About
+
+`monet88/parse_hub_bot` is a private, self-hosted fork of [Parse_Hub_Bot](https://github.com/z-mio/Parse_Hub_Bot) built on [ParseHub](https://github.com/z-mio/ParseHub). It is tailored for single-owner and small allowlisted-team deployments, adding fail-closed user access control (`ALLOWED_USER_IDS` + live `/admin` allowlist management), a dedicated Facebook video/Reels `yt-dlp` adapter, `/help` command menu with a private-chat admin guide, full English and Vietnamese UI (including `/admin`), and zero-config local Chrome cookie sync for Facebook and Threads.
 
 ## ✨ Features
 
 - 🎬 **Multi-platform parsing** — Parse content from 20+ major platforms including Douyin, TikTok, Xiaohongshu,
   Facebook video/Reels, Instagram, Threads, Bilibili, and YouTube, with a dedicated `yt-dlp` adapter for Facebook
   videos/Reels (short/share link resolution, `.facebook.com`-scoped cookies, H.264/MP4 output)
-- 🔐 **Private allowlist & per-user cache isolation** — Manage allowed Telegram users via `ALLOWED_USER_IDS` and
-  `/admin` live (numeric IDs or forwarded messages, no restart required), with persistent cache and single-flight scoped
-  by `(user_id, canonical_url)`
-- ⚡ **Inline mode** — Parse a link from any chat by typing `@BotUsername <link>` (all inline answers set
-  `is_personal=True`; enable `/setinline` and `/setinlinefeedback` in `@BotFather`)
-- 👥 **Guest mode** — Mention `@BotUsername` in any chat to parse, no need to add the bot first
+- 🔐 **Private allowlist & per-user cache isolation** — Fail-closed access control via `ALLOWED_USER_IDS` and
+  `/admin` live user management (numeric IDs or forwarded messages, no restart required), with persistent cache and
+  single-flight deduplication scoped by `(user_id, canonical_url)`
+- 📖 **Built-in `/help` & localized UI** — `/help` in the Telegram command menu lists supported commands and shows
+  admins (in private chat) step-by-step instructions to add/remove allowed users; full English (`en-us`, default) and
+  Vietnamese (`vi-vn`) translations including `/admin`
+- 🔄 **Zero-config local Chrome cookie sync** — Unpacked MV3 extension (`extension/cookie-sync/`) syncs logged-in
+  Facebook and Threads session cookies to the bot's local `127.0.0.1:8787` endpoint after metadata-only validation
+- ⚡ **Inline & guest modes** — Parse a link from any chat via `@BotUsername <link>` (all inline answers set
+  `is_personal=True`; enable `/setinline` and `/setinlinefeedback` in `@BotFather`) or mention `@BotUsername`
 - 🖼️ **Telegram-ready media & clean result UX** — Automatic transcoding, long-image splitting, large-video
-  segmentation; clean chat defaults (auto-delete shared URL, hide source/title/description, direct send) with inline
-  `Tải chất lượng cao nhất` (expiry-checked direct download) and `URL gốc` action buttons
-- 📦 **Multiple delivery modes** — Online preview, original file (`/raw`), packaged download (`/zip`), cache bypass (`/jxjx`)
-- 🐳 **Docker deployment** — Local `docker compose up -d --build` or GHCR image ready to use out of the box
+  segmentation, and automatic cleanup of temporary downloaded files after upload; clean chat defaults (auto-delete
+  shared URL, hide source/title/description, direct send) with inline `Tải chất lượng cao nhất` (expiry-checked direct
+  download) and `URL gốc` action buttons
+- 📦 **Multiple delivery modes** — Online preview (`/jx`), original file (`/raw`), packaged download (`/zip`), cache
+  bypass (`/jxjx`)
+- 🐳 **Docker deployment** — Local `docker compose up -d --build` (with `restart: unless-stopped`, persistent `data`
+  and `logs` volumes, and loopback-only cookie sync) or GHCR image ready to use out of the box
 
 ## 📦 Supported Platforms
 
@@ -78,8 +84,6 @@
 | **Medium**          |  ✅   |     ✅      | 📰 Articles                                 |
 | **Jandan**          |       |     ✅      | 📰 Articles, 💬 Topics                      |
 
-> 🔧 More platforms are being added continuously...
-
 ## 🚀 Quick Start
 
 ### 🐳 Run with Docker (recommended)
@@ -97,7 +101,8 @@ Or run the published container image directly:
 mkdir parse_hub_bot && cd parse_hub_bot
 
 docker run -d \
-  --restart=always \
+  --restart=unless-stopped \
+  -p 127.0.0.1:8787:8787 \
   -e API_ID=YOUR_API_ID \
   -e API_HASH=YOUR_API_HASH \
   -e BOT_TOKEN=YOUR_BOT_TOKEN \
@@ -105,7 +110,8 @@ docker run -d \
   -v ./logs:/app/logs \
   -v ./data:/app/data \
   --name parse-hub-bot \
-  ghcr.io/monet88/parse_hub_bot:latest
+  ghcr.io/monet88/parse_hub_bot:latest \
+  python bot.py --cookie-sync-bind-all
 ```
 
 ### 💻 Run from Source
@@ -145,7 +151,8 @@ ALLOWED_USER_IDS= # Telegram user IDs allowed to use parsing, inline, guest and 
 ### 🌐 Platform & Access Configuration
 
 Configure per-platform **proxies** and **cookies**, and manage **allowed users** online via `/admin` — changes take
-effect immediately, no restart required.
+effect immediately, no restart required. Admins can also send `/help` in a private chat for a quick reminder on adding
+and removing users.
 
 #### 🛠️ Online Management
 
@@ -343,8 +350,9 @@ platforms:
 
 Pull requests and issues are welcome!
 
-- For core parsing features, please visit [ParseHub](https://github.com/z-mio/ParseHub).
-- When reporting a bug, please include the relevant URL and log information.
+- Track bot issues and changes at [monet88/parse_hub_bot/issues](https://github.com/monet88/parse_hub_bot/issues).
+- For upstream core parsing issues, see [ParseHub](https://github.com/z-mio/ParseHub).
+- When reporting a bug, please include the relevant URL and sanitized log information.
 
 ### Development Guidelines
 
@@ -359,11 +367,3 @@ This runs `ruff check`, `mypy`, `pytest`, the extension `node --test` suite, and
 ## 📄 License
 
 This project is released under the [MIT License](LICENSE).
-
----
-
-<div align="center">
-
-**If this project helps you, please consider giving it a ⭐ Star!**
-
-</div>

@@ -15,7 +15,6 @@ from pyrogram.types import (
     Message,
 )
 
-from core import bs
 from core.access import is_parse_allowed
 from db import get_session
 from i18n import t_
@@ -331,6 +330,4 @@ def _error_result(_t: PreLocaleSelector, error: Exception) -> InlineQueryResult:
     stage = _t("解析")
     t = format_label(_t(f"{stage}错误:"))
     text = _t(f"{t} \n```\n{redact_error(error)}```")
-    if bs.demo_mode:
-        text += _t("\n\n<b>问题反馈: @MisakaSisters</b>")
     return _text_result(text)

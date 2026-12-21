@@ -54,6 +54,16 @@
 330add4a5718: No longer send parsing progress messages; send the result directly after
   parsing is complete.
 33ccc7a4682a: Unsupported platform
+350bd4b64d0f: '>**To ensure a good experience for all users, rate limiting is currently
+  enabled**
+
+
+  >This project is open source. If you have high-frequency or bulk parsing needs,
+  it is recommended to deploy your own instance to avoid triggering Telegram API global
+  rate limits.
+
+
+  **Open source repository: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 3754101e31ed: No proxy address received
 3795485677d6: Group Configuration
 39b75e75d433: Video cover
@@ -80,16 +90,6 @@
 4f41dbef2b01: Send their numeric Telegram user ID (comma, space, or newline separated),
   or forward a message from them (takes effect immediately, no restart needed)
 4fb5f29ee802: Please add a link or reply to a message
-4fbdbeb0f163: '>**To ensure a good experience for all users, rate limiting is currently
-  enabled**
-
-
-  >This project is open source. If you have high-frequency or bulk parsing needs,
-  it is recommended to deploy your own instance to avoid triggering Telegram API global
-  rate limits.
-
-
-  **Open source repository: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 5066c3cded7f: 'https://x.com/i/status/123
 
   ==Write your copy here=='
@@ -134,10 +134,6 @@
 7b48a0292498: Parsing results will not display the post title. Articles sent via Telegraph
   or rich text are unaffected.
 7d9f1704deed: Expand media ({count})
-7eafd0a497bd: '
-
-
-  <b>Feedback: @MisakaSisters</b>'
 7fba2391f40b: '{hours} hours ago'
 816de50b9e0e: Please enter the link in the chat box
 '849320560237': 'On'
@@ -148,36 +144,6 @@
 8a8672da4ab7: Unsupported configuration item
 8dc878e08cd6: Send the share link for parsing
 8f555aa82c87: Original link
-928c258e7aae: '**Send sharing link for parsing**
-
-
-  **Supported platforms:**
-
-  <blockquote expandable>{get_supported_platforms()}</blockquote>
-
-
-  **Command list:**
-
-  <blockquote expandable>/jx <link> - Parse and preview content
-
-  /raw <link> - Send original file to avoid quality compression
-
-  /zip <link> - Pack and send, including parsing information
-
-  /jxjx <link> - Bypass cache parsing
-
-  /lang - Language
-
-  /cfg - Configuration
-
-  /cfg <channel username/link/id> - Channel configuration
-
-  /ocfg - Old version configuration menu
-
-  </blockquote>
-
-
-  **Open source at: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 92e3a830ae9a: Help & usage guide
 945599b91845: Disable parsing progress
 95451f30604f: '{ago} succeeded'
@@ -235,6 +201,36 @@ c7cf968fe303: Dedicated proxy pool is empty, will fallback to global default pro
 cabc0250bb93: Changes take effect immediately, no restart needed.
 cc6069a0d4c3: How to add allowed users
 cd6f79e7bff1: Panel
+d0219f0600ea: '**Send sharing link for parsing**
+
+
+  **Supported platforms:**
+
+  <blockquote expandable>{get_supported_platforms()}</blockquote>
+
+
+  **Command list:**
+
+  <blockquote expandable>/jx <link> - Parse and preview content
+
+  /raw <link> - Send original file to avoid quality compression
+
+  /zip <link> - Pack and send, including parsing information
+
+  /jxjx <link> - Bypass cache parsing
+
+  /lang - Language
+
+  /cfg - Configuration
+
+  /cfg <channel username/link/id> - Channel configuration
+
+  /ocfg - Old version configuration menu
+
+  </blockquote>
+
+
+  **Open source at: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 d060b3bd861e: No cookies received
 d17813a860db: Graphic/multimedia content is sent using Telegram rich text, no longer
   using media groups

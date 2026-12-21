@@ -48,6 +48,19 @@
 330add4a5718: Keine Fortschrittsnachrichten mehr senden, Ergebnis wird nach Abschluss
   der Analyse direkt gesendet.
 33ccc7a4682a: Nicht unterstützte Plattform
+350bd4b64d0f: '
+
+
+  >**Um die Nutzungserfahrung aller Benutzer zu gewährleisten, ist derzeit eine Geschwindigkeitsbegrenzung
+  aktiviert**
+
+
+  >Dieses Projekt ist ein Open-Source-Projekt. Bei häufigen oder massenhaften Analyseanforderungen
+  wird empfohlen, eine eigene Instanz bereitzustellen, um globale Geschwindigkeitsbegrenzungen
+  der Telegram-API zu vermeiden.
+
+
+  **Open-Source-Adresse: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 3754101e31ed: Proxy-Adresse nicht erhalten
 3795485677d6: Gruppenkonfiguration
 39b75e75d433: Video-Cover
@@ -71,19 +84,6 @@
 4ab3bb20832a: Füge {kind} zu {name} hinzu
 4e9ce9dfe13d: Titel ausblenden
 4fb5f29ee802: Bitte füge einen Link hinzu oder antworte auf eine Nachricht
-4fbdbeb0f163: '
-
-
-  >**Um die Nutzungserfahrung aller Benutzer zu gewährleisten, ist derzeit eine Geschwindigkeitsbegrenzung
-  aktiviert**
-
-
-  >Dieses Projekt ist ein Open-Source-Projekt. Bei häufigen oder massenhaften Analyseanforderungen
-  wird empfohlen, eine eigene Instanz bereitzustellen, um globale Geschwindigkeitsbegrenzungen
-  der Telegram-API zu vermeiden.
-
-
-  **Open-Source-Adresse: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 5066c3cded7f: 'https://x.com/i/status/123
 
   ==Hier den Text schreiben=='
@@ -125,10 +125,6 @@
 7853187dd3ea: Unterstützungstyp
 7b48a0292498: Der Analyseergebnis zeigt keine Beitragstitel an. Artikel, die mit Telegraph
   oder Rich-Text gesendet werden, sind nicht betroffen.
-7eafd0a497bd: '
-
-
-  <b>Problemmeldung: @MisakaSisters</b>'
 7fba2391f40b: vor {hours} Stunden
 816de50b9e0e: Bitte geben Sie den Link im Chatfenster ein
 '849320560237': Ein
@@ -140,36 +136,6 @@
 8a8672da4ab7: Nicht unterstützte Konfigurationsoption
 8dc878e08cd6: Senden Sie den Freigabelink zur Analyse
 8f555aa82c87: Original-Link
-928c258e7aae: '**Senden Sie einen Freigabelink zur Analyse**
-
-
-  **Unterstützte Plattformen:**
-
-  <blockquote expandable>{get_supported_platforms()}</blockquote>
-
-
-  **Befehlsliste:**
-
-  <blockquote expandable>/jx <Link> - Inhalt analysieren und vorschauen
-
-  /raw <Link> - Originaldatei senden, um Qualitätsverlust zu vermeiden
-
-  /zip <Link> - Gepackt senden, mit Analyseinformationen
-
-  /jxjx <Link> - Analyse ohne Cache umgehen
-
-  /lang - Sprache
-
-  /cfg - Konfiguration
-
-  /cfg <Kanalbenutzername/Link/ID> - Kanal-Konfiguration
-
-  /ocfg - Altes Konfigurationsmenü
-
-  </blockquote>
-
-
-  **Quellcode: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 945599b91845: Parsing-Fortschritt deaktivieren
 95451f30604f: '{ago} erfolgreich'
 95b351c86267: Bearbeiten
@@ -219,6 +185,36 @@ c4ee311078aa: Nach Abschluss der Analyse wird der vom Benutzer gesendete Link au
 c7cf968fe303: Der dedizierte Proxy-Pool ist leer, es wird auf den globalen Standard-Proxy
   zurückgegriffen
 cabc0250bb93: Änderungen treten sofort in Kraft, kein Neustart erforderlich.
+d0219f0600ea: '**Senden Sie einen Freigabelink zur Analyse**
+
+
+  **Unterstützte Plattformen:**
+
+  <blockquote expandable>{get_supported_platforms()}</blockquote>
+
+
+  **Befehlsliste:**
+
+  <blockquote expandable>/jx <Link> - Inhalt analysieren und vorschauen
+
+  /raw <Link> - Originaldatei senden, um Qualitätsverlust zu vermeiden
+
+  /zip <Link> - Gepackt senden, mit Analyseinformationen
+
+  /jxjx <Link> - Analyse ohne Cache umgehen
+
+  /lang - Sprache
+
+  /cfg - Konfiguration
+
+  /cfg <Kanalbenutzername/Link/ID> - Kanal-Konfiguration
+
+  /ocfg - Altes Konfigurationsmenü
+
+  </blockquote>
+
+
+  **Quellcode: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 d060b3bd861e: Keine Cookies erhalten
 d17813a860db: Text- und Multimedia-Inhalte werden über Telegram Rich Text gesendet,
   keine Nutzung mehr von Mediengruppen

@@ -49,6 +49,19 @@
 330add4a5718: Stuur geen voortgangsberichten meer over de analyse, stuur het resultaat
   direct na voltooiing van de analyse.
 33ccc7a4682a: Niet-ondersteund platform
+350bd4b64d0f: '
+
+
+  >**Om de gebruikservaring voor alle gebruikers te waarborgen, is er momenteel een
+  snelheidslimiet ingeschakeld**
+
+
+  >Dit project is open source. Als u frequente of batchverwerking nodig heeft, wordt
+  aanbevolen om uw eigen instantie te implementeren om te voorkomen dat de wereldwijde
+  snelheidslimiet van de Telegram API wordt geactiveerd.
+
+
+  **Open source locatie: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 3754101e31ed: Proxyadres niet ontvangen
 3795485677d6: Groepsconfiguratie
 39b75e75d433: Videominiatuur
@@ -71,19 +84,6 @@
 4ab3bb20832a: Toevoegen van {kind} aan {name}
 4e9ce9dfe13d: Titel verbergen
 4fb5f29ee802: Voeg een link toe of beantwoord een bericht
-4fbdbeb0f163: '
-
-
-  >**Om de gebruikservaring voor alle gebruikers te waarborgen, is er momenteel een
-  snelheidslimiet ingeschakeld**
-
-
-  >Dit project is open source. Als u frequente of batchverwerking nodig heeft, wordt
-  aanbevolen om uw eigen instantie te implementeren om te voorkomen dat de wereldwijde
-  snelheidslimiet van de Telegram API wordt geactiveerd.
-
-
-  **Open source locatie: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 5066c3cded7f: 'https://x.com/i/status/123
 
   ==Schrijf hier de tekst=='
@@ -125,10 +125,6 @@
 7853187dd3ea: Ondersteuningstype
 7b48a0292498: De titel van de post wordt niet weergegeven in het parse-resultaat.
   Artikelen verzonden met Telegraph of rich text worden niet beïnvloed.
-7eafd0a497bd: '
-
-
-  <b>Probleemfeedback: @MisakaSisters</b>'
 7fba2391f40b: '{hours} uur geleden'
 816de50b9e0e: Voer een link in het chatvenster in
 '849320560237': Aan
@@ -140,36 +136,6 @@
 8a8672da4ab7: Niet-ondersteunde configuratieoptie
 8dc878e08cd6: Verzend de deel-link voor analyse
 8f555aa82c87: Originele link
-928c258e7aae: '**Stuur een deel-link om te ontleden**
-
-
-  **Ondersteunde platforms:**
-
-  <blockquote expandable>{get_supported_platforms()}</blockquote>
-
-
-  **Lijst met commando''s:**
-
-  <blockquote expandable>/jx <link> - Inhoud ontleden en previewen
-
-  /raw <link> - Origineel bestand verzenden, om kwaliteitsverlies te voorkomen
-
-  /zip <link> - Verpakt verzenden, inclusief ontledingsinformatie
-
-  /jxjx <link> - Ontleden zonder cache
-
-  /lang - Taal
-
-  /cfg - Configuratie
-
-  /cfg <kanaal gebruikersnaam/link/id> - Kanaalconfiguratie
-
-  /ocfg - Oud configuratiemenu
-
-  </blockquote>
-
-
-  **Open source adres: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 945599b91845: Parsing voortgang uitschakelen
 95451f30604f: '{ago} succesvol'
 95b351c86267: Bewerken
@@ -217,6 +183,36 @@ c4ee311078aa: Verwijder automatisch links die door gebruikers zijn verzonden na 
   In groepen moet de bot de toestemming hebben om berichten te verwijderen.
 c7cf968fe303: Speciale proxy pool is leeg en zal terugvallen op de globale standaardproxy
 cabc0250bb93: Direct effect na wijziging, geen herstart nodig.
+d0219f0600ea: '**Stuur een deel-link om te ontleden**
+
+
+  **Ondersteunde platforms:**
+
+  <blockquote expandable>{get_supported_platforms()}</blockquote>
+
+
+  **Lijst met commando''s:**
+
+  <blockquote expandable>/jx <link> - Inhoud ontleden en previewen
+
+  /raw <link> - Origineel bestand verzenden, om kwaliteitsverlies te voorkomen
+
+  /zip <link> - Verpakt verzenden, inclusief ontledingsinformatie
+
+  /jxjx <link> - Ontleden zonder cache
+
+  /lang - Taal
+
+  /cfg - Configuratie
+
+  /cfg <kanaal gebruikersnaam/link/id> - Kanaalconfiguratie
+
+  /ocfg - Oud configuratiemenu
+
+  </blockquote>
+
+
+  **Open source adres: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 d060b3bd861e: Geen cookies ontvangen
 d17813a860db: Afbeeldingen en multimedia-inhoud worden verzonden met Telegram rich
   text, media groepen worden niet meer gebruikt

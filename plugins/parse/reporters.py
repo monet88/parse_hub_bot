@@ -7,7 +7,6 @@ from pyrogram import Client
 from pyrogram.errors import FloodWait, Forbidden, RPCError, SlowmodeWait
 from pyrogram.types import LinkPreviewOptions, Message
 
-from core import bs
 from db import get_session
 from log import logger
 from plugins.context import get_config_target
@@ -75,8 +74,6 @@ class MessageStatusReporter(StatusReporter):
 
         t = format_label(self._t(f"{stage}错误:"))
         text = self._t(f"{t} \n```\n{redact_error(error)}```")
-        if bs.demo_mode:
-            text += self._t("\n\n<b>问题反馈: @MisakaSisters</b>")
         await self._edit_text(
             text,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
@@ -149,8 +146,6 @@ class InlineStatusReporter(StatusReporter):
 
         t = format_label(self._t(f"{stage}错误:"))
         text = self._t(f"{t} \n```\n{redact_error(error)}```")
-        if bs.demo_mode:
-            text += self._t("\n\n<b>问题反馈: @MisakaSisters</b>")
         await self._edit_inline_text(
             inline_message_id=self._mid, text=text, link_preview_options=LinkPreviewOptions(is_disabled=True)
         )

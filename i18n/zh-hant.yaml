@@ -39,6 +39,16 @@
 32628e75e20f: 富文本中的多個媒體以幻燈片展示, 關閉後改為拼圖
 330add4a5718: 不再發送解析進度消息，解析完成後直接發送結果。
 33ccc7a4682a: 不支持的平台
+350bd4b64d0f: '
+
+
+  >**為保障所有用戶的使用體驗，當前已啟用速率限制**
+
+
+  >本項目為開源項目，如有高頻或批量解析需求，建議自行部署實例，以免觸發 Telegram API 全局速率限制
+
+
+  **開源地址: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 3754101e31ed: 沒有收到代理地址
 3795485677d6: 群組配置
 39b75e75d433: 視頻封面
@@ -60,16 +70,6 @@
 4ab3bb20832a: 新增 {name} 的{kind}
 4e9ce9dfe13d: 隱藏標題
 4fb5f29ee802: 請加上連結或回覆一條訊息
-4fbdbeb0f163: '
-
-
-  >**為保障所有用戶的使用體驗，當前已啟用速率限制**
-
-
-  >本項目為開源項目，如有高頻或批量解析需求，建議自行部署實例，以免觸發 Telegram API 全局速率限制
-
-
-  **開源地址: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 5066c3cded7f: 'https://x.com/i/status/123
 
   ==這裡寫文案=='
@@ -107,10 +107,6 @@
 77ad39632d5d: 沒有收到連結
 7853187dd3ea: 支援類型
 7b48a0292498: 解析結果不顯示帖子標題。用 Telegraph 或富文本發送的文章不受影響。
-7eafd0a497bd: '
-
-
-  <b>問題反饋: @MisakaSisters</b>'
 7fba2391f40b: '{hours} 小時前'
 816de50b9e0e: 請在聊天框輸入連結
 '849320560237': 開
@@ -120,36 +116,6 @@
 8a8672da4ab7: 不支援的配置項
 8dc878e08cd6: 發送分享連結以進行解析
 8f555aa82c87: 原連結
-928c258e7aae: '**發送分享鏈接以進行解析**
-
-
-  **支持的平台:**
-
-  <blockquote expandable>{get_supported_platforms()}</blockquote>
-
-
-  **命令列表:**
-
-  <blockquote expandable>/jx <鏈接> - 解析並預覽內容
-
-  /raw <鏈接> - 發送原檔案, 避免畫質壓縮
-
-  /zip <鏈接> - 打包發送, 附帶解析資訊
-
-  /jxjx <鏈接> - 繞過快取解析
-
-  /lang - 語言
-
-  /cfg - 配置
-
-  /cfg <頻道用戶名/鏈接/id> - 頻道配置
-
-  /ocfg - 舊版配置選單
-
-  </blockquote>
-
-
-  **開源地址: [GitHub](https://github.com/z-mio/parse_hub_bot)**'
 945599b91845: 禁用解析進度
 95451f30604f: '{ago}成功'
 95b351c86267: 編輯
@@ -191,6 +157,36 @@ c25add78a072: "{t} \n```\n{error}```"
 c4ee311078aa: 解析完成後自動刪除用戶發送的連結。在群組中需要 bot 有刪除消息的權限。
 c7cf968fe303: 專用代理池為空，會回落到全局默認代理
 cabc0250bb93: 修改後立即生效，無需重啟。
+d0219f0600ea: '**發送分享鏈接以進行解析**
+
+
+  **支持的平台:**
+
+  <blockquote expandable>{get_supported_platforms()}</blockquote>
+
+
+  **命令列表:**
+
+  <blockquote expandable>/jx <鏈接> - 解析並預覽內容
+
+  /raw <鏈接> - 發送原檔案, 避免畫質壓縮
+
+  /zip <鏈接> - 打包發送, 附帶解析資訊
+
+  /jxjx <鏈接> - 繞過快取解析
+
+  /lang - 語言
+
+  /cfg - 配置
+
+  /cfg <頻道用戶名/鏈接/id> - 頻道配置
+
+  /ocfg - 舊版配置選單
+
+  </blockquote>
+
+
+  **開源地址: [GitHub](https://github.com/monet88/parse_hub_bot)**'
 d060b3bd861e: 沒有收到 Cookie
 d17813a860db: 圖文/多媒體內容使用 Telegram 富文本發送, 不再使用媒體組
 d2282636abc7: 配置面板

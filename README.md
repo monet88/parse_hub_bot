@@ -5,8 +5,8 @@
 **Bot Telegram tự host, riêng tư giúp phân tích & tải nội dung đa nền tảng**
 
 <p align="center">
-  <a href="https://github.com/monet88/parse_hub_bot/blob/main/LICENSE">
-    <img src="https://img.shields.io/github/license/monet88/parse_hub_bot?style=flat-square&color=5D6D7E" alt="License">
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-5D6D7E?style=flat-square" alt="License">
   </a>
   <a href="https://www.python.org/">
     <img src="https://img.shields.io/badge/Python-3.12+-blue?style=flat-square&logo=python&logoColor=white" alt="Python">

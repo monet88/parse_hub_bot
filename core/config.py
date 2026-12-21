@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -8,6 +9,31 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy import make_url
 
 load_dotenv()
+
+_TOKEN_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+SHORTCUT_MIN_TOKEN_LENGTH = 16
+SHORTCUT_MAX_TOKEN_NAME_LENGTH = 64
+
+
+def validate_shortcut_token_name(raw_name: Any) -> str:
+    if not isinstance(raw_name, str):
+        raise ValueError("Shortcut token name must be a string")
+    name = raw_name.strip()
+    if not name or len(name) > SHORTCUT_MAX_TOKEN_NAME_LENGTH:
+        raise ValueError(f"Shortcut token name must be 1..{SHORTCUT_MAX_TOKEN_NAME_LENGTH} characters")
+    if "|" in name or _TOKEN_CONTROL_RE.search(name):
+        raise ValueError("Shortcut token name contains forbidden characters")
+    return name
+
+
+def validate_shortcut_token_secret(raw_secret: Any) -> str:
+    if not isinstance(raw_secret, str):
+        raise ValueError("Shortcut token secret must be a string")
+    if len(raw_secret) < SHORTCUT_MIN_TOKEN_LENGTH:
+        raise ValueError(f"Shortcut token secret must be at least {SHORTCUT_MIN_TOKEN_LENGTH} characters")
+    if _TOKEN_CONTROL_RE.search(raw_secret) or any(ch.isspace() for ch in raw_secret):
+        raise ValueError("Shortcut token secret must not contain whitespace or control characters")
+    return raw_secret
 
 
 class BotSettings(BaseSettings):
@@ -50,6 +76,9 @@ class BotSettings(BaseSettings):
 
     cookie_sync_test_urls: Annotated[dict[str, str], NoDecode] = Field(
         default_factory=dict, description="Cookie 同步校验链接, JSON 对象: 平台 -> URL"
+    )
+    shortcut_api_tokens: Annotated[dict[str, str], NoDecode] = Field(
+        default_factory=dict, description="Shortcut API 令牌, JSON 对象: 名称 -> 密钥"
     )
 
     def model_post_init(self, __context: Any) -> None:
@@ -116,6 +145,28 @@ class BotSettings(BaseSettings):
         if unknown:
             raise ValueError(f"COOKIE_SYNC_TEST_URLS contains unsupported platforms: {', '.join(unknown)}")
         return urls
+
+    @field_validator("shortcut_api_tokens", mode="before")
+    @classmethod
+    def shortcut_api_tokens_init(cls, v: Any) -> dict[str, str]:
+        if v is None:
+            return {}
+        if isinstance(v, str):
+            if not v.strip():
+                return {}
+            try:
+                v = json.loads(v)
+            except json.JSONDecodeError as e:
+                raise ValueError("SHORTCUT_API_TOKENS must be a JSON object") from e
+        if not isinstance(v, dict):
+            raise ValueError("SHORTCUT_API_TOKENS must be a JSON object mapping token names to secrets")
+        tokens: dict[str, str] = {}
+        for raw_name, raw_secret in v.items():
+            name = validate_shortcut_token_name(raw_name)
+            if name in tokens:
+                raise ValueError(f"SHORTCUT_API_TOKENS contains duplicate token name: {name!r}")
+            tokens[name] = validate_shortcut_token_secret(raw_secret)
+        return tokens
 
 
 bs = BotSettings()  # type: ignore[call-arg]

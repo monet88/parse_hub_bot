@@ -6,6 +6,24 @@ from parsehub.utils.helpers import SecretCookie
 _COOKIE_LINE_RE = re.compile(r"^[^\n]*使用的 Cookie:[^\n]*(?:\n|$)", re.MULTILINE)
 _PROXY_CREDENTIALS_RE = re.compile(r"""(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/?"'#]+@""")
 _BEARER_RE = re.compile(r"(?i)\b(Bearer)\s+[^\s]+")
+_DL_TICKET_RE = re.compile(r"([?&]dl=)[^&\s\"'<>]+")
+
+
+def _configured_shortcut_tokens() -> list[str]:
+    secrets: list[str] = []
+    try:
+        from core import bs
+
+        secrets.extend(v for v in bs.shortcut_api_tokens.values() if isinstance(v, str) and len(v) >= 16)
+    except Exception:
+        pass
+    try:
+        from core.shortcut_tokens import shortcut_token_store
+
+        secrets.extend(v for v in shortcut_token_store.active_secrets() if isinstance(v, str) and len(v) >= 16)
+    except Exception:
+        pass
+    return secrets
 
 
 def _configured_cookie_strings() -> list[str]:
@@ -48,7 +66,7 @@ def redact_secrets(text: object, extra_secrets: Iterable[str] = ()) -> str:
 
     if isinstance(extra_secrets, str):
         extra_secrets = (extra_secrets,)
-    tokens: set[str] = set()
+    tokens: set[str] = {secret for secret in _configured_shortcut_tokens() if secret}
     for cookie in (*_configured_cookie_strings(), *extra_secrets):
         if cookie:
             tokens |= {token for token in _cookie_tokens(str(cookie)) if token}
@@ -56,6 +74,7 @@ def redact_secrets(text: object, extra_secrets: Iterable[str] = ()) -> str:
         result = result.replace(token, "[REDACTED]")
 
     result = _BEARER_RE.sub(r"\1 [REDACTED]", result)
+    result = _DL_TICKET_RE.sub(r"\1[REDACTED]", result)
     return _PROXY_CREDENTIALS_RE.sub(r"\1[REDACTED]@", result)
 
 

@@ -12,13 +12,18 @@ from bot import Bot
 
 
 def make_bot(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, bind_all: bool = False, **cfg_overrides: Any
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    bind_all: bool = False,
+    shortcut_bind_all: bool = False,
+    **cfg_overrides: Any,
 ) -> Bot:
     def fake_client_init(self: Any, *args: Any, **kwargs: Any) -> None:
         return None
 
     monkeypatch.setattr(Client, "__init__", fake_client_init)
-    bot = Bot(cookie_sync_bind_all=bind_all)
+    bot = Bot(cookie_sync_bind_all=bind_all, shortcut_bind_all=shortcut_bind_all)
     cfg = SimpleNamespace(
         download_dir=tmp_path / "downloads",
         debug_skip_cleanup=True,
@@ -130,12 +135,52 @@ def make_endpoint_class(
     return RecordingEndpoint
 
 
+def make_shortcut_endpoint_class(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    *,
+    fail_start: bool = False,
+    fail_stop: bool = False,
+) -> type[Any]:
+    class RecordingShortcutEndpoint:
+        instances: list[Any] = []
+
+        def __init__(
+            self,
+            host: str = "127.0.0.1",
+            port: int = 8788,
+            *,
+            bind_all: bool = False,
+            **kwargs: Any,
+        ) -> None:
+            self.host = host
+            self.port = port
+            self.bind_all = bind_all
+            self.stop_calls = 0
+            RecordingShortcutEndpoint.instances.append(self)
+
+        async def start(self) -> None:
+            events.append("shortcut.start")
+            if fail_start:
+                raise RuntimeError("shortcut start failed")
+
+        async def stop(self) -> None:
+            self.stop_calls += 1
+            events.append("shortcut.stop")
+            if fail_stop:
+                raise RuntimeError("shortcut stop failed")
+
+    monkeypatch.setattr(bot_module, "ShortcutEndpoint", RecordingShortcutEndpoint)
+    return RecordingShortcutEndpoint
+
+
 def test_start_starts_endpoint_by_default_only_after_menus(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     events: list[str] = []
     install_fakes(monkeypatch, events)
     endpoint_cls = make_endpoint_class(monkeypatch, events)
+    shortcut_cls = make_shortcut_endpoint_class(monkeypatch, events)
     bot = make_bot(monkeypatch, tmp_path)
 
     result = asyncio.run(bot.start())
@@ -149,6 +194,7 @@ def test_start_starts_endpoint_by_default_only_after_menus(
         "set_menu",
         "set_admin_menu",
         "endpoint.start",
+        "shortcut.start",
     ]
     assert len(endpoint_cls.instances) == 1
     endpoint = endpoint_cls.instances[0]
@@ -157,6 +203,12 @@ def test_start_starts_endpoint_by_default_only_after_menus(
     assert endpoint.service is bot_module.cookie_sync_service
     assert bot.cookie_sync_endpoint is endpoint
     assert not hasattr(endpoint, "token")
+    assert len(shortcut_cls.instances) == 1
+    shortcut = shortcut_cls.instances[0]
+    assert shortcut.host == "127.0.0.1"
+    assert shortcut.port == 8788
+    assert shortcut.bind_all is False
+    assert bot.shortcut_endpoint is shortcut
 
 
 def test_native_start_fixed_loopback_ignoring_legacy_host_token_and_port_env(
@@ -165,6 +217,7 @@ def test_native_start_fixed_loopback_ignoring_legacy_host_token_and_port_env(
     events: list[str] = []
     install_fakes(monkeypatch, events)
     endpoint_cls = make_endpoint_class(monkeypatch, events)
+    make_shortcut_endpoint_class(monkeypatch, events)
     monkeypatch.setenv("COOKIE_SYNC_HOST", "0.0.0.0")
     monkeypatch.setenv("COOKIE_SYNC_TOKEN", "legacy-secret")
     monkeypatch.setenv("COOKIE_SYNC_PORT", "9999")
@@ -186,6 +239,7 @@ def test_container_bind_all_flag_uses_all_interfaces_on_fixed_port(
     events: list[str] = []
     install_fakes(monkeypatch, events)
     endpoint_cls = make_endpoint_class(monkeypatch, events)
+    shortcut_cls = make_shortcut_endpoint_class(monkeypatch, events)
     bot = make_bot(monkeypatch, tmp_path, bind_all=True)
 
     asyncio.run(bot.start())
@@ -195,6 +249,8 @@ def test_container_bind_all_flag_uses_all_interfaces_on_fixed_port(
     assert endpoint.host == "0.0.0.0"
     assert endpoint.port == 8787
     assert endpoint.service is bot_module.cookie_sync_service
+    assert shortcut_cls.instances[0].host == "127.0.0.1"
+    assert shortcut_cls.instances[0].bind_all is False
 
 
 @pytest.mark.parametrize(
@@ -369,3 +425,39 @@ def test_stop_without_endpoint_keeps_existing_teardown(
     asyncio.run(bot.stop())
 
     assert events == ["super.stop", "cleanup_stop", "cancel_background", "cancel_tracked", "close_db"]
+
+
+def test_shortcut_bind_all_and_independent_start_stop_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events)
+    endpoint_cls = make_endpoint_class(monkeypatch, events)
+    shortcut_cls = make_shortcut_endpoint_class(monkeypatch, events, fail_start=True)
+    bot = make_bot(monkeypatch, tmp_path, shortcut_bind_all=True)
+
+    with pytest.raises(RuntimeError, match="shortcut start failed"):
+        asyncio.run(bot.start())
+
+    assert endpoint_cls.instances[0].host == "127.0.0.1"
+    assert shortcut_cls.instances[0].host == "0.0.0.0"
+    assert shortcut_cls.instances[0].bind_all is True
+    assert bot.cookie_sync_endpoint is None
+    assert bot.shortcut_endpoint is None
+    assert "endpoint.stop" in events
+
+    # Independent stop error capture: failing cookie_sync_endpoint.stop still stops shortcut_endpoint
+    events.clear()
+    endpoint_cls2 = make_endpoint_class(monkeypatch, events, fail_stop=True)
+    shortcut_cls2 = make_shortcut_endpoint_class(monkeypatch, events)
+    bot2 = make_bot(monkeypatch, tmp_path)
+    bot2.cookie_sync_endpoint = endpoint_cls2()
+    bot2.shortcut_endpoint = shortcut_cls2()
+
+    with pytest.raises(RuntimeError, match="endpoint stop failed"):
+        asyncio.run(bot2.stop())
+
+    assert "endpoint.stop" in events
+    assert "shortcut.stop" in events
+    assert bot2.cookie_sync_endpoint is None
+    assert bot2.shortcut_endpoint is None

@@ -54,7 +54,7 @@ The smoke script checks `GET /health`, unauthenticated and invalid-token rejecti
 > **Quick install (pre-signed `.shortcut`):**
 > - Locally, run `uv run python scripts/build_ios_shortcut.py --sign` (produces a placeholder-only `AEA1`-signed `dist/ParseHubBot.shortcut` via HubSign), or download it from **GitHub Actions -> `iOS Shortcut Build & Sign`** (or the **Releases** page).
 > - Send `ParseHubBot.shortcut` to your iPhone (Telegram Saved Messages / iCloud Drive / Files) and tap to import: iOS will automatically prompt for **`Server URL`** and **`Bearer Token`** via Import Questions.
-> - **HubSign note:** The public signing service (`hubsign.routinehub.services/sign`, no API key required) occasionally times out on the first call — simply retry locally or click **Re-run failed jobs** in GitHub Actions. Only set `ROUTINEHUB_API_KEY` if you have a valid HubSign key (an invalid key causes `401` on `routinehub.co/api/v1/sign-shortcut`).
+> - **HubSign note:** `scripts/build_ios_shortcut.py --sign` automatically retries once on transient HubSign (`hubsign.routinehub.services/sign`) timeouts/5xx responses. If both attempts time out, rerun locally or click **Re-run failed jobs** in GitHub Actions. Only set `ROUTINEHUB_API_KEY` if you have a valid HubSign key (an invalid key causes `401` on `routinehub.co/api/v1/sign-shortcut`).
 
 To assemble the Shortcut manually in the iOS **Shortcuts** app instead, follow the steps below:
 

@@ -88,7 +88,7 @@ Script tự kiểm tra `GET /health` (`200`), từ chối token rỗng/sai (`401
 > **Cách nhanh (cài file `.shortcut` đã ký sẵn):**
 > - Trên máy tính, chạy `uv run python scripts/build_ios_shortcut.py --sign` (tạo `dist/ParseHubBot.shortcut` chuẩn `AEA1` qua HubSign, chỉ chứa placeholder), hoặc tải từ **GitHub Actions → `iOS Shortcut Build & Sign`** (hoặc tab **Releases**).
 > - Gửi `ParseHubBot.shortcut` sang iPhone (Saved Messages / iCloud Drive / Tệp) và chạm để thêm: iOS sẽ tự hỏi **`Server URL`** và **`Bearer Token`** qua Import Questions.
-> - **Lưu ý HubSign:** Dịch vụ ký công khai (`hubsign.routinehub.services/sign`, không cần API key) đôi lúc phản hồi chậm gây timeout ở lượt gọi đầu — chỉ cần chạy lại lệnh trên máy hoặc bấm **Re-run failed jobs** trên GitHub Actions. Chỉ đặt secret `ROUTINEHUB_API_KEY` khi bạn có key HubSign hợp lệ (key không hợp lệ sẽ trả `401` từ `routinehub.co/api/v1/sign-shortcut`).
+> - **Lưu ý HubSign:** `scripts/build_ios_shortcut.py --sign` tự động thử lại 1 lần khi HubSign (`hubsign.routinehub.services/sign`) bị timeout hoặc lỗi 5xx tạm thời. Nếu cả 2 lần đều timeout, hãy chạy lại lệnh trên máy hoặc bấm **Re-run failed jobs** trên GitHub Actions. Chỉ đặt secret `ROUTINEHUB_API_KEY` khi bạn có key HubSign hợp lệ (key không hợp lệ sẽ trả `401` từ `routinehub.co/api/v1/sign-shortcut`).
 
 Nếu muốn tự ghép thủ công trong ứng dụng **Shortcuts / Phím tắt** trên iPhone, làm theo các bước dưới đây:
 

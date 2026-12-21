@@ -51,8 +51,7 @@ def test_import_questions_and_control_flow_and_utf16_offsets() -> None:
     assert server_q["ParameterKey"] == "WFTextActionText"
     assert token_q["ParameterKey"] == "WFTextActionText"
     assert (
-        actions[server_q["ActionIndex"]]["WFWorkflowActionParameters"]["WFTextActionText"]
-        == bis.PLACEHOLDER_SERVER_URL
+        actions[server_q["ActionIndex"]]["WFWorkflowActionParameters"]["WFTextActionText"] == bis.PLACEHOLDER_SERVER_URL
     )
     assert actions[token_q["ActionIndex"]]["WFWorkflowActionParameters"]["WFTextActionText"] == bis.PLACEHOLDER_TOKEN
 
@@ -81,7 +80,7 @@ def test_import_questions_and_control_flow_and_utf16_offsets() -> None:
             length = int(length_str)
             assert length == 1
             unit = utf16[pos * 2 : (pos + 1) * 2].decode("utf-16-le")
-            assert unit == "\uFFFC"
+            assert unit == "\ufffc"
 
 
 def test_verify_signed_shortcut_checks_magic_size_and_apple_cert() -> None:
@@ -143,27 +142,90 @@ def test_sign_via_hubsign_legacy_and_api_key_modes(monkeypatch: pytest.MonkeyPat
 
 
 def test_sign_via_hubsign_redacts_api_key_in_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
     class _FakeHTTPError(HTTPError):
         def read(self, amt: int | None = None) -> bytes:
             return b"bad key my-secret-rh-key-999"
 
     def raise_err(req: Any, timeout: float = 30.0) -> Any:
+        nonlocal calls
+        calls += 1
         raise _FakeHTTPError(req.full_url, 403, "Forbidden", hdrs={}, fp=None)  # type: ignore[arg-type]
 
     monkeypatch.setattr(bis, "urlopen", raise_err)
     with pytest.raises(RuntimeError) as exc_info:
-        bis.sign_via_hubsign(b"<plist/>", api_key="my-secret-rh-key-999")
+        bis.sign_via_hubsign(b"<plist/>", api_key="my-secret-rh-key-999", retry_delay=0.0)
+    assert calls == 1
     assert "my-secret-rh-key-999" not in str(exc_info.value)
     assert "[REDACTED]" in str(exc_info.value)
 
 
 def test_sign_via_hubsign_timeout_raises_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
     def raise_timeout(req: Any, timeout: float = 60.0) -> Any:
+        nonlocal calls
+        calls += 1
         raise TimeoutError("timed out")
 
     monkeypatch.setattr(bis, "urlopen", raise_timeout)
     with pytest.raises(RuntimeError, match="timeout"):
-        bis.sign_via_hubsign(b"<plist/>")
+        bis.sign_via_hubsign(b"<plist/>", attempts=2, retry_delay=0.0)
+    assert calls == 2
+
+
+def test_sign_via_hubsign_retries_transient_timeout_and_5xx(monkeypatch: pytest.MonkeyPatch) -> None:
+    signed_blob = b"AEA1" + b"\x00" * 64 + b"Apple Inc." + b"\x00" * 4200
+
+    class _Fake502(HTTPError):
+        def read(self, amt: int | None = None) -> bytes:
+            return b"bad gateway"
+
+    class _Fake401(HTTPError):
+        def read(self, amt: int | None = None) -> bytes:
+            return b"unauthorized"
+
+    timeout_calls = 0
+
+    def succeed_after_timeout(req: Any, timeout: float = 60.0) -> _FakeResp:
+        nonlocal timeout_calls
+        timeout_calls += 1
+        if timeout_calls == 1:
+            raise TimeoutError("first call timed out")
+        return _FakeResp(signed_blob, status=200)
+
+    monkeypatch.setattr(bis, "urlopen", succeed_after_timeout)
+    assert bis.sign_via_hubsign(b"<plist/>", retry_delay=0.0) == signed_blob
+    assert timeout_calls == 2
+
+    gw_calls = 0
+
+    def succeed_after_502(req: Any, timeout: float = 60.0) -> _FakeResp:
+        nonlocal gw_calls
+        gw_calls += 1
+        if gw_calls == 1:
+            raise _Fake502(req.full_url, 502, "Bad Gateway", hdrs={}, fp=None)  # type: ignore[arg-type]
+        return _FakeResp(signed_blob, status=200)
+
+    monkeypatch.setattr(bis, "urlopen", succeed_after_502)
+    assert bis.sign_via_hubsign(b"<plist/>", retry_delay=0.0) == signed_blob
+    assert gw_calls == 2
+
+    auth_calls = 0
+
+    def fail_401(req: Any, timeout: float = 60.0) -> Any:
+        nonlocal auth_calls
+        auth_calls += 1
+        raise _Fake401(req.full_url, 401, "Unauthorized", hdrs={}, fp=None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bis, "urlopen", fail_401)
+    with pytest.raises(RuntimeError, match="401"):
+        bis.sign_via_hubsign(b"<plist/>", retry_delay=0.0)
+    assert auth_calls == 1
+
+    with pytest.raises(ValueError, match="attempts"):
+        bis.sign_via_hubsign(b"<plist/>", attempts=0)
 
 
 def test_cli_writes_valid_xml_without_signing(tmp_path: Path) -> None:
@@ -186,16 +248,14 @@ def test_downloadurl_uses_token_string_and_show_headers() -> None:
     for act in download_actions:
         params = act["WFWorkflowActionParameters"]
         assert params["WFURL"]["WFSerializationType"] == "WFTextTokenString"
-        assert params["WFURL"]["Value"]["string"] == "\uFFFC"
+        assert params["WFURL"]["Value"]["string"] == "\ufffc"
         has_headers = bool((params.get("WFHTTPHeaders") or {}).get("Value", {}).get("WFDictionaryFieldValueItems"))
         assert params["ShowHeaders"] is has_headers
 
 
 def test_completion_menu_offers_open_photos_and_done() -> None:
     actions = bis.build_shortcut_plist()["WFWorkflowActions"]
-    menu_actions = [
-        act for act in actions if act["WFWorkflowActionIdentifier"] == "is.workflow.actions.choosefrommenu"
-    ]
+    menu_actions = [act for act in actions if act["WFWorkflowActionIdentifier"] == "is.workflow.actions.choosefrommenu"]
     assert [act["WFWorkflowActionParameters"]["WFControlFlowMode"] for act in menu_actions] == [0, 1, 1, 2]
     assert menu_actions[0]["WFWorkflowActionParameters"]["WFMenuItems"] == ["Open Photos", "Done"]
     assert [act["WFWorkflowActionParameters"]["WFMenuItemTitle"] for act in menu_actions[1:3]] == [
@@ -231,3 +291,43 @@ def test_sign_via_hubsign_rejects_newline_key_and_oversized_response(monkeypatch
     monkeypatch.setattr(bis, "urlopen", lambda req, timeout=60.0: _FakeResp(oversized, status=200))
     with pytest.raises(RuntimeError, match="exceeds"):
         bis.sign_via_hubsign(b"<plist/>")
+
+
+def _collect_action_outputs(obj: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(obj, dict):
+        if obj.get("Type") == "ActionOutput":
+            out_uuid = obj.get("OutputUUID")
+            assert isinstance(out_uuid, str) and out_uuid
+            found.append(out_uuid)
+        for child in obj.values():
+            found.extend(_collect_action_outputs(child))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(_collect_action_outputs(item))
+    return found
+
+
+def test_shortcut_output_uuid_references_and_input_serialization() -> None:
+    actions = bis.build_shortcut_plist()["WFWorkflowActions"]
+    seen_uuids: set[str] = set()
+    attachment_only_actions = {
+        "is.workflow.actions.openurl",
+        "is.workflow.actions.detect.dictionary",
+        "is.workflow.actions.getvalueforkey",
+        "is.workflow.actions.savetocameraroll",
+    }
+
+    for act in actions:
+        params = act.get("WFWorkflowActionParameters", {})
+        for out_uuid in _collect_action_outputs(params):
+            assert out_uuid in seen_uuids, f"OutputUUID {out_uuid} referenced before definition"
+
+        if act["WFWorkflowActionIdentifier"] in attachment_only_actions:
+            assert params["WFInput"]["WFSerializationType"] == "WFTextTokenAttachment"
+
+        own_uuid = params.get("UUID")
+        if own_uuid is not None:
+            assert isinstance(own_uuid, str) and own_uuid
+            assert own_uuid not in seen_uuids, f"Duplicate action UUID {own_uuid}"
+            seen_uuids.add(own_uuid)

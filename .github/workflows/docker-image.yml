@@ -43,6 +43,7 @@ jobs:
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
 
           docker build . --file Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --tag "${IMAGE}:${VERSION}" \
             --tag "${IMAGE}:latest"
 

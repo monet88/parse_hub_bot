@@ -256,3 +256,29 @@ def test_shortcut_tokens_read_file_invalid_utf8_redacts_raw_bytes(tmp_path: Path
     assert exc_info.value.__cause__ is None
     assert exc_info.value.__context__ is None
     assert "super-secret-shortcut-token" not in str(exc_info.value)
+
+
+def test_shortcut_tokens_save_posix_skips_path_chmod_and_nt_cleans_failed_tmp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "shortcut_tokens.yaml"
+    cfg = ShortcutTokensConfig(tokens={"iphone": "a" * MIN_TOKEN_LENGTH})
+
+    chmod_calls: list[Path] = []
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(os, "chmod", lambda p, mode: chmod_calls.append(Path(p)))
+    cfg.save(target)
+    assert chmod_calls == []
+
+    monkeypatch.setattr(os, "name", "nt")
+    nt_target = tmp_path / "nt_fail" / "shortcut_tokens.yaml"
+    real_write_text = Path.write_text
+
+    def fail_after_create(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        real_write_text(self, "partial-token", encoding="utf-8")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_text", fail_after_create)
+    with pytest.raises(OSError, match="disk full"):
+        cfg.save(nt_target)
+    assert list(nt_target.parent.glob("*.tmp")) == []

@@ -1208,12 +1208,29 @@ def test_manual_request_rejected_candidate_returns_422_and_leaves_config(
 
 def test_cookie_sync_endpoint_awaits_writer_wait_closed_and_suppresses_errors() -> None:
     async def scenario() -> None:
+        class TrackingTransport:
+            def __init__(self, *, fail_abort: bool = False) -> None:
+                self.aborted = False
+                self._fail_abort = fail_abort
+
+            def abort(self) -> None:
+                self.aborted = True
+                if self._fail_abort:
+                    raise RuntimeError("abort boom")
+
         class TrackingWriter:
-            def __init__(self, *, error: Exception | None = None, hang: bool = False) -> None:
+            def __init__(
+                self,
+                *,
+                error: Exception | None = None,
+                hang: bool = False,
+                transport: TrackingTransport | None = None,
+            ) -> None:
                 self.closed = False
                 self.waited = False
                 self._error = error
                 self._hang = hang
+                self.transport = transport
 
             def close(self) -> None:
                 self.closed = True
@@ -1238,9 +1255,20 @@ def test_cookie_sync_endpoint_awaits_writer_wait_closed_and_suppresses_errors() 
         await endpoint._handle_client(EmptyReader(), w_err)  # type: ignore[arg-type]
         assert w_err.closed is True and w_err.waited is True
 
-        w_hang = TrackingWriter(hang=True)
+        w_rt = TrackingWriter(error=RuntimeError("loop closed"))
+        await endpoint._close_writer_async(w_rt, timeout=0.05)  # type: ignore[arg-type]
+        assert w_rt.closed is True and w_rt.waited is True
+
+        t_hang = TrackingTransport()
+        w_hang = TrackingWriter(hang=True, transport=t_hang)
         await endpoint._close_writer_async(w_hang, timeout=0.05)  # type: ignore[arg-type]
         assert w_hang.closed is True and w_hang.waited is True
+        assert t_hang.aborted is True
+
+        t_fail = TrackingTransport(fail_abort=True)
+        w_hang_fail = TrackingWriter(hang=True, transport=t_fail)
+        await endpoint._close_writer_async(w_hang_fail, timeout=0.05)  # type: ignore[arg-type]
+        assert t_fail.aborted is True
 
         w_stop = TrackingWriter(error=OSError("broken pipe"))
         endpoint._writers.add(w_stop)  # type: ignore[arg-type]

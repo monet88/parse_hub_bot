@@ -38,8 +38,6 @@ class Bot(Client):
         self.shortcut_bind_all = shortcut_bind_all
         self.cookie_sync_endpoint: CookieSyncEndpoint | None = None
         self.shortcut_endpoint: ShortcutEndpoint | None = None
-        self._cleanup_downloads_on_stop = True
-        self._call_super_stop = True
         self._upload_pool = MediaUploadPool(self)
 
         super().__init__(
@@ -140,7 +138,7 @@ class Bot(Client):
         )
 
     async def start(self, *args: Any, **kwargs: Any) -> "Bot":
-        self._call_super_stop = False
+        super_started = False
         try:
             logger.info("初始化数据库...")
             await init_db()
@@ -149,24 +147,29 @@ class Bot(Client):
             parse_cache.start_cleanup()
             cookie_health.set_notifier(partial(send_cookie_alert, self))
             await super().start(*args, **kwargs)
-            self._call_super_stop = True
+            super_started = True
             await self.set_menu()
             await self.set_admin_menu()
             await self._start_cookie_sync()
             await self._start_shortcut_api()
         except BaseException:
-            self._cleanup_downloads_on_stop = False
             try:
-                await self.stop()
+                await self._stop(call_super_stop=super_started, cleanup_downloads=False)
             except BaseException as exc:
                 logger.error(f"Startup cleanup failed: {redact_error(exc)}")
-            finally:
-                self._cleanup_downloads_on_stop = True
-                self._call_super_stop = True
             raise
         return self
 
     async def stop(self, *args: Any, **kwargs: Any) -> Client:
+        return await self._stop(*args, call_super_stop=True, cleanup_downloads=True, **kwargs)
+
+    async def _stop(
+        self,
+        *args: Any,
+        call_super_stop: bool = True,
+        cleanup_downloads: bool = True,
+        **kwargs: Any,
+    ) -> Client:
         from plugins.parse.handlers import cancel_background_tasks
 
         endpoint = getattr(self, "cookie_sync_endpoint", None)
@@ -174,13 +177,26 @@ class Bot(Client):
         shortcut_endpoint = getattr(self, "shortcut_endpoint", None)
         self.shortcut_endpoint = None
         first_error: BaseException | None = None
-        for ep in (endpoint, shortcut_endpoint):
+
+        def record_error(step_name: str, exc: BaseException) -> None:
+            nonlocal first_error
+            if first_error is None:
+                first_error = exc
+            elif isinstance(first_error, Exception) and not isinstance(exc, Exception):
+                logger.warning(
+                    f"Shutdown cleanup error superseded by {type(exc).__name__}: "
+                    f"step={step_name}, prev={redact_error(first_error)}"
+                )
+                first_error = exc
+            else:
+                logger.warning(f"Shutdown secondary cleanup failure: step={step_name}, error={redact_error(exc)}")
+
+        for ep_name, ep in (("cookie_sync_endpoint.stop", endpoint), ("shortcut_endpoint.stop", shortcut_endpoint)):
             if ep is not None:
                 try:
                     await ep.stop()
                 except BaseException as exc:
-                    if first_error is None:
-                        first_error = exc
+                    record_error(ep_name, exc)
         for name, step in (
             ("cancel_background_tasks", cancel_background_tasks),
             ("cancel_tracked_tasks", cancel_tracked_tasks),
@@ -189,21 +205,18 @@ class Bot(Client):
                 await step()
             except BaseException as exc:
                 logger.error(f"Shutdown cleanup failed: step={name}, error={redact_error(exc)}")
-                if first_error is None:
-                    first_error = exc
+                record_error(name, exc)
         upload_pool = getattr(self, "_upload_pool", None)
         if upload_pool is not None:
             try:
                 await upload_pool.close()
             except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
-        if getattr(self, "_call_super_stop", True):
+                record_error("upload_pool.close", exc)
+        if call_super_stop:
             try:
                 await super().stop(*args, **kwargs)
             except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
+                record_error("super.stop", exc)
         for name, step in (
             ("parse_cache.stop_cleanup", parse_cache.stop_cleanup),
             ("close_db", close_db),
@@ -212,16 +225,14 @@ class Bot(Client):
                 await step()
             except BaseException as exc:
                 logger.error(f"Shutdown cleanup failed: step={name}, error={redact_error(exc)}")
-                if first_error is None:
-                    first_error = exc
-        if getattr(self, "_cleanup_downloads_on_stop", True):
+                record_error(name, exc)
+        if cleanup_downloads:
             try:
                 shutil.rmtree(self.cfg.download_dir / SPOOL_DIR_NAME, ignore_errors=True)
                 if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:
                     shutil.rmtree(self.cfg.download_dir, ignore_errors=True)
             except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
+                record_error("cleanup_downloads", exc)
         if first_error is not None:
             raise first_error
         return self
@@ -251,15 +262,19 @@ class Bot(Client):
         for iso639, bcp47 in ISO639_MAP.items():
             locale = self.cfg.language if iso639 == "" else bcp47
             expected = [(k, str(v[locale])) for k, v in COMMANDS.items()]
-            current = await self.get_bot_commands(language_code=iso639)
-            if [(c.command, c.description) for c in current] == expected:
+            try:
+                current = await self.get_bot_commands(language_code=iso639)
+                if [(c.command, c.description) for c in current] == expected:
+                    continue
+                await self.set_bot_commands(
+                    [BotCommand(command=k, description=desc) for k, desc in expected],
+                    language_code=iso639,
+                )
+                updated = True
+                logger.debug(f"{iso639 or '默认'} 菜单已设置: {dict(expected)}")
+            except RPCError as e:
+                logger.warning(f"设置 {iso639 or '默认'} 菜单失败: {redact_error(e)}")
                 continue
-            await self.set_bot_commands(
-                [BotCommand(command=k, description=desc) for k, desc in expected],
-                language_code=iso639,
-            )
-            updated = True
-            logger.debug(f"{iso639 or '默认'} 菜单已设置: {dict(expected)}")
             await asyncio.sleep(0.5)
         if not updated:
             logger.debug("菜单无变化, 跳过设置")

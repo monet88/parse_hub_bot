@@ -183,12 +183,14 @@ class PlatformsConfig(BaseModel):
             decode_error = f"platform_config.yaml 编码错误: 无法按 UTF-8 解码 (字节偏移 {e.start})"
         if decode_error is not None:
             raise PlatformConfigError(decode_error)
+        syntax_error: str | None = None
+        data: Any = None
         try:
             data = safe_load(text)
         except YAMLError as e:
-            raise PlatformConfigError(
-                redact_secrets(f"platform_config.yaml 格式错误:\n{e}", _cookie_candidates_from_text(text))
-            ) from e
+            syntax_error = redact_secrets(f"platform_config.yaml 格式错误:\n{e}", _cookie_candidates_from_text(text))
+        if syntax_error is not None:
+            raise PlatformConfigError(syntax_error)
 
         if not data:
             logger.info("platform_config.yaml 为空, 跳过加载")
@@ -201,12 +203,14 @@ class PlatformsConfig(BaseModel):
     @classmethod
     def parse_text(cls, text: str) -> "PlatformsConfig":
         """解析 yaml 文本, 配置有误时抛出 PlatformConfigError"""
+        syntax_error: str | None = None
+        data: Any = None
         try:
             data = safe_load(text)
         except YAMLError as e:
-            raise PlatformConfigError(
-                redact_secrets(f"platform_config.yaml 格式错误:\n{e}", _cookie_candidates_from_text(text))
-            ) from e
+            syntax_error = redact_secrets(f"platform_config.yaml 格式错误:\n{e}", _cookie_candidates_from_text(text))
+        if syntax_error is not None:
+            raise PlatformConfigError(syntax_error)
         return cls.from_data(data) if data else cls()
 
     @classmethod
@@ -228,11 +232,15 @@ class PlatformsConfig(BaseModel):
                 if not pdata:
                     continue
 
+                platform_error: str | None = None
                 try:
                     platforms[name] = Platform(**pdata)
                 except (ValidationError, TypeError) as e:
-                    raise PlatformConfigError(redact_secrets(f"平台 [{name}] 配置错误:\n{e}", candidates)) from e
+                    platform_error = redact_secrets(f"平台 [{name}] 配置错误:\n{e}", candidates)
+                if platform_error is not None:
+                    raise PlatformConfigError(platform_error)
 
+        config_error: str | None = None
         try:
             return cls(
                 default_parser_proxies=cls._2l(data.get("default_parser_proxies", None)),
@@ -240,7 +248,8 @@ class PlatformsConfig(BaseModel):
                 platforms=platforms,
             )
         except ValidationError as e:
-            raise PlatformConfigError(redact_secrets(f"全局默认代理配置错误:\n{e}", candidates)) from e
+            config_error = redact_secrets(f"全局默认代理配置错误:\n{e}", candidates)
+        raise PlatformConfigError(config_error or "全局默认代理配置错误")
 
     def to_data(self) -> dict[str, Any]:
         """导出为可写回 yaml 的数据, cookie 为明文"""
@@ -281,9 +290,13 @@ class PlatformsConfig(BaseModel):
         if os.name != "nt":
             self._write_posix_0600(tmp, text, exclusive=True)
         else:
-            tmp.write_text(text, encoding="utf-8")
-            with suppress(OSError):
-                os.chmod(tmp, 0o600)
+            try:
+                tmp.write_text(text, encoding="utf-8")
+                with suppress(OSError):
+                    os.chmod(tmp, 0o600)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
         try:
             os.replace(tmp, file)
         except OSError as e:
@@ -294,8 +307,9 @@ class PlatformsConfig(BaseModel):
                 self._write_posix_0600(file, text, exclusive=False)
             else:
                 file.write_text(text, encoding="utf-8")
-        with suppress(OSError):
-            os.chmod(file, 0o600)
+        if os.name == "nt":
+            with suppress(OSError):
+                os.chmod(file, 0o600)
 
     def update_from(self, other: "PlatformsConfig") -> None:
         """原地替换为另一份配置, 已导入 pl_cfg 的模块会同步看到新值"""

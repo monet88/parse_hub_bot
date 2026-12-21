@@ -558,3 +558,63 @@ def test_start_cleans_up_db_and_cache_when_init_db_or_start_cleanup_fails(
     assert "super.stop" not in events2
     assert "close_db" in events2
     assert "cleanup_stop" in events2
+
+
+def test_stop_logs_secondary_failures_and_does_not_mask_cancelled_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    warnings: list[str] = []
+    install_fakes(monkeypatch, events, fail_super_stop=True)
+    endpoint_cls = make_endpoint_class(monkeypatch, events, fail_stop=True)
+    monkeypatch.setattr(bot_module.logger, "warning", lambda msg: warnings.append(str(msg)))
+
+    bot = make_bot(monkeypatch, tmp_path)
+    bot.cookie_sync_endpoint = endpoint_cls()
+    with pytest.raises(RuntimeError, match="endpoint stop failed"):
+        asyncio.run(bot.stop())
+    assert any("super.stop" in w for w in warnings)
+
+    # An earlier ordinary Exception must not mask a subsequent CancelledError
+    warnings.clear()
+
+    async def cancelling_super_stop(self: Any, *args: Any, **kwargs: Any) -> None:
+        events.append("super.stop")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(Client, "stop", cancelling_super_stop)
+    bot2 = make_bot(monkeypatch, tmp_path)
+    bot2.cookie_sync_endpoint = endpoint_cls()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(bot2.stop())
+    assert any("superseded" in w for w in warnings)
+
+
+def test_set_menu_continues_on_per_locale_rpc_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pyrogram.errors import RPCError
+    from pyrogram.types import BotCommand
+
+    warnings: list[str] = []
+    set_langs: list[str] = []
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(bot_module.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(bot_module.logger, "warning", lambda msg: warnings.append(str(msg)))
+
+    class FakeBot:
+        cfg = SimpleNamespace(language="en-us")
+
+        async def get_bot_commands(self, language_code: str = "") -> list[BotCommand]:
+            if language_code == "vi":
+                raise RPCError("FLOOD_WAIT")
+            return []
+
+        async def set_bot_commands(self, commands: list[BotCommand], language_code: str = "") -> None:
+            set_langs.append(language_code)
+
+    asyncio.run(Bot.set_menu(FakeBot()))  # type: ignore[arg-type]
+    assert "vi" not in set_langs
+    assert "" in set_langs and "ja" in set_langs
+    assert any("vi" in w for w in warnings)

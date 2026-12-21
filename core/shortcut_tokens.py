@@ -194,9 +194,13 @@ class ShortcutTokensConfig(BaseModel):
         if os.name != "nt":
             _write_posix_0600(tmp, text, exclusive=True)
         else:
-            tmp.write_text(text, encoding="utf-8")
-            with suppress(OSError):
-                os.chmod(tmp, 0o600)
+            try:
+                tmp.write_text(text, encoding="utf-8")
+                with suppress(OSError):
+                    os.chmod(tmp, 0o600)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
         try:
             os.replace(tmp, file)
         except OSError as e:
@@ -207,8 +211,9 @@ class ShortcutTokensConfig(BaseModel):
                 _write_posix_0600(file, text, exclusive=False)
             else:
                 file.write_text(text, encoding="utf-8")
-        with suppress(OSError):
-            os.chmod(file, 0o600)
+        if os.name == "nt":
+            with suppress(OSError):
+                os.chmod(file, 0o600)
 
 
 class ShortcutTokenStore:

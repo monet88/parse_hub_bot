@@ -855,3 +855,58 @@ def test_platforms_config_rejects_non_mapping_platforms_and_invalid_utf8(tmp_pat
     assert exc_info.value.__cause__ is None
     assert exc_info.value.__context__ is None
     assert "top-secret-cookie" not in str(exc_info.value)
+
+    # YAMLError & ValidationError must also drop __cause__ / __context__
+    bad_yaml = "platforms:\n  facebook:\n    cookies: [xs=secret-yaml-cookie\n"
+    bad_file.write_text(bad_yaml, encoding="utf-8")
+    for call in (lambda: PlatformsConfig.read_file(bad_file), lambda: PlatformsConfig.parse_text(bad_yaml)):
+        with pytest.raises(PlatformConfigError) as yaml_exc:
+            call()
+        assert yaml_exc.value.__cause__ is None
+        assert yaml_exc.value.__context__ is None
+        assert "secret-yaml-cookie" not in str(yaml_exc.value)
+
+    with pytest.raises(PlatformConfigError) as val_exc:
+        PlatformsConfig.from_data({"platforms": {"facebook": {"cookies": ["xs=val-secret"], "unknown_key": 1}}})
+    assert val_exc.value.__cause__ is None
+    assert val_exc.value.__context__ is None
+    assert "val-secret" not in str(val_exc.value)
+
+    with pytest.raises(PlatformConfigError) as top_exc:
+        PlatformsConfig.from_data(
+            {"default_parser_proxies": ["not-a-url"], "platforms": {"facebook": {"cookies": ["xs=top-secret"]}}}
+        )
+    assert top_exc.value.__cause__ is None
+    assert top_exc.value.__context__ is None
+    assert "top-secret" not in str(top_exc.value)
+
+
+def test_platforms_config_save_posix_skips_path_chmod_and_nt_cleans_failed_tmp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    from core.platform_config import PlatformsConfig
+
+    target = tmp_path / "platform_config.yaml"
+    cfg = PlatformsConfig.from_data({"platforms": {"facebook": {"cookies": ["c_user=1; xs=secret_val"]}}})
+
+    chmod_calls: list[Path] = []
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(os, "chmod", lambda p, mode: chmod_calls.append(Path(p)))
+    cfg.save(target)
+    assert chmod_calls == []
+
+    # Windows failed write cleans up partial .tmp file
+    monkeypatch.setattr(os, "name", "nt")
+    nt_target = tmp_path / "nt_fail" / "platform_config.yaml"
+    real_write_text = Path.write_text
+
+    def fail_after_create(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        real_write_text(self, "partial-secret", encoding="utf-8")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_text", fail_after_create)
+    with pytest.raises(OSError, match="disk full"):
+        cfg.save(nt_target)
+    assert list(nt_target.parent.glob("*.tmp")) == []

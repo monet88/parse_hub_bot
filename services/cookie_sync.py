@@ -408,7 +408,14 @@ class CookieSyncEndpoint:
             return
         try:
             await asyncio.wait_for(wait_closed(), timeout=timeout)
-        except (TimeoutError, ConnectionError, OSError):
+        except TimeoutError:
+            transport = getattr(writer, "transport", None)
+            if transport is not None:
+                try:
+                    transport.abort()
+                except Exception:
+                    pass
+        except (ConnectionError, OSError, RuntimeError):
             pass
 
     @classmethod

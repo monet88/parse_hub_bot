@@ -27,6 +27,7 @@ from pyrogram.types import (
 from core import PlatformsConfig, bs, pl_cfg
 from core.access import access_cfg, effective_allowed_user_ids
 from core.platform_config import Platform, url_str
+from core.shortcut_tokens import shortcut_token_store
 from plugins.helpers import _r
 from services import CookieAlert, cookie_health
 from utils.helpers import mask_secret
@@ -36,6 +37,7 @@ GLOBAL = "_"
 HOME = "home"
 ADD_PLATFORM = "add"
 USERS = "users"
+SHORTCUT_TOKENS = "stokens"
 KINDS = ("p", "d")
 MODES = ("direct", "global", "own")
 
@@ -44,6 +46,7 @@ _PLATFORMS = {p.id: p for p in PPlatform}
 CHECK_OFF, CHECK_ON = "▢", "▣"
 COOKIES = "c"
 USER_LIST = "u"
+SHORTCUT_TOKEN_LIST = "st"
 """多选时 cookie/用户列表的 key, 代理列表用 KINDS"""
 type Selection = dict[str, set[str]]
 """列表 key -> 已选中的值"""
@@ -110,6 +113,8 @@ def get_proxies(cfg: PlatformsConfig, pid: str, kind: str) -> list[AnyUrl] | Non
 def list_values(cfg: PlatformsConfig, pid: str, key: str) -> list[str]:
     if pid == USERS and key == USER_LIST:
         return [str(uid) for uid in access_cfg.allowed_user_ids]
+    if pid == SHORTCUT_TOKENS and key == SHORTCUT_TOKEN_LIST:
+        return [info.name for info in shortcut_token_store.list() if info.source == "panel"]
     if key == COOKIES:
         return [c.get_secret_value() for c in (cfg.get(pid) or Platform()).cookies or []]
     return [url_str(u) for u in get_proxies(cfg, pid, key) or []]
@@ -247,6 +252,8 @@ def build_page(
             return build_add_platform(_t)
         case "users":
             return build_users(_t, notice, selection)
+        case "stokens":
+            return build_shortcut_tokens(_t, notice, selection)
         case "_":
             return build_global(_t, notice, selection)
     return build_platform(_t, page, notice, selection)
@@ -303,6 +310,12 @@ def build_home(_t: PreLocaleSelector, notice: str | None = None) -> InputRichMes
         InputRichBlockButtons(
             buttons=[
                 _button(f"👥 {_t('允许用户')} ({len(effective_allowed_user_ids())})", cb("open", USERS)),
+                _button(f"🔑 {_t('快捷指令令牌')} ({len(shortcut_token_store.list())})", cb("open", SHORTCUT_TOKENS)),
+            ],
+            align="center",
+        ),
+        InputRichBlockButtons(
+            buttons=[
                 _button(f"＋ {_t('添加平台')}", cb("open", ADD_PLATFORM), ButtonStyle.SUCCESS),
                 _button(_t("完成"), cb("done"), ButtonStyle.PRIMARY),
             ],
@@ -562,6 +575,68 @@ def build_users(_t: PreLocaleSelector, notice: str | None, selection: Selection)
         blocks.append(InputRichBlockParagraph(text=fallback_ids))
     elif not values:
         blocks.append(_italic(_t("当前未配置任何允许用户，所有解析请求将被拒绝。")))
+
+    blocks += _notice(notice)
+    blocks += [
+        InputRichBlockButtons(buttons=[_button(f"‹ {_t('返回')}", cb("open", HOME))], align="center"),
+    ]
+    return InputRichMessage(blocks=blocks)
+
+
+def build_shortcut_tokens(_t: PreLocaleSelector, notice: str | None, selection: Selection) -> InputRichMessage:
+    blocks: list[InputRichBlock] = [_heading(f"🔑 {_t('快捷指令令牌')}")]
+    blocks.append(_italic(_t("创建或吊销后立即生效，无需重启；令牌密钥仅在创建时显示一次。")))
+
+    values = list_values(pl_cfg, SHORTCUT_TOKENS, SHORTCUT_TOKEN_LIST)
+    selected = selection.get(SHORTCUT_TOKEN_LIST, set()) & set(values)
+
+    if values:
+        blocks.append(
+            InputRichBlockTable(
+                cells=[
+                    _select_all_header(
+                        _t,
+                        SHORTCUT_TOKENS,
+                        SHORTCUT_TOKEN_LIST,
+                        values,
+                        selected,
+                        [_t("名称"), _t("来源")],
+                        0,
+                        align="center",
+                    ),
+                    *[
+                        [
+                            _check_cell(name in selected, cb("sel", SHORTCUT_TOKENS, SHORTCUT_TOKEN_LIST, i)),
+                            _cell(RichTextCode(_r(name)), align="center"),
+                            _cell(_t("面板"), align="center"),
+                        ]
+                        for i, name in enumerate(values)
+                    ],
+                ],
+                is_bordered=False,
+                is_compact=True,
+            )
+        )
+    else:
+        blocks.append(_italic(_t("暂未通过面板创建令牌。")))
+
+    blocks.append(
+        _bulk_buttons(
+            _t,
+            SHORTCUT_TOKENS,
+            SHORTCUT_TOKEN_LIST,
+            values,
+            selected,
+            _button(f"＋ {_t('创建令牌')}", cb("addst", SHORTCUT_TOKENS), ButtonStyle.SUCCESS),
+        )
+    )
+
+    env_tokens = [info.name for info in shortcut_token_store.list() if info.source == "env"]
+    if env_tokens:
+        blocks.append(_heading(_t("环境变量 SHORTCUT_API_TOKENS（只读，不可在此删除）"), 4))
+        blocks.append(InputRichBlockParagraph(text=_lines([RichTextCode(_r(name)) for name in env_tokens])))
+    elif not values:
+        blocks.append(_italic(_t("当前未配置任何快捷指令令牌，快捷指令接口将拒绝所有请求。")))
 
     blocks += _notice(notice)
     blocks += [

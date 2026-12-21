@@ -264,7 +264,7 @@ def test_admin_users_panel_add_by_text_forward_and_delete(
     assert asyncio.run(admin._pending_input(None, cli, msg_fwd)) is False  # type: ignore[arg-type]
 
 
-def test_en_us_translations_cover_all_ui_strings_without_cjk_or_broken_placeholders() -> None:
+def test_translations_cover_all_ui_strings_without_cjk_or_broken_placeholders() -> None:
     import ast
     import re
 
@@ -272,7 +272,10 @@ def test_en_us_translations_cover_all_ui_strings_without_cjk_or_broken_placehold
     from yaml import safe_load
 
     repo_root = Path(__file__).resolve().parents[1]
-    en_map = safe_load((repo_root / "i18n" / "en-us.yaml").read_text(encoding="utf-8")) or {}
+    locale_maps = {
+        lang: safe_load((repo_root / "i18n" / f"{lang}.yaml").read_text(encoding="utf-8")) or {}
+        for lang in ("en-us", "vi-vn")
+    }
     parser = ASTParser(func_names=["t_", "_t"], sep=" ")
     cjk_re = re.compile(r"[\u4e00-\u9fff]")
 
@@ -282,8 +285,11 @@ def test_en_us_translations_cover_all_ui_strings_without_cjk_or_broken_placehold
         src = py.read_text(encoding="utf-8")
         for item in parser.extract_all(node=ast.parse(src), source_path=py, source=src):
             key = item.string.id
-            assert key in en_map, f"Missing en-us translation for {py}: {item.string!r} ({key})"
-            translated = str(en_map[key])
-            assert not cjk_re.search(translated), f"Chinese leftover in en-us {key}: {translated!r}"
-            for placeholder in item.variables:
-                assert placeholder in translated, f"Placeholder {placeholder} missing in en-us {key}: {translated!r}"
+            for lang, lang_map in locale_maps.items():
+                assert key in lang_map, f"Missing {lang} translation for {py}: {item.string!r} ({key})"
+                translated = str(lang_map[key])
+                assert not cjk_re.search(translated), f"Chinese leftover in {lang} {key}: {translated!r}"
+                for placeholder in item.variables:
+                    assert placeholder in translated, (
+                        f"Placeholder {placeholder} missing in {lang} {key}: {translated!r}"
+                    )

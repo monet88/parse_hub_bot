@@ -1,6 +1,8 @@
 import asyncio
 import re
+import time
 from collections.abc import Awaitable
+from pathlib import Path
 
 from parsehub.types import AniRef, RichTextParseResult
 from pyrogram import Client, filters
@@ -244,11 +246,13 @@ async def handle_parse(req: ParseRequest) -> bool:
         is_facebook=svc.is_facebook(req.url),
     )
     sender = MessageSender(req.cli, req.msg, req.config)
+    t_start = time.perf_counter()
     try:
         raw_url = await svc.get_raw_url(req.url)
     except Exception as e:
         await reporter.report_error(req.t_("获取原始链接"), e)
         return False
+    resolve_s = time.perf_counter() - t_start
     parse_input = raw_url if svc.is_facebook(raw_url) else req.url
     scope_key = cache_scope_key(from_user.id, raw_url)
     return await _execute_parse(
@@ -259,6 +263,7 @@ async def handle_parse(req: ParseRequest) -> bool:
         raw_url=raw_url,
         parse_input=parse_input,
         scope_key=scope_key,
+        resolve_s=resolve_s,
     )
 
 
@@ -296,6 +301,7 @@ async def _execute_parse(
     raw_url: str,
     parse_input: str,
     scope_key: str,
+    resolve_s: float = 0.0,
     allow_waiter_retry: bool = True,
 ) -> bool:
     if options.use_caching and not req.bypass_cache:
@@ -332,6 +338,7 @@ async def _execute_parse(
                         raw_url=raw_url,
                         parse_input=parse_input,
                         scope_key=scope_key,
+                        resolve_s=resolve_s,
                         allow_waiter_retry=False,
                     )
             else:
@@ -462,11 +469,28 @@ async def _execute_parse(
 
         logger.debug(f"开始上传媒体: media_count={len(result.processed_list)}")
         await reporter.report(req.t_("上 传 中..."))
+        total_bytes = 0
+        for item in result.processed_list:
+            for fp in item.output_paths or [item.source.path]:
+                try:
+                    total_bytes += Path(fp).stat().st_size
+                except OSError:
+                    pass
+        t_upload = time.perf_counter()
         try:
             media_cache_entry = await send_media(sender, parse_result, result.processed_list, caption, _t=req.t_)
+            upload_s = time.perf_counter() - t_upload
             if media_cache_entry:
                 await persistent_cache.set(scope_key, raw_url, media_cache_entry)
             await reporter.dismiss()
+            total_s = resolve_s + result.parse_s + result.download_s + result.process_s + upload_s
+            logger.info(
+                f"解析完成: platform={getattr(parse_result.platform, 'id', '?')}, "
+                f"size={total_bytes / (1024 * 1024):.2f}MiB, "
+                f"resolve={resolve_s:.2f}s, parse={result.parse_s:.2f}s, "
+                f"download={result.download_s:.2f}s, process={result.process_s:.2f}s, "
+                f"upload={upload_s:.2f}s, total={total_s:.2f}s"
+            )
             return True
         except Exception as e:
             logger.error(f"上传失败, 以上为错误信息: {redact_error(e)}")

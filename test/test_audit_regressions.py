@@ -27,23 +27,23 @@ from repo.settings import ParseMode, SettingsConfig, SettingsRepo
 from repo.settings.repo import SettingsTarget
 from repo.user import UserRepo
 from services.cache import CacheEntry, CacheParseResult
-from services.facebook_video import _subprocess_env
+from services.facebook_video import _build_ydl_opts, _YdlLogCapture
 from services.pipeline import _inflight
 from utils.media_processing_unit import MediaProcessingUnit
 
 
-def test_ytdlp_subprocess_env_excludes_bot_secrets_and_ambient_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("BOT_TOKEN", "999:secret_bot_token")
-    monkeypatch.setenv("API_ID", "54321")
-    monkeypatch.setenv("API_HASH", "super_secret_hash")
-    monkeypatch.setenv("BOT_PROXY", "http://u:p@proxy:8080")
+def test_ytdlp_inprocess_opts_disable_ambient_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    import yt_dlp
+    from yt_dlp.networking import Request
+
     monkeypatch.setenv("HTTP_PROXY", "http://u:p@ambient:8080")
     monkeypatch.setenv("HTTPS_PROXY", "http://u:p@ambient:8080")
-    env = _subprocess_env()
-    for leaked in ("BOT_TOKEN", "API_ID", "API_HASH", "BOT_PROXY", "HTTP_PROXY", "HTTPS_PROXY"):
-        assert leaked not in env
-    assert env["PYTHONUTF8"] == "1"
-    assert env["PYTHONIOENCODING"] == "utf-8"
+    opts = _build_ydl_opts(cookie_file=None, proxy=None, log_capture=_YdlLogCapture())
+    assert opts["proxy"] == ""
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        handlers = ydl._request_director._get_handlers(Request("https://example.com"))
+        assert handlers
+        assert all(handler.proxies == {"all": None} for handler in handlers)
 
 
 def test_log_formatter_redacts_unconfigured_exception_cookie() -> None:
@@ -636,15 +636,23 @@ def test_facebook_download_cancellation_during_metadata_read_cleans_output_dir(
     result = FacebookVideoParseResult(url="https://www.facebook.com/reel/456", title="T")
     output_dir = tmp_path / "fb_cancel_meta"
 
-    async def ok_run(args: list[str], url: str, *, cookie: str | None, timeout: float) -> tuple[int, str, str]:
-        template = args[args.index("-o") + 1]
-        Path(template.replace("%(ext)s", "mp4")).write_bytes(b"video bytes")
-        return 0, "", ""
+    async def ok_download(
+        url: str,
+        *,
+        output_dir: Path,
+        cookie: Any,
+        proxy: str | None,
+        connections: int,
+        info_dict: dict[str, Any] | None,
+        timeout: float,
+        on_progress: Any = None,
+    ) -> None:
+        (output_dir / "video.mp4").write_bytes(b"video bytes")
 
     async def cancel_to_thread(*args: Any, **kwargs: Any) -> Any:
         raise asyncio.CancelledError
 
-    monkeypatch.setattr("services.facebook_video._run_ytdlp", ok_run)
+    monkeypatch.setattr("services.facebook_video._download_facebook_video", ok_download)
     monkeypatch.setattr("services.facebook_video.asyncio.to_thread", cancel_to_thread)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(result._do_download(output_dir=output_dir))

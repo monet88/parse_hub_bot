@@ -1,6 +1,7 @@
 import asyncio
 import json
-import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,48 +15,23 @@ from pydantic import SecretStr
 from yt_dlp.cookies import YoutubeDLCookieJar
 
 from core.platform_config import MaskedSecretStr
-from services import ParseService
+from services import ParseService, facebook_video
 from services.cookie_health import CookieHealth
 from services.facebook_video import (
+    INFO_REUSE_TTL,
+    SOCKET_TIMEOUT,
     FacebookVideoParseResult,
+    _build_ydl_opts,
     _int_value,
     _normalized_cookie_pairs,
-    _terminate_process_tree,
     _write_cookie_file,
+    _YdlLogCapture,
     parse_facebook_video,
 )
 from services.pipeline import ParsePipeline
 
 COOKIE = "c_user=100000000000001; xs=secretvalue123"
 PROXY = "http://alice:proxypass@proxy.example:8080"
-
-
-class FakeProc:
-    def __init__(self, stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0, hang: bool = False) -> None:
-        self.returncode: int | None = None
-        self._stdout = stdout
-        self._stderr = stderr
-        self._returncode = returncode
-        self._hang = hang
-        self.pid = None
-        self.killed = False
-        self.waited = False
-
-    async def communicate(self) -> tuple[bytes, bytes]:
-        if self._hang:
-            await asyncio.Event().wait()
-        self.returncode = self._returncode
-        return self._stdout, self._stderr
-
-    def kill(self) -> None:
-        self.killed = True
-        self.returncode = -9
-
-    async def wait(self) -> int:
-        self.waited = True
-        if self.returncode is None:
-            self.returncode = -9
-        return self.returncode
 
 
 def direct_payload(**overrides: Any) -> dict[str, Any]:
@@ -74,46 +50,66 @@ def direct_payload(**overrides: Any) -> dict[str, Any]:
 
 
 def patch_metadata(
-    monkeypatch: pytest.MonkeyPatch, returncode: int, stdout: str, stderr: str = ""
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, Any] | None = None,
+    *,
+    error: Exception | None = None,
 ) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
 
-    async def fake_run(args: list[str], url: str, *, cookie: str | None, timeout: float) -> tuple[int, str, str]:
-        calls.append({"args": args, "url": url, "cookie": cookie, "timeout": timeout})
-        return returncode, stdout, stderr
+    async def fake_extract(
+        url: str, *, cookie: str | None, proxy: str | None, timeout: float
+    ) -> dict[str, Any]:
+        calls.append({"url": url, "cookie": cookie, "proxy": proxy, "timeout": timeout})
+        if error is not None:
+            raise error
+        assert payload is not None
+        return payload
 
-    monkeypatch.setattr("services.facebook_video._run_ytdlp", fake_run)
+    monkeypatch.setattr("services.facebook_video._extract_facebook_info", fake_extract)
     return calls
 
 
-def test_metadata_command_materializes_cookie_file_and_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_metadata_inprocess_materializes_cookie_file_and_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, Any] = {}
     created: dict[str, Any] = {}
 
-    async def fake_exec(*args: str, **kwargs: Any) -> FakeProc:
-        captured["args"] = args
-        captured["kwargs"] = kwargs
-        idx = args.index("--cookies")
-        path = Path(args[idx + 1])
-        created["path"] = path
-        created["dir"] = path.parent
-        created["content"] = path.read_text(encoding="utf-8")
-        created["existed"] = path.exists()
-        return FakeProc(stdout=json.dumps(direct_payload()).encode())
+    class FakeYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            captured["opts"] = dict(opts)
+            cookiefile = opts.get("cookiefile")
+            if cookiefile:
+                path = Path(cookiefile)
+                created["path"] = path
+                created["dir"] = path.parent
+                created["content"] = path.read_text(encoding="utf-8")
+                created["existed"] = path.exists()
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+        def __enter__(self) -> "FakeYDL":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            captured["url"] = url
+            captured["download"] = download
+            return direct_payload()
+
+        def sanitize_info(self, info: dict[str, Any]) -> dict[str, Any]:
+            return info
+
+    monkeypatch.setattr("services.facebook_video.yt_dlp.YoutubeDL", FakeYDL)
     canonical = "https://www.facebook.com/watch/?v=1"
     result = asyncio.run(parse_facebook_video(canonical, cookie=f"Cookie: {COOKIE}", proxy=PROXY))
-    args = captured["args"]
-    assert list(args[:3]) == [sys.executable, "-m", "yt_dlp"]
-    assert "--ignore-config" in args
-    assert "--dump-single-json" in args
-    assert "--skip-download" in args
-    assert "--no-playlist" not in args
-    assert "--proxy" in args and args[args.index("--proxy") + 1] == PROXY
-    assert args[-2] == "--"
-    assert args[-1] == canonical
-    assert COOKIE not in " ".join(args)
+    opts = captured["opts"]
+    assert captured["url"] == canonical
+    assert captured["download"] is False
+    assert opts["proxy"] == PROXY
+    assert opts["socket_timeout"] == SOCKET_TIMEOUT
+    assert opts["quiet"] is True
+    assert opts["no_warnings"] is True
+    assert COOKIE not in str(opts)
     assert created["existed"] is True
     assert created["content"].splitlines()[0] == "# Netscape HTTP Cookie File"
     assert ".facebook.com\tTRUE\t/\tTRUE\t0\tc_user\t100000000000001" in created["content"]
@@ -153,13 +149,13 @@ def test_cookie_fields_strip_control_characters() -> None:
 
 
 def test_direct_video_payload_returns_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = patch_metadata(monkeypatch, 0, json.dumps(direct_payload()))
+    calls = patch_metadata(monkeypatch, direct_payload())
     canonical = "https://www.facebook.com/reel/123"
     result = asyncio.run(parse_facebook_video(canonical, cookie=COOKIE, proxy=PROXY))
     assert result.download_url == canonical
     assert calls[0]["url"] == canonical
     assert calls[0]["cookie"] == COOKIE
-    assert calls[0]["args"][:2] == ["--no-warnings", "--no-progress"]
+    assert calls[0]["proxy"] == PROXY
 
 
 def test_metadata_prefers_direct_hd_url(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -169,7 +165,7 @@ def test_metadata_prefers_direct_hd_url(monkeypatch: pytest.MonkeyPatch) -> None
             {"format_id": "hd", "ext": "mp4", "vcodec": "h264", "url": "https://cdn.example/hd.mp4"},
         ]
     )
-    patch_metadata(monkeypatch, 0, json.dumps(payload))
+    patch_metadata(monkeypatch, payload)
     result = asyncio.run(parse_facebook_video("https://www.facebook.com/reel/123"))
     assert result.direct_url == "https://cdn.example/hd.mp4"
 
@@ -182,7 +178,7 @@ def test_non_reel_playlist_with_two_entries_is_rejected(monkeypatch: pytest.Monk
             {"formats": [{"ext": "mp4", "vcodec": "h264"}]},
         ],
     }
-    patch_metadata(monkeypatch, 0, json.dumps(payload))
+    patch_metadata(monkeypatch, payload)
     with pytest.raises(UnsupportedError):
         asyncio.run(parse_facebook_video("https://www.facebook.com/watch/?v=1"))
 
@@ -193,7 +189,7 @@ def test_non_reel_playlist_with_one_entry_uses_entry_webpage_url(monkeypatch: py
         "_type": "playlist",
         "entries": [{"title": "Entry", "formats": [{"ext": "mp4", "vcodec": "h264"}], "webpage_url": entry_url}],
     }
-    patch_metadata(monkeypatch, 0, json.dumps(payload))
+    patch_metadata(monkeypatch, payload)
     result = asyncio.run(parse_facebook_video("https://www.facebook.com/watch/?v=1"))
     assert result.download_url == entry_url
     assert result.title == "Entry"
@@ -211,7 +207,7 @@ def test_playlist_entry_rejects_non_facebook_webpage_url(monkeypatch: pytest.Mon
             }
         ],
     }
-    patch_metadata(monkeypatch, 0, json.dumps(payload))
+    patch_metadata(monkeypatch, payload)
     result = asyncio.run(parse_facebook_video(canonical))
     assert result.download_url == canonical
 
@@ -226,35 +222,51 @@ def test_reel_playlist_selects_first_usable_video_entry(monkeypatch: pytest.Monk
             {"title": "Second video", "formats": [{"ext": "mp4", "vcodec": "h264"}]},
         ],
     }
-    patch_metadata(monkeypatch, 0, json.dumps(payload))
+    patch_metadata(monkeypatch, payload)
     result = asyncio.run(parse_facebook_video("https://www.facebook.com/reel/123"))
     assert result.title == "First video"
     assert result.download_url == entry_url
 
 
 def test_empty_playlist_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_metadata(monkeypatch, 0, json.dumps({"_type": "playlist", "entries": []}))
+    patch_metadata(monkeypatch, {"_type": "playlist", "entries": []})
     with pytest.raises(UnsupportedError):
         asyncio.run(parse_facebook_video("https://www.facebook.com/reel/123"))
 
 
 @pytest.mark.parametrize("live_status", ["is_live", "is_upcoming"])
 def test_live_or_upcoming_is_rejected(monkeypatch: pytest.MonkeyPatch, live_status: str) -> None:
-    patch_metadata(monkeypatch, 0, json.dumps(direct_payload(live_status=live_status)))
+    patch_metadata(monkeypatch, direct_payload(live_status=live_status))
     with pytest.raises(UnsupportedError):
         asyncio.run(parse_facebook_video("https://www.facebook.com/watch/?v=1"))
 
 
 def test_photo_only_payload_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = {"_type": "video", "title": "Photo", "formats": [{"ext": "jpg", "vcodec": "none"}]}
-    patch_metadata(monkeypatch, 0, json.dumps(payload))
+    patch_metadata(monkeypatch, payload)
     with pytest.raises(UnsupportedError):
         asyncio.run(parse_facebook_video("https://www.facebook.com/watch/?v=1"))
 
 
 def test_login_failure_raises_typed_error_with_cookie_and_sanitized_tail(monkeypatch: pytest.MonkeyPatch) -> None:
-    stderr = f"ERROR: You must log in to view this content\n使用的 Cookie: c_user=1; xs=secretvalue123\nproxy {PROXY}"
-    patch_metadata(monkeypatch, 1, "", stderr)
+    class FailingYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self._logger = opts["logger"]
+
+        def __enter__(self) -> "FailingYDL":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            self._logger.error(
+                "ERROR: You must log in to view this content\n"
+                f"使用的 Cookie: c_user=1; xs=secretvalue123\nproxy {PROXY}"
+            )
+            raise RuntimeError("login failed")
+
+    monkeypatch.setattr("services.facebook_video.yt_dlp.YoutubeDL", FailingYDL)
     with pytest.raises(LoginRequiredError) as exc_info:
         asyncio.run(parse_facebook_video("https://www.facebook.com/watch/?v=1", cookie=COOKIE))
     err = exc_info.value
@@ -268,53 +280,85 @@ def test_login_failure_raises_typed_error_with_cookie_and_sanitized_tail(monkeyp
 
 
 def test_generic_metadata_failure_raises_parse_error_with_tail(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_metadata(monkeypatch, 1, "", "ERROR: something unexpected happened")
+    class FailingYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self._logger = opts["logger"]
+
+        def __enter__(self) -> "FailingYDL":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            self._logger.error("ERROR: something unexpected happened")
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr("services.facebook_video.yt_dlp.YoutubeDL", FailingYDL)
     with pytest.raises(ParseError) as exc_info:
         asyncio.run(parse_facebook_video("https://www.facebook.com/watch/?v=1"))
     assert "something unexpected happened" in exc_info.value.message
 
 
-def test_metadata_timeout_terminates_process_and_removes_cookie_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_metadata_timeout_signals_cancel_event_and_removes_cookie_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("services.facebook_video.METADATA_TIMEOUT", 0.05)
-    created: dict[str, Path] = {}
-    procs: list[FakeProc] = []
+    created: dict[str, Any] = {}
+    cleaned = threading.Event()
+    orig_cleanup = facebook_video._cleanup_tmpdir_sync
 
-    async def fake_exec(*args: str, **kwargs: Any) -> FakeProc:
-        idx = args.index("--cookies")
-        created["dir"] = Path(args[idx + 1]).parent
-        proc = FakeProc(hang=True)
-        procs.append(proc)
-        return proc
+    def tracking_cleanup(path: Path) -> None:
+        try:
+            orig_cleanup(path)
+        finally:
+            if created.get("dir") == path:
+                cleaned.set()
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    class SlowYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            cookiefile = Path(opts["cookiefile"])
+            created["dir"] = cookiefile.parent
+            created["existed"] = cookiefile.exists()
+
+        def __enter__(self) -> "SlowYDL":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            time.sleep(0.12)
+            return direct_payload()
+
+        def sanitize_info(self, info: dict[str, Any]) -> dict[str, Any]:
+            return info
+
+    monkeypatch.setattr("services.facebook_video._cleanup_tmpdir_sync", tracking_cleanup)
+    monkeypatch.setattr("services.facebook_video.yt_dlp.YoutubeDL", SlowYDL)
     with pytest.raises(ParseError):
         asyncio.run(parse_facebook_video("https://www.facebook.com/watch/?v=1", cookie=COOKIE))
-    assert procs[0].killed is True
-    assert procs[0].waited is True
+    assert created.get("existed") is True
+    assert cleaned.wait(timeout=2.0)
     assert not created["dir"].exists()
 
 
-def test_metadata_cancellation_terminates_process_and_removes_cookie_dir(monkeypatch: pytest.MonkeyPatch) -> None:
-    created: dict[str, Path] = {}
-    procs: list[FakeProc] = []
+def test_metadata_cancellation_signals_cancel_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    cancel_seen = threading.Event()
 
-    async def fake_exec(*args: str, **kwargs: Any) -> FakeProc:
-        idx = args.index("--cookies")
-        created["dir"] = Path(args[idx + 1]).parent
-        proc = FakeProc(hang=True)
-        procs.append(proc)
-        return proc
+    def slow_extract(
+        url: str, *, cookie: Any, proxy: str | None, cancel_event: threading.Event
+    ) -> dict[str, Any]:
+        if cancel_event.wait(timeout=2.0):
+            cancel_seen.set()
+        return direct_payload()
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("services.facebook_video._extract_facebook_info_sync", slow_extract)
 
     async def run() -> None:
         await asyncio.wait_for(parse_facebook_video("https://www.facebook.com/watch/?v=1", cookie=COOKIE), timeout=0.05)
 
     with pytest.raises(TimeoutError):
         asyncio.run(run())
-    assert procs[0].killed is True
-    assert procs[0].waited is True
-    assert not created["dir"].exists()
+    assert cancel_seen.wait(timeout=1.0)
 
 
 def test_download_cancellation_removes_partial_output_dir(
@@ -323,22 +367,33 @@ def test_download_cancellation_removes_partial_output_dir(
     result = FacebookVideoParseResult(url="https://www.facebook.com/reel/123", title="T")
     output_dir = tmp_path / "downloads" / "video"
 
-    async def cancel_run(
-        args: list[str], url: str, *, cookie: str | None, timeout: float
-    ) -> tuple[int, str, str]:
-        template = args[args.index("-o") + 1]
-        Path(template.replace("%(ext)s", "mp4")).write_bytes(b"partial")
+    async def cancel_download(
+        url: str,
+        *,
+        output_dir: Path,
+        cookie: Any,
+        proxy: str | None,
+        connections: int,
+        info_dict: dict[str, Any] | None,
+        timeout: float,
+        on_progress: Any = None,
+    ) -> None:
+        (output_dir / "video.mp4").write_bytes(b"partial")
         raise asyncio.CancelledError
 
-    monkeypatch.setattr("services.facebook_video._run_ytdlp", cancel_run)
+    monkeypatch.setattr("services.facebook_video._download_facebook_video", cancel_download)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(result._do_download(output_dir=output_dir))
     assert not output_dir.exists()
 
 
-def test_download_builds_h264_mp4_command_and_returns_verified_video(
+def test_download_reuses_fresh_info_dict_with_h264_faststart_and_fragments(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    info = direct_payload(
+        requested_formats=[{"format_id": "stale_vp9"}],
+        requested_downloads=[{"filepath": "stale.webm"}],
+    )
     result = FacebookVideoParseResult(
         url="https://www.facebook.com/reel/123",
         title="Title",
@@ -346,22 +401,37 @@ def test_download_builds_h264_mp4_command_and_returns_verified_video(
         height=1080,
         duration=30,
         selected_cookie=COOKIE,
+        info_dict=info,
+        extracted_at=time.monotonic(),
+        extracted_proxy=None,
     )
     captured: dict[str, Any] = {}
 
-    async def fake_run(args: list[str], url: str, *, cookie: str | None, timeout: float) -> tuple[int, str, str]:
-        captured.update(args=list(args), url=url, cookie=cookie, timeout=timeout)
-        template = args[args.index("-o") + 1]
-        target = Path(template.replace("%(ext)s", "mp4"))
-        target.write_bytes(b"fake video bytes")
-        return 0, "", ""
+    class FakeYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            captured["opts"] = dict(opts)
 
-    monkeypatch.setattr("services.facebook_video._run_ytdlp", fake_run)
+        def __enter__(self) -> "FakeYDL":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def process_ie_result(self, entry: dict[str, Any], download: bool = True) -> None:
+            captured["reused_entry"] = entry
+            captured["download"] = download
+            outtmpl = captured["opts"]["outtmpl"]
+            Path(outtmpl.replace("%(ext)s", "mp4")).write_bytes(b"fake video bytes")
+
+        def download(self, urls: list[str]) -> None:
+            raise AssertionError("fresh info_dict should avoid re-extracting URL")
+
+    monkeypatch.setattr("services.facebook_video.yt_dlp.YoutubeDL", FakeYDL)
     monkeypatch.setattr(
         "services.facebook_video.MediaInfoReader.read",
         staticmethod(lambda path: MediaInfo(width=640, height=360, duration=12)),
     )
-    download_result = asyncio.run(result.download(tmp_path))
+    download_result = asyncio.run(result.download(tmp_path, connections=8))
     assert isinstance(download_result.media, VideoFile)
     assert download_result.media.width == 640
     assert download_result.media.height == 360
@@ -369,15 +439,151 @@ def test_download_builds_h264_mp4_command_and_returns_verified_video(
     assert Path(download_result.media.path).name == "video.mp4"
     assert Path(download_result.media.path).parent == download_result.output_dir
     assert download_result.output_dir.parent == tmp_path
-    args = captured["args"]
-    assert captured["url"] == "https://www.facebook.com/reel/123"
-    assert captured["cookie"] == COOKIE
-    assert "-S" in args and args[args.index("-S") + 1] == "vcodec:h264"
-    assert "--merge-output-format" in args and args[args.index("--merge-output-format") + 1] == "mp4"
-    assert "--load-info-json" not in args
-    assert "--no-playlist" not in args
-    assert str(download_result.output_dir) in args[args.index("-o") + 1]
-    assert "%(" in args[args.index("-o") + 1]
+    opts = captured["opts"]
+    assert opts["format_sort"] == ["res", "vcodec:h264"]
+    assert opts["merge_output_format"] == "mp4"
+    assert opts["concurrent_fragment_downloads"] == 8
+    assert opts["postprocessor_args"] == {"merger+ffmpeg": ["-movflags", "+faststart"]}
+    assert opts["proxy"] == ""
+    assert opts["socket_timeout"] == SOCKET_TIMEOUT
+    assert captured["reused_entry"]["title"] == "My Reel"
+    assert "requested_formats" not in captured["reused_entry"]
+    assert "requested_downloads" not in captured["reused_entry"]
+
+
+def test_download_falls_back_to_fresh_url_when_info_is_stale_or_expired(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+
+    class FallbackYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self._opts = opts
+
+        def __enter__(self) -> "FallbackYDL":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def process_ie_result(self, entry: dict[str, Any], download: bool = True) -> None:
+            calls.append("process_ie_result")
+            raise RuntimeError("HTTP Error 403: URL signature expired")
+
+        def download(self, urls: list[str]) -> None:
+            calls.append(f"download:{urls[0]}")
+            Path(self._opts["outtmpl"].replace("%(ext)s", "mp4")).write_bytes(b"fresh bytes")
+
+    monkeypatch.setattr("services.facebook_video.yt_dlp.YoutubeDL", FallbackYDL)
+    monkeypatch.setattr(
+        "services.facebook_video.MediaInfoReader.read",
+        staticmethod(lambda path: MediaInfo(width=640, height=360, duration=10)),
+    )
+
+    # Case 1: Fresh info raises non-login error -> falls back to download([url]).
+    fresh_res = FacebookVideoParseResult(
+        url="https://www.facebook.com/reel/123",
+        title="Fresh",
+        info_dict=direct_payload(),
+        extracted_at=time.monotonic(),
+        extracted_proxy=None,
+    )
+    asyncio.run(fresh_res.download(tmp_path / "case1"))
+    assert calls == ["process_ie_result", "download:https://www.facebook.com/reel/123"]
+
+    # Case 2: Stale info (> INFO_REUSE_TTL) skips process_ie_result directly.
+    calls.clear()
+    stale_res = FacebookVideoParseResult(
+        url="https://www.facebook.com/reel/456",
+        title="Stale",
+        info_dict=direct_payload(),
+        extracted_at=time.monotonic() - INFO_REUSE_TTL - 5.0,
+        extracted_proxy=None,
+    )
+    asyncio.run(stale_res.download(tmp_path / "case2"))
+    assert calls == ["download:https://www.facebook.com/reel/456"]
+
+
+def test_download_fallback_cleans_partial_files_and_redacts_rotated_cookie(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rotated_cookie = "c_user=999; xs=rotated_secret_value_xyz"
+    debug_logs: list[str] = []
+    partial_existed_in_fallback: list[bool] = []
+
+    class PartialThenFallbackYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self._out_dir = Path(opts["outtmpl"]).parent
+
+        def __enter__(self) -> "PartialThenFallbackYDL":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def process_ie_result(self, entry: dict[str, Any], download: bool = True) -> None:
+            (self._out_dir / "video.f137.mp4").write_bytes(b"x" * 500)
+            raise RuntimeError(f"HTTP 403 for cookie {rotated_cookie}")
+
+        def download(self, urls: list[str]) -> None:
+            partial_existed_in_fallback.append((self._out_dir / "video.f137.mp4").exists())
+            (self._out_dir / "video.mp4").write_bytes(b"ok")
+
+    monkeypatch.setattr("services.facebook_video.yt_dlp.YoutubeDL", PartialThenFallbackYDL)
+    monkeypatch.setattr("services.facebook_video.logger.debug", lambda msg: debug_logs.append(str(msg)))
+    monkeypatch.setattr(
+        "services.facebook_video.MediaInfoReader.read",
+        staticmethod(lambda path: MediaInfo(width=640, height=360, duration=8)),
+    )
+    res = FacebookVideoParseResult(
+        url="https://www.facebook.com/reel/789",
+        title="Fallback",
+        selected_cookie=rotated_cookie,
+        info_dict=direct_payload(),
+        extracted_at=time.monotonic(),
+        extracted_proxy=None,
+    )
+    dl = asyncio.run(res.download(tmp_path))
+    assert partial_existed_in_fallback == [False]
+    assert Path(dl.media.path).name == "video.mp4"
+    assert debug_logs and all("rotated_secret_value_xyz" not in m for m in debug_logs)
+
+
+def test_download_timeout_cleans_output_dir_after_late_worker_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("services.facebook_video.DOWNLOAD_TIMEOUT", 0.05)
+    worker_done = threading.Event()
+    output_dir = tmp_path / "late_cleanup"
+
+    def late_sync(
+        url: str,
+        *,
+        output_dir: Path,
+        cookie: Any,
+        proxy: str | None,
+        connections: int,
+        info_dict: dict[str, Any] | None,
+        cancel_event: threading.Event,
+        on_progress: Any,
+    ) -> None:
+        cancel_event.wait(timeout=2.0)
+        time.sleep(0.03)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "video.mp4.part").write_bytes(b"late")
+        worker_done.set()
+
+    monkeypatch.setattr("services.facebook_video._download_facebook_sync", late_sync)
+    res = FacebookVideoParseResult(url="https://www.facebook.com/reel/999", title="Timeout")
+
+    async def scenario() -> None:
+        with pytest.raises(DownloadError, match="超时"):
+            await res._do_download(output_dir=output_dir)
+        assert await asyncio.to_thread(worker_done.wait, 2.0)
+        await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())
+    assert not output_dir.exists()
 
 
 def test_download_login_failure_has_cookie_and_sanitized_tail(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -387,10 +593,21 @@ def test_download_login_failure_has_cookie_and_sanitized_tail(monkeypatch: pytes
         selected_cookie=COOKIE,
     )
 
-    async def fake_run(args: list[str], url: str, *, cookie: str | None, timeout: float) -> tuple[int, str, str]:
-        return 1, "", f"ERROR: Login required\nxs=secretvalue123\n{PROXY}"
+    class LoginFailYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self._logger = opts["logger"]
 
-    monkeypatch.setattr("services.facebook_video._run_ytdlp", fake_run)
+        def __enter__(self) -> "LoginFailYDL":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def download(self, urls: list[str]) -> None:
+            self._logger.error(f"ERROR: Login required\nxs=secretvalue123\n{PROXY}")
+            raise RuntimeError("login required")
+
+    monkeypatch.setattr("services.facebook_video.yt_dlp.YoutubeDL", LoginFailYDL)
     with pytest.raises(LoginRequiredError) as exc_info:
         asyncio.run(result.download(tmp_path))
     assert exc_info.value.cookie is not None
@@ -653,13 +870,13 @@ def test_netscape_cookie_file_loads_with_ytdlp_cookie_jar(tmp_path: Path, raw_co
     ],
 )
 def test_unusable_and_is_live_payloads_are_rejected(monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]) -> None:
-    patch_metadata(monkeypatch, 0, json.dumps(payload))
+    patch_metadata(monkeypatch, payload)
     with pytest.raises(UnsupportedError):
         asyncio.run(parse_facebook_video("https://www.facebook.com/watch/?v=1"))
 
 
 def test_was_live_vod_replay_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_metadata(monkeypatch, 0, json.dumps(direct_payload(live_status="was_live")))
+    patch_metadata(monkeypatch, direct_payload(live_status="was_live"))
     result = asyncio.run(parse_facebook_video("https://www.facebook.com/watch/?v=1"))
     assert result.platform is Platform.FACEBOOK
 
@@ -670,28 +887,10 @@ def test_int_value_handles_infinity_and_nan() -> None:
     assert _int_value(float("nan")) == 0
 
 
-def test_terminate_process_tree_uses_async_taskkill_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    called: list[tuple[Any, ...]] = []
-
-    class FakeKiller:
-        async def wait(self) -> int:
-            return 0
-
-        def kill(self) -> None:
-            pass
-
-    async def fake_exec(*args: Any, **kwargs: Any) -> FakeKiller:
-        called.append(args)
-        return FakeKiller()
-
-    proc = FakeProc()
-    proc.pid = 4321  # type: ignore[assignment]
-    monkeypatch.setattr("services.facebook_video.os.name", "nt")
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    asyncio.run(_terminate_process_tree(proc))
-    assert called == [("taskkill", "/F", "/T", "/PID", "4321")]
-    assert proc.killed is True
-    assert proc.waited is True
+def test_build_ydl_opts_sets_empty_proxy_to_ignore_ambient_env() -> None:
+    opts = _build_ydl_opts(cookie_file=None, proxy=None, log_capture=_YdlLogCapture())
+    assert opts["proxy"] == ""
+    assert opts["socket_timeout"] == SOCKET_TIMEOUT
 
 
 def test_pipeline_forwards_downloader_proxy_and_prefers_result_platform(
@@ -699,14 +898,22 @@ def test_pipeline_forwards_downloader_proxy_and_prefers_result_platform(
 ) -> None:
     health = CookieHealth()
     result = FacebookVideoParseResult(url="https://www.facebook.com/reel/123", title="T", selected_cookie=COOKIE)
-    captured_args: list[str] = []
+    captured: dict[str, Any] = {}
     proxy_pids: list[str] = []
 
-    async def fake_run(args: list[str], url: str, *, cookie: str | None, timeout: float) -> tuple[int, str, str]:
-        captured_args.extend(args)
-        template = args[args.index("-o") + 1]
-        Path(template.replace("%(ext)s", "mp4")).write_bytes(b"video")
-        return 0, "", ""
+    async def fake_download(
+        url: str,
+        *,
+        output_dir: Path,
+        cookie: Any,
+        proxy: str | None,
+        connections: int,
+        info_dict: dict[str, Any] | None,
+        timeout: float,
+        on_progress: Any = None,
+    ) -> None:
+        captured.update(url=url, proxy=proxy, connections=connections, info_dict=info_dict)
+        (output_dir / "video.mp4").write_bytes(b"video")
 
     class FakeParseService:
         async def parse(self, url: str) -> FacebookVideoParseResult:
@@ -720,7 +927,7 @@ def test_pipeline_forwards_downloader_proxy_and_prefers_result_platform(
             proxy_pids.append(platform_id)
             return PROXY
 
-    monkeypatch.setattr("services.facebook_video._run_ytdlp", fake_run)
+    monkeypatch.setattr("services.facebook_video._download_facebook_video", fake_download)
     monkeypatch.setattr(
         "services.facebook_video.MediaInfoReader.read",
         staticmethod(lambda path: MediaInfo(width=640, height=360, duration=10)),
@@ -742,7 +949,8 @@ def test_pipeline_forwards_downloader_proxy_and_prefers_result_platform(
         out = asyncio.run(pipeline.run())
         assert out is not None
     assert proxy_pids == ["facebook"]
-    assert "--proxy" in captured_args and captured_args[captured_args.index("--proxy") + 1] == PROXY
+    assert captured["proxy"] == PROXY
+    assert captured["connections"] == 8
 
 
 def test_pipeline_retries_transient_content_unavailable_error(monkeypatch: pytest.MonkeyPatch) -> None:

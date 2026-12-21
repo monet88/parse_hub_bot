@@ -13,6 +13,7 @@ from parsehub.types import (
 
 from core import pl_cfg
 from log import logger
+from utils.parsehub_speed import configure_parsehub_speed
 from utils.redaction import redact_error, redact_secrets
 
 from .cookie_health import cookie_health
@@ -118,6 +119,7 @@ class ParseService:
 
     def __new__(cls) -> Self:
         if cls._instance is None:
+            configure_parsehub_speed()
             instance = super().__new__(cls)
             instance.parser = ParseHub()
             cls._instance = instance

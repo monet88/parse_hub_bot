@@ -1,11 +1,13 @@
 import asyncio
 import shutil
 import sys
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from functools import partial
-from typing import Any
+from typing import Any, BinaryIO, overload
 
 import pillow_heif
-from pyrogram import Client
+from pyrogram import Client, raw, types
 from pyrogram.errors import RPCError
 from pyrogram.types import BotCommand, BotCommandScopeChat
 
@@ -18,6 +20,7 @@ from plugins.admin.alert import send_cookie_alert
 from plugins.helpers import ADMIN_COMMANDS, COMMANDS
 from services import CookieSyncEndpoint, ShortcutEndpoint, cookie_health, cookie_sync_service, parse_cache
 from services.shortcut_jobs import SPOOL_DIR_NAME
+from utils.fast_upload import MediaUploadPool, PathType, fast_save_file, fast_send_media_group
 from utils.helpers import cancel_tracked_tasks
 from utils.redaction import redact_error
 
@@ -36,6 +39,7 @@ class Bot(Client):
         self.cookie_sync_endpoint: CookieSyncEndpoint | None = None
         self.shortcut_endpoint: ShortcutEndpoint | None = None
         self._cleanup_downloads_on_stop = True
+        self._upload_pool = MediaUploadPool(self)
 
         super().__init__(
             self.cfg.bot_session_name,
@@ -45,6 +49,93 @@ class Bot(Client):
             plugins={"root": "plugins"},
             proxy=self.cfg.bot_proxy,
             workdir=self.cfg.sessions_path,
+            max_concurrent_transmissions=4,
+        )
+
+    @overload
+    async def save_file(
+        self,
+        path: None,
+        file_id: int | None = None,
+        file_part: int = 0,
+        progress: Callable[..., Any] | None = None,
+        progress_args: tuple[Any, ...] = (),
+    ) -> None: ...
+
+    @overload
+    async def save_file(
+        self,
+        path: PathType | BinaryIO,
+        file_id: int,
+        file_part: int = 0,
+        progress: Callable[..., Any] | None = None,
+        progress_args: tuple[Any, ...] = (),
+    ) -> None: ...
+
+    @overload
+    async def save_file(
+        self,
+        path: PathType | BinaryIO,
+        file_id: None = None,
+        file_part: int = 0,
+        progress: Callable[..., Any] | None = None,
+        progress_args: tuple[Any, ...] = (),
+    ) -> raw.types.InputFile | raw.types.InputFileBig: ...
+
+    async def save_file(
+        self,
+        path: PathType | BinaryIO | None,
+        file_id: int | None = None,
+        file_part: int = 0,
+        progress: Callable[..., Any] | None = None,
+        progress_args: tuple[Any, ...] = (),
+    ) -> raw.types.InputFile | raw.types.InputFileBig | None:
+        return await fast_save_file(
+            self,
+            self._upload_pool,
+            path,
+            file_id=file_id,
+            file_part=file_part,
+            progress=progress,
+            progress_args=progress_args,
+        )
+
+    async def send_media_group(
+        self,
+        chat_id: int | str,
+        media: list[
+            types.InputMediaPhoto
+            | types.InputMediaVideo
+            | types.InputMediaAudio
+            | types.InputMediaDocument
+        ],
+        disable_notification: bool | None = None,
+        message_thread_id: int | None = None,
+        direct_messages_topic_id: int | None = None,
+        effect_id: int | None = None,
+        reply_parameters: types.ReplyParameters | None = None,
+        schedule_date: datetime | timedelta | None = None,
+        protect_content: bool | None = None,
+        show_caption_above_media: bool | None = None,
+        business_connection_id: str | None = None,
+        allow_paid_broadcast: bool | None = None,
+        paid_message_star_count: int | None = None,
+    ) -> list[types.Message]:
+        return await fast_send_media_group(
+            self,
+            chat_id=chat_id,
+            media=media,
+            disable_notification=disable_notification,
+            message_thread_id=message_thread_id,
+            direct_messages_topic_id=direct_messages_topic_id,
+            effect_id=effect_id,
+            reply_parameters=reply_parameters,
+            schedule_date=schedule_date,
+            protect_content=protect_content,
+            show_caption_above_media=show_caption_above_media,
+            business_connection_id=business_connection_id,
+            allow_paid_broadcast=allow_paid_broadcast,
+            paid_message_star_count=paid_message_star_count,
         )
 
     async def start(self, *args: Any, **kwargs: Any) -> "Bot":
@@ -87,6 +178,13 @@ class Bot(Client):
                 except BaseException as exc:
                     if first_error is None:
                         first_error = exc
+        upload_pool = getattr(self, "_upload_pool", None)
+        if upload_pool is not None:
+            try:
+                await upload_pool.close()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
         try:
             await super().stop(*args, **kwargs)
         except BaseException as exc:

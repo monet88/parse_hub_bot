@@ -1,16 +1,15 @@
 import asyncio
-import json
 import os
 import re
 import shutil
-import signal
-import subprocess
-import sys
 import tempfile
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
+import yt_dlp
 from parsehub import DownloadResult, Platform
 from parsehub.errors import (
     ContentUnavailableError,
@@ -23,8 +22,21 @@ from parsehub.types import VideoFile, VideoParseResult, VideoRef
 from parsehub.utils.helpers import SecretCookie
 from parsehub.utils.media_info import MediaInfoReader
 from pydantic import SecretStr
+from yt_dlp.utils import DownloadError as YtDlpDownloadError
 
 from log import logger
+from utils.parsehub_speed import (
+    YdlCancelled as _YdlCancelled,
+)
+from utils.parsehub_speed import (
+    YdlLogCapture as _YdlLogCapture,
+)
+from utils.parsehub_speed import (
+    make_ytdlp_progress_bridge,
+    prepare_info_for_download,
+    remove_new_files,
+    snapshot_dir_names,
+)
 from utils.redaction import redact_error, redact_secrets
 
 from .facebook_url import is_facebook_url
@@ -33,6 +45,9 @@ logger = logger.bind(name="FacebookVideo")
 
 METADATA_TIMEOUT = 60.0
 DOWNLOAD_TIMEOUT = 60 * 30
+SOCKET_TIMEOUT = 20.0
+INFO_REUSE_TTL = 60.0
+DEFAULT_FRAGMENT_CONNECTIONS = 6
 
 _LIVE_STATUSES = {"is_live", "is_upcoming"}
 _PHOTO_EXTS = {"jpg", "jpeg", "png", "webp", "gif", "heic", "bmp", "avif"}
@@ -122,8 +137,8 @@ def _normalized_cookie_pairs(cookie: CookieInput) -> dict[str, str]:
         cookie = cookie.get_value()
     try:
         normalized = SecretCookie.normalize_cookie(cookie) or {}
-    except Exception as e:
-        raise ParseError("Cookie 格式无效") from e
+    except Exception:
+        raise ParseError("Cookie 格式无效") from None
     pairs: dict[str, str] = {}
     for name, secret in normalized.items():
         key = _sanitize_cookie_field(str(name))
@@ -155,63 +170,7 @@ def _write_cookie_file(directory: Path, pairs: dict[str, str]) -> Path:
     return path
 
 
-async def _terminate_process_tree(proc: Any, *, group_only: bool = False) -> None:
-    pid = getattr(proc, "pid", None)
-    if os.name == "nt":
-        if pid:
-            try:
-                killer = await asyncio.create_subprocess_exec(
-                    "taskkill",
-                    "/F",
-                    "/T",
-                    "/PID",
-                    str(pid),
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                try:
-                    await asyncio.wait_for(killer.wait(), timeout=10)
-                except TimeoutError:
-                    killer.kill()
-                    await killer.wait()
-            except Exception:
-                pass
-        if not group_only:
-            try:
-                proc.kill()
-            except (ProcessLookupError, OSError):
-                pass
-    else:
-        if pid:
-            try:
-                # start_new_session makes the yt-dlp pid the process-group id;
-                # killing the group also reaches children after the leader exits.
-                killpg = getattr(os, "killpg", None)
-                sigkill = getattr(signal, "SIGKILL", None)
-                if killpg is not None and sigkill is not None:
-                    killpg(pid, sigkill)
-                elif not group_only:
-                    proc.kill()
-            except (ProcessLookupError, PermissionError, OSError):
-                if not group_only:
-                    try:
-                        proc.kill()
-                    except (ProcessLookupError, OSError):
-                        pass
-        elif not group_only:
-            try:
-                proc.kill()
-            except (ProcessLookupError, OSError):
-                pass
-    if not group_only:
-        try:
-            await proc.wait()
-        except Exception:
-            pass
-
-
-async def _cleanup_tmpdir(path: Path) -> None:
+def _cleanup_tmpdir_sync(path: Path) -> None:
     for attempt in range(5):
         try:
             shutil.rmtree(path)
@@ -219,7 +178,7 @@ async def _cleanup_tmpdir(path: Path) -> None:
         except FileNotFoundError:
             return
         except OSError:
-            await asyncio.sleep(0.1 * (attempt + 1))
+            time.sleep(0.05 * (attempt + 1))
     try:
         (path / "cookies.txt").unlink(missing_ok=True)
     except OSError as e:
@@ -232,82 +191,201 @@ async def _cleanup_tmpdir(path: Path) -> None:
         logger.warning(f"临时 cookie 目录清理失败: {redact_error(e)}")
 
 
-def _decode(data: bytes | str | None) -> str:
-    if isinstance(data, bytes):
-        return data.decode("utf-8", errors="replace")
-    return data or ""
+def _build_ydl_opts(
+    *,
+    cookie_file: Path | None,
+    proxy: str | None,
+    log_capture: _YdlLogCapture,
+    output_dir: Path | None = None,
+    connections: int = DEFAULT_FRAGMENT_CONNECTIONS,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    # proxy="" explicitly disables ambient HTTP_PROXY/HTTPS_PROXY in yt-dlp handlers.
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "ignoreerrors": False,
+        "proxy": proxy or "",
+        "socket_timeout": SOCKET_TIMEOUT,
+        "logger": log_capture,
+    }
+    if cookie_file is not None:
+        opts["cookiefile"] = str(cookie_file)
+    if output_dir is not None:
+        def hook(data: dict[str, Any]) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _YdlCancelled("cancelled")
+            if on_progress is not None:
+                on_progress(data)
+
+        opts.update(
+            {
+                "noplaylist": True,
+                "format_sort": ["res", "vcodec:h264"],
+                "merge_output_format": "mp4",
+                "concurrent_fragment_downloads": max(1, connections),
+                "postprocessor_args": {"merger+ffmpeg": ["-movflags", "+faststart"]},
+                "outtmpl": str(output_dir / "video.%(ext)s"),
+                "progress_hooks": [hook],
+            }
+        )
+    return opts
 
 
-_SUBPROCESS_ENV_KEYS = (
-    "PATH",
-    "HOME",
-    "USERPROFILE",
-    "SYSTEMROOT",
-    "WINDIR",
-    "COMSPEC",
-    "PATHEXT",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-    "DENO_INSTALL",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "REQUESTS_CA_BUNDLE",
-    "LANG",
-    "LC_ALL",
-)
-
-
-def _subprocess_env() -> dict[str, str]:
-    # Strip bot credentials and ambient proxy env so yt-dlp/deno only see runtime paths.
-    env = {k: v for k in _SUBPROCESS_ENV_KEYS if (v := os.environ.get(k)) is not None}
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    return env
-
-
-async def _run_ytdlp(args: list[str], url: str, *, cookie: CookieInput, timeout: float) -> tuple[int, str, str]:
+def _extract_facebook_info_sync(
+    url: str,
+    *,
+    cookie: CookieInput,
+    proxy: str | None,
+    cancel_event: threading.Event,
+) -> dict[str, Any]:
     tmpdir = Path(tempfile.mkdtemp(prefix="ph-fb-"))
-    proc: Any = None
-    terminated = False
+    log_capture = _YdlLogCapture()
     try:
         pairs = _normalized_cookie_pairs(cookie)
-        cmd = [sys.executable, "-m", "yt_dlp", "--ignore-config"]
-        if pairs:
-            cookie_file = _write_cookie_file(tmpdir, pairs)
-            cmd += ["--cookies", str(cookie_file)]
-        cmd += [*args, "--", url]
-
-        kwargs: dict[str, Any] = {
-            "stdout": asyncio.subprocess.PIPE,
-            "stderr": asyncio.subprocess.PIPE,
-            "stdin": asyncio.subprocess.DEVNULL,
-            "env": _subprocess_env(),
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        else:
-            kwargs["start_new_session"] = True
-
-        proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except TimeoutError:
-            terminated = True
-            await _terminate_process_tree(proc)
-            raise TimeoutError("yt-dlp 超时") from None
-        except BaseException:
-            terminated = True
-            await _terminate_process_tree(proc)
-            raise
-        return proc.returncode or 0, _decode(stdout), _decode(stderr)
+        cookie_file = _write_cookie_file(tmpdir, pairs) if pairs else None
+        opts = _build_ydl_opts(cookie_file=cookie_file, proxy=proxy, log_capture=log_capture)
+        if cancel_event.is_set():
+            raise _YdlCancelled("cancelled")
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if not isinstance(info, dict):
+                raise RuntimeError("解析 yt-dlp JSON 失败")
+            return cast(dict[str, Any], ydl.sanitize_info(info))
+    except _YdlCancelled:
+        raise
+    except (YtDlpDownloadError, Exception) as exc:
+        detail = log_capture.tail() or str(exc)
+        raise _metadata_failure("", detail, cookie=_cookie_text(cookie)) from exc
     finally:
-        if proc is not None and not terminated:
-            if proc.returncode is None:
-                await _terminate_process_tree(proc)
-            elif os.name != "nt" and getattr(proc, "pid", None):
-                await _terminate_process_tree(proc, group_only=True)
-        await _cleanup_tmpdir(tmpdir)
+        _cleanup_tmpdir_sync(tmpdir)
+
+
+def _download_facebook_sync(
+    url: str,
+    *,
+    output_dir: Path,
+    cookie: CookieInput,
+    proxy: str | None,
+    connections: int,
+    info_dict: dict[str, Any] | None,
+    cancel_event: threading.Event,
+    on_progress: Callable[[dict[str, Any]], None] | None,
+) -> None:
+    tmpdir = Path(tempfile.mkdtemp(prefix="ph-fb-"))
+    log_capture = _YdlLogCapture()
+    cookie_text = _cookie_text(cookie)
+    existing_names = snapshot_dir_names(output_dir)
+    try:
+        pairs = _normalized_cookie_pairs(cookie)
+        cookie_file = _write_cookie_file(tmpdir, pairs) if pairs else None
+        opts = _build_ydl_opts(
+            cookie_file=cookie_file,
+            proxy=proxy,
+            log_capture=log_capture,
+            output_dir=output_dir,
+            connections=connections,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
+        if cancel_event.is_set():
+            raise _YdlCancelled("cancelled")
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            if info_dict is not None:
+                try:
+                    prepared = prepare_info_for_download(info_dict)
+                    ydl.process_ie_result(prepared, download=True)
+                    return
+                except _YdlCancelled:
+                    raise
+                except Exception as exc:
+                    detail = log_capture.tail() or str(exc)
+                    if _is_login_failure(detail):
+                        raise _download_failure("", detail, cookie=cookie_text) from exc
+                    logger.debug(
+                        f"Facebook 复用解析元数据下载失败, 回退重新提取: "
+                        f"{redact_error(exc, [cookie_text] if cookie_text else ())}"
+                    )
+                    remove_new_files(output_dir, existing_names)
+                    log_capture.lines.clear()
+                    if cancel_event.is_set():
+                        raise _YdlCancelled("cancelled") from None
+            ydl.download([url])
+    except (_YdlCancelled, LoginRequiredError, UnsupportedError, ContentUnavailableError, DownloadError):
+        raise
+    except (YtDlpDownloadError, Exception) as exc:
+        detail = log_capture.tail() or str(exc)
+        raise _download_failure("", detail, cookie=cookie_text) from exc
+    finally:
+        _cleanup_tmpdir_sync(tmpdir)
+
+
+async def _extract_facebook_info(
+    url: str,
+    *,
+    cookie: CookieInput,
+    proxy: str | None,
+    timeout: float,
+) -> dict[str, Any]:
+    cancel_event = threading.Event()
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                _extract_facebook_info_sync,
+                url,
+                cookie=cookie,
+                proxy=proxy,
+                cancel_event=cancel_event,
+            ),
+            timeout=timeout,
+        )
+    except BaseException:
+        cancel_event.set()
+        raise
+
+
+async def _download_facebook_video(
+    url: str,
+    *,
+    output_dir: Path,
+    cookie: CookieInput,
+    proxy: str | None,
+    connections: int,
+    info_dict: dict[str, Any] | None,
+    timeout: float,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+) -> None:
+    cancel_event = threading.Event()
+    thread_task = asyncio.create_task(
+        asyncio.to_thread(
+            _download_facebook_sync,
+            url,
+            output_dir=output_dir,
+            cookie=cookie,
+            proxy=proxy,
+            connections=connections,
+            info_dict=info_dict,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
+    )
+    try:
+        await asyncio.wait_for(asyncio.shield(thread_task), timeout=timeout)
+    except BaseException:
+        cancel_event.set()
+
+        def _cleanup_after_thread(task: asyncio.Task[None]) -> None:
+            if not task.cancelled():
+                task.exception()
+            shutil.rmtree(output_dir, ignore_errors=True)
+
+        if thread_task.done():
+            _cleanup_after_thread(thread_task)
+        else:
+            thread_task.add_done_callback(_cleanup_after_thread)
+        raise
 
 
 def _is_live_item(item: dict[str, Any]) -> bool:
@@ -398,6 +476,9 @@ class FacebookVideoParseResult(VideoParseResult):
         download_url: str | None = None,
         direct_url: str | None = None,
         selected_cookie: str | SecretStr | None = None,
+        info_dict: dict[str, Any] | None = None,
+        extracted_at: float | None = None,
+        extracted_proxy: str | None = None,
     ) -> None:
         video = VideoRef(
             url=download_url or url,
@@ -411,6 +492,9 @@ class FacebookVideoParseResult(VideoParseResult):
         self.raw_url = url
         self.download_url = download_url or url
         self.direct_url = direct_url
+        self._info_dict: dict[str, Any] | None = info_dict
+        self._extracted_at: float | None = extracted_at
+        self._extracted_proxy: str | None = extracted_proxy
         if isinstance(selected_cookie, SecretStr):
             self.selected_cookie: SecretStr | None = selected_cookie
         elif selected_cookie:
@@ -418,43 +502,69 @@ class FacebookVideoParseResult(VideoParseResult):
         else:
             self.selected_cookie = None
 
+    def _fresh_info_for_download(self, proxy: str | None) -> dict[str, Any] | None:
+        if self._info_dict is None or self._extracted_at is None:
+            return None
+        if proxy != self._extracted_proxy:
+            return None
+        if (time.monotonic() - self._extracted_at) > INFO_REUSE_TTL:
+            return None
+        return self._info_dict
+
     async def _do_download(
         self,
         *,
         output_dir: Path,
         callback: Callable[..., Any] | None = None,
-        callback_args: tuple = (),
-        callback_kwargs: dict | None = None,
+        callback_args: tuple[Any, ...] = (),
+        callback_kwargs: dict[str, Any] | None = None,
         proxy: str | None = None,
-        headers: dict | None = None,
-        connections: int = 4,
+        headers: dict[str, Any] | None = None,
+        connections: int = DEFAULT_FRAGMENT_CONNECTIONS,
         concurrency: int = 4,
     ) -> DownloadResult:
         cookie_value = self.selected_cookie.get_secret_value() if self.selected_cookie else None
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
-        args = [
-            "--no-warnings",
-            "--no-progress",
-            "-S",
-            "vcodec:h264",
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            str(output_dir / "video.%(ext)s"),
-        ]
-        if proxy:
-            args += ["--proxy", proxy]
         url = self.download_url or self.raw_url
+        fresh_info = self._fresh_info_for_download(proxy)
+        loop = asyncio.get_running_loop()
+        stop_progress = threading.Event()
+        on_progress, pending_cb = make_ytdlp_progress_bridge(
+            loop=loop,
+            cancel_event=stop_progress,
+            callback=callback,
+            callback_args=callback_args,
+            callback_kwargs=callback_kwargs,
+        )
+
+        aborted = False
         try:
             try:
-                returncode, stdout, stderr = await _run_ytdlp(
-                    args, url, cookie=cookie_value, timeout=DOWNLOAD_TIMEOUT
+                await _download_facebook_video(
+                    url,
+                    output_dir=output_dir,
+                    cookie=cookie_value,
+                    proxy=proxy,
+                    connections=max(1, connections),
+                    info_dict=fresh_info,
+                    timeout=DOWNLOAD_TIMEOUT,
+                    on_progress=on_progress,
                 )
             except TimeoutError as e:
+                aborted = True
                 raise DownloadError("Facebook 视频下载超时") from e
-            if returncode != 0:
-                raise _download_failure(stdout, stderr, cookie=cookie_value)
+            except BaseException:
+                aborted = True
+                raise
+            finally:
+                stop_progress.set()
+                if aborted:
+                    for task in list(pending_cb):
+                        if not task.done() and task.cancelling() == 0:
+                            task.cancel()
+                if pending_cb:
+                    await asyncio.gather(*list(pending_cb), return_exceptions=True)
 
             path = _find_downloaded_file(output_dir)
             if path is None:
@@ -555,22 +665,12 @@ async def parse_facebook_video(
     cookie: CookieInput = None,
     proxy: str | None = None,
 ) -> FacebookVideoParseResult:
-    """Extract Facebook video/Reel metadata through a dedicated yt-dlp subprocess."""
+    """Extract Facebook video/Reel metadata through in-process yt-dlp."""
     cookie_text = _cookie_text(cookie)
-    args = ["--no-warnings", "--no-progress", "--skip-download", "--dump-single-json"]
-    if proxy:
-        args += ["--proxy", proxy]
     try:
-        returncode, stdout, stderr = await _run_ytdlp(args, url, cookie=cookie_text, timeout=METADATA_TIMEOUT)
+        data = await _extract_facebook_info(url, cookie=cookie_text, proxy=proxy, timeout=METADATA_TIMEOUT)
     except TimeoutError as e:
         raise ParseError("解析 Facebook 视频信息超时") from e
-    if returncode != 0:
-        raise _metadata_failure(stdout, stderr, cookie=cookie_text)
-    try:
-        data = json.loads(stdout)
-    except Exception as e:
-        detail = _sanitized_detail(stderr or stdout, cookie_text)
-        raise ParseError(f"解析 yt-dlp JSON 失败: {detail}") from e
     if not isinstance(data, dict):
         raise ParseError("解析 yt-dlp JSON 失败")
 
@@ -589,4 +689,7 @@ async def parse_facebook_video(
         download_url=download_url,
         direct_url=_direct_video_url(entry) or _direct_video_url(data),
         selected_cookie=cookie_text,
+        info_dict=entry,
+        extracted_at=time.monotonic(),
+        extracted_proxy=proxy,
     )

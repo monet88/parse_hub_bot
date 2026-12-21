@@ -1,5 +1,6 @@
 import asyncio
 import shutil
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +41,9 @@ class PipelineResult:
     parse_result: AnyParseResult
     processed_list: list[ProcessedMedia] = field(default_factory=list)
     output_dir: Path | None = None
+    parse_s: float = 0.0
+    download_s: float = 0.0
+    process_s: float = 0.0
 
     def cleanup(self) -> None:
         if bs.debug_skip_cleanup:
@@ -52,19 +56,44 @@ class PipelineResult:
 
 
 class PipelineProgressCallback:
-    """统一的下载进度回调，依赖 StatusReporter"""
+    """统一的下载进度回调，异步合并发送，避免阻塞下载循环"""
 
     def __init__(self, reporter: StatusReporter, _t: PreLocaleSelector):
         self._reporter = reporter
         self._last_text: str | None = None
+        self._pending_text: str | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._closed = False
         self._t = _t
 
     async def __call__(self, current: int, total: int, unit: ProgressUnit, *args: Any, **kwargs: Any) -> None:
+        if self._closed:
+            return
         text = fmt_progress(current, total, unit, self._t)
         if not text or text == self._last_text:
             return
         self._last_text = text
-        await self._reporter.report(text)
+        self._pending_text = text
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._drain())
+
+    async def _drain(self) -> None:
+        while not self._closed and self._pending_text is not None:
+            text = self._pending_text
+            self._pending_text = None
+            try:
+                await self._reporter.report(text)
+            except Exception as exc:
+                logger.debug(f"进度汇报忽略异常: {redact_error(exc)}")
+
+    async def close(self) -> None:
+        self._closed = True
+        self._pending_text = None
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 class ParsePipeline:
@@ -111,6 +140,7 @@ class ParsePipeline:
         self._inflight_key = inflight_key
         self._t = t
         self._result: PipelineResult | None = None
+        self._output_dir: Path | None = None
         self._owns_inflight = False
 
     def __enter__(self) -> "ParsePipeline":
@@ -143,6 +173,11 @@ class ParsePipeline:
         """清理流水线输出资源"""
         if self._result is not None:
             self._result.cleanup()
+        if self._output_dir is not None:
+            if not bs.debug_skip_cleanup:
+                logger.debug("清理资源")
+                shutil.rmtree(self._output_dir, ignore_errors=True)
+            self._output_dir = None
 
     async def run(self) -> PipelineResult | None:
         """执行流水线，返回 PipelineResult 或 None（失败时已通知）"""
@@ -167,10 +202,12 @@ class ParsePipeline:
             self._result = result
             if result is None:
                 logger.debug("流水线失败, 立即释放等待者")
+                self.cleanup()
                 self.finish()
             return result
         except BaseException:
             logger.debug("流水线异常, 立即释放等待者")
+            self.cleanup()
             self.finish()
             raise
 
@@ -179,6 +216,7 @@ class ParsePipeline:
         logger.debug(f"流水线启动: url={self._url}, has_cached_result={self._parse_result is not None}")
         ps = ParseService()
         # ── 1. 解析 ──
+        t_parse = time.perf_counter()
         if self._parse_result:
             logger.debug("使用缓存的解析结果")
             parse_result = self._parse_result
@@ -187,16 +225,17 @@ class ParsePipeline:
             parse_result = await self._step(self._t("解析"), lambda: ps.parse(self._url))
             if parse_result is None:
                 return None
+        parse_s = time.perf_counter() - t_parse
 
         if self._richtext_skip_download and parse_result.type == PostType.RICHTEXT:
             logger.debug("富文本跳过下载")
-            return PipelineResult(parse_result=parse_result)
+            return PipelineResult(parse_result=parse_result, parse_s=parse_s)
 
         if self._skip_download_threshold and len(to_list(parse_result.media)) > self._skip_download_threshold:
             logger.debug(
                 f"媒体数量({len(to_list(parse_result.media))})大于设定值({self._skip_download_threshold}), 跳过下载"
             )
-            return PipelineResult(parse_result=parse_result)
+            return PipelineResult(parse_result=parse_result, parse_s=parse_s)
 
         gif_count = len([i for i in to_list(parse_result.media) if isinstance(i, AniRef)])
         if (
@@ -205,19 +244,28 @@ class ParsePipeline:
             and gif_count == len(to_list(parse_result.media))
         ):
             logger.debug(f"GIF ({gif_count})大于设定值({self._gif_only_skip_download_count_threshold}), 跳过下载")
-            return PipelineResult(parse_result=parse_result)
+            return PipelineResult(parse_result=parse_result, parse_s=parse_s)
 
         # ── 2. 下载 ──
         await self._reporter.report(self._t("下 载 中..."))
         p = parse_result.platform or ps.get_platform(self._url)
-        progress_cb = PipelineProgressCallback(self._reporter, _t=self._t)
 
         async def fn() -> DownloadResult:
             proxy = pl_cfg.roll_downloader_proxy(p.id)
             logger.debug(redact_secrets(f"使用配置: proxy={proxy}"))
-            return await parse_result.download(
-                bs.download_dir, callback=progress_cb, callback_args=(), proxy=proxy, save_metadata=self._save_metadata
-            )
+            progress_cb = PipelineProgressCallback(self._reporter, _t=self._t)
+            try:
+                return await parse_result.download(
+                    bs.download_dir,
+                    callback=progress_cb,
+                    callback_args=(),
+                    proxy=proxy,
+                    save_metadata=self._save_metadata,
+                    connections=8,
+                    concurrency=6,
+                )
+            finally:
+                await progress_cb.close()
 
         is_facebook = parse_result.platform == Platform.FACEBOOK
         selected_cookie: str | None = None
@@ -236,6 +284,7 @@ class ParsePipeline:
                     update_last_failed_url=isinstance(error, LoginRequiredError),
                 )
 
+        t_download = time.perf_counter()
         download_result = await self._step(
             self._t("下载"),
             lambda: fn(),
@@ -244,34 +293,48 @@ class ParsePipeline:
             stop_on=(lambda e: isinstance(e, LoginRequiredError)) if is_facebook else None,
             on_failure=record_download_failure if (is_facebook and selected_cookie) else None,
         )
+        download_s = time.perf_counter() - t_download
         if download_result is None:
             return None
+        self._output_dir = download_result.output_dir
         if is_facebook and selected_cookie:
             cookie_health.record_success(selected_cookie, platform_id="facebook")
         logger.debug(f"下载完成: output_dir={download_result.output_dir}")
 
         # ── 3. 媒体处理 ──
         await self._reporter.report(self._t("处 理 中..."))
+        t_process = time.perf_counter()
         if self._skip_media_processing:
             logger.debug(f"流水线完成: download_result={download_result}")
             processed_list = [ProcessedMedia(i, [Path(i.path)]) for i in to_list(download_result.media)]
+            self._output_dir = None
             return PipelineResult(
-                parse_result=parse_result, processed_list=processed_list, output_dir=download_result.output_dir
+                parse_result=parse_result,
+                processed_list=processed_list,
+                output_dir=download_result.output_dir,
+                parse_s=parse_s,
+                download_s=download_s,
+                process_s=0.0,
             )
         maybe_processed_list = await self._step(
             self._t("媒体处理"),
             lambda: process_media_files(download_result),
-            cleanup=lambda: shutil.rmtree(download_result.output_dir, ignore_errors=True),
+            cleanup=self.cleanup,
         )
+        process_s = time.perf_counter() - t_process
         if maybe_processed_list is None:
             return None
         processed_list = maybe_processed_list
 
         logger.debug(f"流水线完成: processed_count={len(processed_list)}")
+        self._output_dir = None
         return PipelineResult(
             parse_result=parse_result,
             processed_list=processed_list,
             output_dir=download_result.output_dir,
+            parse_s=parse_s,
+            download_s=download_s,
+            process_s=process_s,
         )
 
     async def _step[T](
@@ -298,14 +361,20 @@ class ParsePipeline:
         max_attempts = retries + 1
         for attempt in range(1, max_attempts + 1):
             logger.debug(f"执行步骤: [{stage}] attempt={attempt}/{max_attempts}")
+            cm: asyncio.Timeout | None = None
             try:
                 coro = action()
                 if timeout is not None:
-                    return await asyncio.wait_for(coro, timeout=timeout)
+                    async with asyncio.timeout(timeout) as cm:
+                        return await coro
                 return await coro
             except TimeoutError as e:
-                error = TimeoutError(f"[{stage}] 超时 (>{timeout}s)") if timeout is not None else e
+                is_stage_timeout = cm is not None and cm.expired()
+                error = TimeoutError(f"[{stage}] 超时 (>{timeout}s)") if is_stage_timeout else e
                 logger.error(redact_error(error))
+                if not is_stage_timeout and stop_on is not None and stop_on(e):
+                    await fail(e)
+                    return None
                 if attempt < max_attempts:
                     logger.warning(f"[{stage}] 将在 {retry_delay}s 后重试 ({attempt}/{retries})")
                     await asyncio.sleep(retry_delay)

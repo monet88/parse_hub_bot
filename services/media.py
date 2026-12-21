@@ -5,7 +5,7 @@ from pathlib import Path
 
 import httpx
 from easy_ai18n import PreLocaleSelector
-from parsehub.types import AnyMediaFile, DownloadResult, ProgressUnit
+from parsehub.types import AniFile, AnyMediaFile, DownloadResult, ProgressUnit, VideoFile
 from parsehub.utils.media_info import MediaInfoReader
 from PIL import Image
 
@@ -48,11 +48,16 @@ async def fetch_thumb(url: str, out_path: str | Path) -> str | None:
 
 
 def resolve_media_info(processed: ProcessedMedia, file_path: str) -> tuple[int, int, int]:
-    """获取媒体的宽、高、时长。若经过转码则从文件读取，否则使用源信息。"""
-    if processed.output_paths:
+    """获取媒体的宽、高、时长。仅当文件经过转换/切分或源元数据缺失时才重新 probe。"""
+    src_w = getattr(processed.source, "width", 0) or 0
+    src_h = getattr(processed.source, "height", 0) or 0
+    src_dur = getattr(processed.source, "duration", 0) or 0
+    changed = Path(file_path) != Path(processed.source.path)
+    needs_duration = isinstance(processed.source, (VideoFile, AniFile)) and src_dur <= 0
+    if changed or src_w <= 0 or src_h <= 0 or needs_duration:
         info = MediaInfoReader.read(file_path)
-        return info.width, info.height, info.duration
-    return processed.source.width, processed.source.height, getattr(processed.source, "duration", 0)
+        return info.width or src_w, info.height or src_h, info.duration or src_dur
+    return src_w, src_h, src_dur
 
 
 def progress(current: int, total: int, unit: ProgressUnit, _t: PreLocaleSelector) -> str | None:
@@ -76,12 +81,31 @@ async def process_media_files(download_result: DownloadResult) -> list[Processed
     processor = MediaProcessingUnit(processed_dir, segment_height=1920, logger=logger.bind(name="MediaProcessor").debug)
     media_files = to_list(download_result.media)
     logger.debug(f"开始媒体处理: 文件数={len(media_files)}, output_dir={processed_dir}")
-    processed_list: list[ProcessedMedia] = []
-    for media_file in media_files:
-        # 对于实况图片只处理图片, 不处理视频
-        logger.debug(f"处理文件: {media_file.path}")
-        result = await processor.process(media_file.path)
-        logger.debug(f"处理结果: output_paths={result.output_paths}")
-        processed_list.append(ProcessedMedia(media_file, result.output_paths, result.temp_dir))
+    if len(media_files) <= 1:
+        processed_list: list[ProcessedMedia] = []
+        for media_file in media_files:
+            logger.debug(f"处理文件: {media_file.path}")
+            result = await processor.process(media_file.path)
+            logger.debug(f"处理结果: output_paths={result.output_paths}")
+            processed_list.append(ProcessedMedia(media_file, result.output_paths, result.temp_dir))
+    else:
+        sem = asyncio.Semaphore(4)
+
+        async def _one(media_file: AnyMediaFile) -> ProcessedMedia:
+            async with sem:
+                logger.debug(f"处理文件: {media_file.path}")
+                result = await processor.process(media_file.path)
+                logger.debug(f"处理结果: output_paths={result.output_paths}")
+                return ProcessedMedia(media_file, result.output_paths, result.temp_dir)
+
+        tasks = [asyncio.create_task(_one(mf)) for mf in media_files]
+        try:
+            processed_list = list(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                if not task.done() and task.cancelling() == 0:
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
     logger.debug(f"媒体处理完成: 处理数={len(processed_list)}")
     return processed_list

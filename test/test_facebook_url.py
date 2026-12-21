@@ -1,15 +1,22 @@
 import asyncio
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 
 import httpx
 import pytest
-from parsehub.errors import InvalidUrlError, ParseError, UnsupportedError
+from parsehub.errors import InvalidUrlError, LoginRequiredError, ParseError, UnsupportedError
 from parsehub.types import Platform
 
 from core.platform_config import MaskedSecretStr
 from services import ParseService
 from services.cookie_health import CookieHealth
-from services.facebook_url import canonicalize_facebook_url, is_short_share_url, resolve_facebook_url
+from services.facebook_url import (
+    MAX_RESOLVE_HTML_BYTES,
+    canonicalize_facebook_url,
+    is_facebook_url,
+    is_short_share_url,
+    resolve_facebook_url,
+)
 
 
 @pytest.mark.parametrize(
@@ -58,7 +65,7 @@ def test_classification_recognizes_scheme_less_facebook_text() -> None:
         ("https://www.facebook.com/videos/12345/", "https://www.facebook.com/watch/?v=12345"),
         (
             "https://web.facebook.com/watch/?v=12345&fbid=99&rdid=x&fbclid=y",
-            "https://www.facebook.com/watch/?fbid=99&v=12345",
+            "https://www.facebook.com/watch/?v=12345",
         ),
         (
             "https://www.facebook.com/watch?v=12345&story_fbid=99",
@@ -110,9 +117,9 @@ def test_canonical_urls_distinguish_identity() -> None:
     assert canonicalize_facebook_url("https://www.facebook.com/watch/?v=1") != canonicalize_facebook_url(
         "https://www.facebook.com/watch/?v=2"
     )
-    assert canonicalize_facebook_url("https://www.facebook.com/watch/?v=1&set=10") != canonicalize_facebook_url(
-        "https://www.facebook.com/watch/?v=1&set=20"
-    )
+    assert canonicalize_facebook_url(
+        "https://www.facebook.com/story.php?story_fbid=1&id=10"
+    ) != canonicalize_facebook_url("https://www.facebook.com/story.php?story_fbid=1&id=20")
 
 
 @pytest.mark.parametrize(
@@ -311,7 +318,7 @@ def test_resolver_rejects_non_facebook_redirect() -> None:
 def test_resolver_rejects_unresolved_target() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
-            302, headers={"location": "https://www.facebook.com/login/?next=..."}, request=request
+            302, headers={"location": "https://www.facebook.com/help/12345"}, request=request
         )
 
     with pytest.raises(InvalidUrlError):
@@ -602,3 +609,263 @@ def test_resolver_rejects_malformed_json_cookie_as_parse_error() -> None:
             )
         )
     assert not isinstance(exc_info.value, InvalidUrlError)
+
+
+class _CountingByteStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.chunks_read = 0
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            self.chunks_read += 1
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    ["application/octet-stream", "video/mp4", "application/json", ""],
+)
+def test_resolver_rejects_non_html_without_reading_body(content_type: str) -> None:
+    stream = _CountingByteStream([b"<html><meta property='og:url' content='https://www.facebook.com/reel/1'></html>"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers = {"content-type": content_type} if content_type else {}
+        return httpx.Response(200, headers=headers, stream=stream, request=request)
+
+    with pytest.raises(InvalidUrlError):
+        asyncio.run(
+            resolve_facebook_url("https://www.facebook.com/share/v/abc/", transport=httpx.MockTransport(handler))
+        )
+    assert stream.chunks_read == 0
+    assert stream.closed is True
+
+
+def test_resolver_accepts_xhtml_content_type() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/xhtml+xml; charset=utf-8"},
+            text='<meta property="og:url" content="https://www.facebook.com/reel/555">',
+            request=request,
+        )
+
+    out = asyncio.run(
+        resolve_facebook_url("https://www.facebook.com/share/v/abc/", transport=httpx.MockTransport(handler))
+    )
+    assert out == "https://www.facebook.com/reel/555"
+
+
+def test_resolver_aborts_oversized_content_length_before_reading() -> None:
+    stream = _CountingByteStream([b"x" * 1024])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={
+                "content-type": "text/html; charset=utf-8",
+                "content-length": str(MAX_RESOLVE_HTML_BYTES + 1),
+            },
+            stream=stream,
+            request=request,
+        )
+
+    with pytest.raises(InvalidUrlError):
+        asyncio.run(
+            resolve_facebook_url("https://www.facebook.com/share/v/abc/", transport=httpx.MockTransport(handler))
+        )
+    assert stream.chunks_read == 0
+    assert stream.closed is True
+
+
+def test_resolver_aborts_oversized_stream_early() -> None:
+    chunk_size = 64 * 1024
+    total_chunks = (MAX_RESOLVE_HTML_BYTES // chunk_size) + 20
+    stream = _CountingByteStream([b"a" * chunk_size for _ in range(total_chunks)])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            stream=stream,
+            request=request,
+        )
+
+    with pytest.raises(InvalidUrlError):
+        asyncio.run(
+            resolve_facebook_url("https://www.facebook.com/share/v/abc/", transport=httpx.MockTransport(handler))
+        )
+    assert stream.chunks_read == (MAX_RESOLVE_HTML_BYTES // chunk_size) + 1
+    assert stream.chunks_read < total_chunks
+    assert stream.closed is True
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://www.facebook.com/login/?next=https%3A%2F%2Fwww.facebook.com%2Freel%2F1",
+        "https://m.facebook.com/login.php?next=https%3A%2F%2Fwww.facebook.com%2Freel%2F1",
+        "https://www.facebook.com/login/device-based/regular/login/",
+        "https://www.facebook.com/checkpoint/123456/",
+    ],
+)
+def test_resolver_login_or_checkpoint_redirect_raises_login_required(target: str) -> None:
+    cookie_str = "c_user=111111; xs=secretvalue123"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": target}, request=request)
+
+    with pytest.raises(LoginRequiredError) as exc_with_cookie:
+        asyncio.run(
+            resolve_facebook_url(
+                "https://www.facebook.com/share/v/abc/",
+                cookie=cookie_str,
+                transport=httpx.MockTransport(handler),
+            )
+        )
+    assert exc_with_cookie.value.cookie is not None
+    assert exc_with_cookie.value.cookie.get_value() == {"c_user": "111111", "xs": "secretvalue123"}
+
+    with pytest.raises(LoginRequiredError) as exc_without_cookie:
+        asyncio.run(
+            resolve_facebook_url(
+                "https://www.facebook.com/share/v/abc/",
+                transport=httpx.MockTransport(handler),
+            )
+        )
+    assert exc_without_cookie.value.cookie is None
+
+
+def test_resolver_login_wall_og_url_raises_login_required() -> None:
+    cookie_str = "c_user=111111; xs=secretvalue123"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            text='<meta property="og:url" content="https://www.facebook.com/login.php?next=%2Fwatch%2F%3Fv%3D1">',
+            request=request,
+        )
+
+    with pytest.raises(LoginRequiredError) as exc_info:
+        asyncio.run(
+            resolve_facebook_url(
+                "https://www.facebook.com/share/v/abc/",
+                cookie=cookie_str,
+                transport=httpx.MockTransport(handler),
+            )
+        )
+    assert exc_info.value.cookie is not None
+    assert exc_info.value.cookie.get_value() == {"c_user": "111111", "xs": "secretvalue123"}
+
+
+@pytest.mark.parametrize(
+    "direct_url",
+    [
+        "https://www.facebook.com/login",
+        "https://www.facebook.com/login/?next=foo",
+        "https://www.facebook.com/login.php",
+        "https://www.facebook.com/login/device-based/regular/login/",
+        "https://www.facebook.com/checkpoint/123",
+    ],
+)
+def test_direct_login_or_checkpoint_url_stays_invalid(direct_url: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("network must not be called for direct login URLs")
+
+    with pytest.raises(InvalidUrlError) as exc_info:
+        asyncio.run(resolve_facebook_url(direct_url, cookie="c_user=1; xs=2", transport=httpx.MockTransport(handler)))
+    assert not isinstance(exc_info.value, LoginRequiredError)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://www.facebook.com/reel/123?v=abc&story_fbid=999&id=1", "https://www.facebook.com/reel/123"),
+        ("https://www.facebook.com/reels/123?v=abc&story_fbid=999", "https://www.facebook.com/reel/123"),
+        ("https://www.facebook.com/videos/123?fbid=99&set=10&id=20", "https://www.facebook.com/watch/?v=123"),
+        ("https://www.facebook.com/watch/?v=123&v=123&fbid=99&set=10", "https://www.facebook.com/watch/?v=123"),
+        ("https://www.facebook.com/owner/videos/789?v=1&story_fbid=2", "https://www.facebook.com/owner/videos/789"),
+        ("https://www.facebook.com/owner/posts/pfbid123?v=1&id=2", "https://www.facebook.com/owner/posts/pfbid123"),
+        ("https://www.facebook.com/groups/42/posts/12345?v=1&fbid=2", "https://www.facebook.com/groups/42/posts/12345"),
+        (
+            "https://www.facebook.com/story.php?story_fbid=111&story_fbid=111&id=222&id=222&v=999&fbid=888",
+            "https://www.facebook.com/story.php?id=222&story_fbid=111",
+        ),
+    ],
+)
+def test_canonicalize_strips_extraneous_and_deduplicates_identity_params(raw: str, expected: str) -> None:
+    assert canonicalize_facebook_url(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "https://www.facebook.com/watch?v=123&v=garbage",
+        "https://www.facebook.com/watch?v=123&v=456",
+        "https://www.facebook.com/video.php?v=123&v=456",
+        "https://www.facebook.com/story.php?story_fbid=111&story_fbid=999&id=222",
+        "https://www.facebook.com/permalink.php?story_fbid=111&id=222&id=333",
+    ],
+)
+def test_canonicalize_rejects_conflicting_duplicate_identity_params(raw: str) -> None:
+    with pytest.raises(InvalidUrlError):
+        canonicalize_facebook_url(raw)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://touch.facebook.com/watch/?v=12345", "https://www.facebook.com/watch/?v=12345"),
+        ("https://vi-vn.facebook.com/reel/456/", "https://www.facebook.com/reel/456"),
+        ("https://en-gb.facebook.com/reels/789/?mibextid=x", "https://www.facebook.com/reel/789"),
+        ("https://fr.facebook.com/watch/12345/", "https://www.facebook.com/watch/?v=12345"),
+        ("https://www.facebook.com/reels/456", "https://www.facebook.com/reel/456"),
+    ],
+)
+def test_canonicalize_accepts_locale_mobile_hosts_and_plural_reels(raw: str, expected: str) -> None:
+    assert is_facebook_url(raw) is True
+    assert ParseService().classify(raw) is Platform.FACEBOOK
+    assert canonicalize_facebook_url(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com",
+        "https://l.facebook.com/watch/?v=123",
+        "https://lm.facebook.com/watch/?v=123",
+        "https://developers.facebook.com/watch/?v=123",
+        "https://graph.facebook.com/reel/123",
+        "https://a.b.facebook.com/reel/123",
+        "https://www.facebook.com/reels/",
+        "https://www.facebook.com/reels/about",
+    ],
+)
+def test_rejects_link_shim_non_web_subdomains_and_invalid_reels(bad_url: str) -> None:
+    with pytest.raises(InvalidUrlError):
+        canonicalize_facebook_url(bad_url)
+
+
+@pytest.mark.parametrize(
+    "shim_url",
+    [
+        "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com",
+        "https://lm.facebook.com/l.php?u=https%3A%2F%2Fexample.com",
+        "https://developers.facebook.com/docs/",
+    ],
+)
+def test_is_facebook_url_and_resolver_reject_link_shim_and_non_web_hosts(shim_url: str) -> None:
+    assert is_facebook_url(shim_url) is False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": shim_url}, request=request)
+
+    with pytest.raises(InvalidUrlError):
+        asyncio.run(
+            resolve_facebook_url("https://www.facebook.com/share/v/abc/", transport=httpx.MockTransport(handler))
+        )

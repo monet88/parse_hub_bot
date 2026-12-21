@@ -3,19 +3,28 @@ from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 import httpx
-from parsehub.errors import InvalidUrlError, ParseError, UnsupportedError
+from parsehub.errors import InvalidUrlError, LoginRequiredError, ParseError, UnsupportedError
 from parsehub.utils.helpers import UA, SecretCookie
 
 FACEBOOK_ORIGIN = "https://www.facebook.com"
 MAX_RESOLVE_HOPS = 5
+MAX_RESOLVE_HTML_BYTES = 2 * 1024 * 1024
 
-_IDENTITY_PARAMS = frozenset({"v", "fbid", "set", "story_fbid", "id"})
 _FB_ID_RE = re.compile(r"(?:pfbid[A-Za-z0-9]+|\d+)")
 _REEL_ID_RE = re.compile(r"\d+")
 _GROUP_SUBPATH_RE = re.compile(r"[\da-f]+")
 _CANONICAL_HOSTS = frozenset(
-    {"facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com", "mbasic.facebook.com"}
+    {
+        "facebook.com",
+        "www.facebook.com",
+        "m.facebook.com",
+        "web.facebook.com",
+        "mbasic.facebook.com",
+        "touch.facebook.com",
+    }
 )
+_LINK_SHIM_HOSTS = frozenset({"l.facebook.com", "lm.facebook.com"})
+_LOCALE_HOST_RE = re.compile(r"^[a-z]{2}(?:-[a-z]{2})?\.facebook\.com$")
 
 _RESOLVER_HEADERS = {
     "User-Agent": UA,
@@ -37,14 +46,25 @@ def _unsupported() -> UnsupportedError:
     return UnsupportedError("链接不支持")
 
 
+def _login_required(cookie: str | None) -> LoginRequiredError:
+    return LoginRequiredError("Facebook 需要登录", cookie=SecretCookie(cookie) if cookie else None)
+
+
 def _with_scheme(url: str) -> str:
     url = url.strip()
     return url if "://" in url else f"https://{url}"
 
 
+def _is_canonical_facebook_host(host: str) -> bool:
+    host = (host or "").lower().rstrip(".")
+    if host in _LINK_SHIM_HOSTS:
+        return False
+    return host in _CANONICAL_HOSTS or bool(_LOCALE_HOST_RE.fullmatch(host))
+
+
 def _host_is_facebook(host: str) -> bool:
     host = (host or "").lower().rstrip(".")
-    return host == "facebook.com" or host.endswith(".facebook.com") or host in ("fb.watch", "fb.me")
+    return host in ("fb.watch", "fb.me") or _is_canonical_facebook_host(host)
 
 
 def is_facebook_url(url: str | None) -> bool:
@@ -100,12 +120,38 @@ def _is_static_photo_or_profile(lower_path: str) -> bool:
     )
 
 
-def _watch_url(watch_id: str, params: list[tuple[str, str]]) -> str:
+def _is_login_or_checkpoint_path(lower_path: str) -> bool:
+    return lower_path in ("/login", "/login.php") or lower_path.startswith(("/login/", "/checkpoint"))
+
+
+def _is_login_or_checkpoint_url(url: str) -> bool:
+    try:
+        parts = urlsplit(_with_scheme(url))
+        host = (parts.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https") or not _host_is_facebook(host):
+        return False
+    return _is_login_or_checkpoint_path(_normalize_path(parts.path).lower())
+
+
+def _single_fb_id_param(query_params: list[tuple[str, str]], name: str) -> str | None:
+    values = [value for key, value in query_params if key == name and value]
+    if not values:
+        return None
+    unique = dict.fromkeys(values)
+    if len(unique) != 1:
+        raise _invalid()
+    value = next(iter(unique))
+    if not _FB_ID_RE.fullmatch(value):
+        raise _invalid()
+    return value
+
+
+def _watch_url(watch_id: str) -> str:
     if not _FB_ID_RE.fullmatch(watch_id):
         raise _invalid()
-    extras = [(key, value) for key, value in params if key not in ("v", "story_fbid")]
-    query = urlencode(sorted([("v", watch_id), *extras]))
-    return f"{FACEBOOK_ORIGIN}/watch/?{query}"
+    return f"{FACEBOOK_ORIGIN}/watch/?{urlencode([('v', watch_id)])}"
 
 
 def canonicalize_facebook_url(url: str) -> str:
@@ -116,14 +162,12 @@ def canonicalize_facebook_url(url: str) -> str:
     except ValueError as e:
         raise _invalid() from e
 
-    if parts.scheme.lower() not in ("http", "https") or not _host_is_facebook(host):
-        raise _invalid()
-    if host in ("fb.watch", "fb.me") or host not in _CANONICAL_HOSTS:
+    if parts.scheme.lower() not in ("http", "https") or not _is_canonical_facebook_host(host):
         raise _invalid()
 
     path = _normalize_path(parts.path)
     lower_path = path.lower()
-    if lower_path in ("/", "/login", "/login.php") or lower_path.startswith("/checkpoint"):
+    if lower_path == "/" or _is_login_or_checkpoint_path(lower_path):
         raise _invalid()
     if lower_path.startswith("/share/"):
         raise _invalid()
@@ -131,60 +175,50 @@ def canonicalize_facebook_url(url: str) -> str:
         raise _unsupported()
 
     segments = [segment for segment in path.split("/") if segment]
-    params = sorted(
-        (key, value)
-        for key, value in parse_qsl(parts.query, keep_blank_values=False)
-        if key in _IDENTITY_PARAMS and value
-    )
+    query_params = parse_qsl(parts.query, keep_blank_values=False)
 
     if lower_path == "/watch" or lower_path.startswith("/watch/"):
         rest = segments[1:]
         if len(rest) == 1 and rest[0].lower() != "live":
-            return _watch_url(rest[0], params)
+            return _watch_url(rest[0])
         if len(rest) <= 1:
-            watch_id = next((value for key, value in params if key == "v"), None)
+            watch_id = _single_fb_id_param(query_params, "v")
             if watch_id is not None:
-                return _watch_url(watch_id, params)
+                return _watch_url(watch_id)
         raise _invalid()
 
     if segments and segments[0].lower() == "videos":
         if len(segments) == 2:
-            return _watch_url(segments[1], params)
+            return _watch_url(segments[1])
         raise _invalid()
 
     if lower_path in ("/video.php", "/video/video.php", "/video/embed"):
-        watch_id = next((value for key, value in params if key == "v"), None)
+        watch_id = _single_fb_id_param(query_params, "v")
         if watch_id is None:
             raise _invalid()
-        return _watch_url(watch_id, params)
+        return _watch_url(watch_id)
 
-    if segments and segments[0].lower() == "reel":
+    if segments and segments[0].lower() in ("reel", "reels"):
         if len(segments) == 2 and _REEL_ID_RE.fullmatch(segments[1]):
-            query = f"?{urlencode(params)}" if params else ""
-            return f"{FACEBOOK_ORIGIN}/reel/{segments[1]}{query}"
+            return f"{FACEBOOK_ORIGIN}/reel/{segments[1]}"
         raise _invalid()
 
     if lower_path in ("/story.php", "/permalink.php"):
-        story_fbid = next((value for key, value in params if key == "story_fbid"), None)
-        owner_id = next((value for key, value in params if key == "id"), None)
-        if (
-            story_fbid is None
-            or owner_id is None
-            or not _FB_ID_RE.fullmatch(story_fbid)
-            or not _FB_ID_RE.fullmatch(owner_id)
-        ):
+        story_fbid = _single_fb_id_param(query_params, "story_fbid")
+        owner_id = _single_fb_id_param(query_params, "id")
+        if story_fbid is None or owner_id is None:
             raise _invalid()
-        return f"{FACEBOOK_ORIGIN}{lower_path}?{urlencode(params)}"
+        query = urlencode([("id", owner_id), ("story_fbid", story_fbid)])
+        return f"{FACEBOOK_ORIGIN}{lower_path}?{query}"
 
-    reserved = ("watch", "reel", "videos", "share")
+    reserved = ("watch", "reel", "reels", "videos", "share")
     if (
         len(segments) in (3, 4)
         and segments[1].lower() == "videos"
         and segments[0].lower() not in reserved
         and _FB_ID_RE.fullmatch(segments[-1])
     ):
-        query = f"?{urlencode(params)}" if params else ""
-        return f"{FACEBOOK_ORIGIN}/{segments[0]}/videos/{segments[-1]}{query}"
+        return f"{FACEBOOK_ORIGIN}/{segments[0]}/videos/{segments[-1]}"
 
     if (
         len(segments) == 3
@@ -192,8 +226,7 @@ def canonicalize_facebook_url(url: str) -> str:
         and segments[0].lower() not in reserved
         and _FB_ID_RE.fullmatch(segments[2])
     ):
-        query = f"?{urlencode(params)}" if params else ""
-        return f"{FACEBOOK_ORIGIN}/{segments[0]}/posts/{segments[2]}{query}"
+        return f"{FACEBOOK_ORIGIN}/{segments[0]}/posts/{segments[2]}"
 
     if (
         len(segments) in (4, 5)
@@ -202,8 +235,7 @@ def canonicalize_facebook_url(url: str) -> str:
         and _FB_ID_RE.fullmatch(segments[-1])
         and (len(segments) == 4 or _GROUP_SUBPATH_RE.fullmatch(segments[3]))
     ):
-        query = f"?{urlencode(params)}" if params else ""
-        return f"{FACEBOOK_ORIGIN}/groups/{segments[1]}/{segments[2].lower()}/{segments[-1]}{query}"
+        return f"{FACEBOOK_ORIGIN}/groups/{segments[1]}/{segments[2].lower()}/{segments[-1]}"
 
     if len(segments) == 1:
         raise _unsupported()
@@ -289,6 +321,27 @@ def _validate_owned_target(url: str) -> None:
         raise _invalid()
 
 
+def _is_html_content_type(content_type: str) -> bool:
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    return media_type in ("text/html", "application/xhtml+xml")
+
+
+async def _read_capped_html(response: httpx.Response, max_bytes: int) -> str:
+    content_length = response.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_bytes:
+                raise _invalid()
+        except ValueError:
+            pass
+    buf = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(buf) + len(chunk) > max_bytes:
+            raise _invalid()
+        buf.extend(chunk)
+    return buf.decode(response.encoding or "utf-8", errors="replace")
+
+
 async def resolve_facebook_url(
     url: str,
     *,
@@ -315,6 +368,8 @@ async def resolve_facebook_url(
     ) as client:
         while True:
             if not is_short_share_url(current):
+                if hops > 0 and _is_login_or_checkpoint_url(current):
+                    raise _login_required(cookie)
                 return canonicalize_facebook_url(current)
             key = current.split("#", 1)[0]
             if key in visited:
@@ -322,37 +377,39 @@ async def resolve_facebook_url(
             visited.add(key)
 
             try:
-                response = await client.get(current)
+                async with client.stream("GET", current) as response:
+                    status_code = response.status_code
+                    if status_code in (301, 302, 303, 307, 308):
+                        location = response.headers.get("location")
+                        if not location:
+                            raise _invalid()
+                        next_url = urljoin(current, location)
+                        _validate_owned_target(next_url)
+                        hops += 1
+                        if hops > MAX_RESOLVE_HOPS:
+                            raise _invalid()
+                        current = next_url
+                        continue
+
+                    if status_code == 429 or status_code >= 500:
+                        raise ParseError(f"解析 Facebook 链接失败 (HTTP {status_code})")
+                    if status_code >= 400:
+                        raise _invalid()
+
+                    if not _is_html_content_type(response.headers.get("content-type", "")):
+                        raise _invalid()
+
+                    text = await _read_capped_html(response, MAX_RESOLVE_HTML_BYTES)
+                    try:
+                        base_url = str(response.url)
+                    except RuntimeError:
+                        base_url = current
             except httpx.HTTPError as e:
                 raise ParseError("解析 Facebook 链接网络失败") from e
 
-            if response.status_code in (301, 302, 303, 307, 308):
-                location = response.headers.get("location")
-                if not location:
-                    raise _invalid()
-                next_url = urljoin(current, location)
-                _validate_owned_target(next_url)
-                hops += 1
-                if hops > MAX_RESOLVE_HOPS:
-                    raise _invalid()
-                current = next_url
-                continue
-
-            if response.status_code == 429 or response.status_code >= 500:
-                raise ParseError(f"解析 Facebook 链接失败 (HTTP {response.status_code})")
-            if response.status_code >= 400:
-                raise _invalid()
-
-            content_type = response.headers.get("content-type", "").lower()
-            text = response.text
-            is_html = "html" in content_type or "<" in text[:500]
-            target = extract_html_facebook_target(text) if is_html else None
+            target = extract_html_facebook_target(text)
             if target is None:
                 raise _invalid()
-            try:
-                base_url = str(response.url)
-            except RuntimeError:
-                base_url = current
             next_url = urljoin(base_url, target)
             _validate_owned_target(next_url)
             hops += 1

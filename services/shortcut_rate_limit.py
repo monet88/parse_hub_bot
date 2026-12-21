@@ -44,11 +44,17 @@ def extract_client_ip(request: web.Request, *, bind_all: bool, trust_cf_header: 
         if cf_ip is not None:
             return str(cf_ip)
 
-    xff = request.headers.get("X-Forwarded-For", "")
-    for part in reversed(xff.split(",")):
-        parsed = _parse_ip(part)
-        if parsed is not None:
-            return str(parsed)
+    getall = getattr(request.headers, "getall", None)
+    if callable(getall):
+        xff_values = list(getall("X-Forwarded-For", ()))
+    else:
+        raw_xff = request.headers.get("X-Forwarded-For")
+        xff_values = [raw_xff] if raw_xff else []
+    for xff in reversed(xff_values):
+        for part in reversed(xff.split(",")):
+            parsed = _parse_ip(part)
+            if parsed is not None:
+                return str(parsed)
 
     return str(peer)
 
@@ -123,6 +129,9 @@ class SlidingWindowRateLimiter:
             waits.append(max(0.0, self._window_seconds - (now - ip_bucket[0])))
 
         if waits:
+            if ip_bucket is not None:
+                del self._ip_hits[client_ip]
+                self._ip_hits[client_ip] = ip_bucket
             return max(waits)
 
         if ip_bucket is None and len(self._ip_hits) >= self._max_ip_buckets:

@@ -160,11 +160,23 @@ def test_token_config_save_posix_uses_atomic_0600_open(
 
     assert len(calls) == 1
     opened_path, flags, mode = calls[0]
-    assert opened_path.name == "shortcut_tokens.yaml.tmp"
-    assert flags == (os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    assert opened_path.name.startswith(".shortcut_tokens.yaml.") and opened_path.name.endswith(".tmp")
+    assert flags == (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0))
     assert mode == 0o600
     assert target.exists()
     assert not opened_path.exists()
+
+
+def test_bot_settings_hides_shortcut_secret_input_on_validation_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic import ValidationError
+
+    from core.config import BotSettings
+
+    bad_secret = "short-sec"
+    monkeypatch.setenv("SHORTCUT_API_TOKENS", f'{{"iphone": "{bad_secret}"}}')
+    with pytest.raises(ValidationError) as exc_info:
+        BotSettings(_env_file=None)  # type: ignore[call-arg]
+    assert bad_secret not in str(exc_info.value)
 
 
 def test_redact_secrets_scrubs_shortcut_tokens_and_dl_tickets(

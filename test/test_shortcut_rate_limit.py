@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -237,3 +238,31 @@ def test_shortcut_job_manager_injectable_post_job_guard(monkeypatch: Any, tmp_pa
             assert r2.status == 429
 
     asyncio.run(scenario())
+
+
+def test_multi_header_xff_uses_last_header_and_429_refreshes_lru() -> None:
+    from multidict import CIMultiDict
+
+    headers = CIMultiDict(
+        [
+            ("X-Forwarded-For", "198.51.100.99"),
+            ("X-Forwarded-For", "203.0.113.50, 203.0.113.51"),
+        ]
+    )
+    fake_req = SimpleNamespace(remote="127.0.0.1", headers=headers)
+    assert extract_client_ip(fake_req, bind_all=False, trust_cf_header=False) == "203.0.113.51"  # type: ignore[arg-type]
+
+    now = [100.0]
+    limiter = SlidingWindowRateLimiter(
+        token_limit=100, ip_limit=1, window_seconds=60.0, clock=lambda: now[0], max_ip_buckets=2
+    )
+    assert limiter.check("tok1", "10.0.0.1") is None
+    assert limiter.check("tok1", "10.0.0.2") is None
+    now[0] = 110.0
+    # 10.0.0.1 hits 429 and refreshes its LRU position ahead of 10.0.0.2
+    assert limiter.check("tok1", "10.0.0.1") is not None
+    # New IP 10.0.0.3 evicts 10.0.0.2 (least recently active), keeping throttled 10.0.0.1
+    assert limiter.check("tok1", "10.0.0.3") is None
+    assert "10.0.0.1" in limiter._ip_hits
+    assert "10.0.0.2" not in limiter._ip_hits
+    assert limiter.check("tok1", "10.0.0.1") is not None

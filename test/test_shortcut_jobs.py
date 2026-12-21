@@ -1185,4 +1185,19 @@ def test_cumulative_spool_cap_mixed_music_skip_revocation_and_ceil_ticket(
             r_rev = await req_rev
             assert r_rev.status == 401
 
+            # 6. Job retired right after task finishes (before handler resumes) returns 503 job_evicted
+            u_post_evict = "https://www.xiaohongshu.com/explore/post_evict"
+            ps.raw_url_map[u_post_evict] = u_post_evict
+            ps.parse_map[u_post_evict] = p_ok
+            req_post = await client.post(
+                "/api/v1/jobs?wait=0", json={"url": u_post_evict}, headers={"Authorization": f"Bearer {secret}"}
+            )
+            assert req_post.status == 202
+            jid_evict = (await req_post.json())["job_id"]
+            await asyncio.sleep(0.05)
+            async with manager._lock:
+                evicted_job = manager._jobs[jid_evict]
+                manager._retire_job_locked(evicted_job, reason="evicted")
+            assert manager._retired_response(evicted_job).status == 503
+
     asyncio.run(scenario())

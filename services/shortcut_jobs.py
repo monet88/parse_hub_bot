@@ -409,6 +409,21 @@ class ShortcutJobManager:
             status=200,
         )
 
+    def _retired_response(self, job: _SpoolJob) -> web.Response:
+        if job.retired_reason == "expired" or self._clock() >= job.expires_at:
+            return web.json_response(
+                {"ok": False, "error": "not_found", "message": "Job not found or expired."},
+                status=404,
+            )
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "job_evicted",
+                "message": "Download job was cancelled or evicted before completion.",
+            },
+            status=503,
+        )
+
     async def handle_create_job(self, request: web.Request) -> web.StreamResponse:
         if self._post_job_guard is not None:
             guard_resp = await self._post_job_guard(request)
@@ -512,6 +527,8 @@ class ShortcutJobManager:
             except TimeoutError:
                 if not self._token_store.is_active(token_id):
                     return _unauthorized_response()
+                if job.retired_reason is not None or self._jobs.get(job.job_id) is not job:
+                    return self._retired_response(job)
                 return web.json_response(
                     {
                         "ok": True,
@@ -527,22 +544,12 @@ class ShortcutJobManager:
                     raise
                 if not self._token_store.is_active(token_id):
                     return _unauthorized_response()
-                if job.retired_reason == "expired" or self._clock() >= job.expires_at:
-                    return web.json_response(
-                        {"ok": False, "error": "not_found", "message": "Job not found or expired."},
-                        status=404,
-                    )
-                return web.json_response(
-                    {
-                        "ok": False,
-                        "error": "job_evicted",
-                        "message": "Download job was cancelled or evicted before completion.",
-                    },
-                    status=503,
-                )
+                return self._retired_response(job)
 
         if not self._token_store.is_active(token_id):
             return _unauthorized_response()
+        if job.retired_reason is not None or self._jobs.get(job.job_id) is not job:
+            return self._retired_response(job)
         if job.status in ("queued", "running"):
             return web.json_response(
                 {

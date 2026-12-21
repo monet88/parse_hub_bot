@@ -41,6 +41,7 @@ class BotSettings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     bot_token: str = Field(...)

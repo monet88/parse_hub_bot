@@ -141,10 +141,10 @@ class ShortcutTokensConfig(BaseModel):
     def save(self, file: Path) -> None:
         file.parent.mkdir(parents=True, exist_ok=True)
         text = safe_dump({"tokens": self.tokens}, allow_unicode=True, sort_keys=False)
-        tmp = file.with_name(f"{file.name}.tmp")
+        tmp = file.with_name(f".{file.name}.{secrets.token_hex(6)}.tmp")
         if os.name != "nt":
-            tmp.unlink(missing_ok=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp, flags, 0o600)
             try:
                 fchmod = getattr(os, "fchmod", None)
                 if fchmod is not None:
@@ -168,6 +168,9 @@ class ShortcutTokensConfig(BaseModel):
             tmp.unlink(missing_ok=True)
             if e.errno != errno.EBUSY:
                 raise
+            if os.name != "nt":
+                with suppress(OSError):
+                    os.chmod(file, 0o600)
             file.write_text(text, encoding="utf-8")
         with suppress(OSError):
             os.chmod(file, 0o600)

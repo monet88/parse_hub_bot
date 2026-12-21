@@ -42,7 +42,7 @@ def test_render_shortcut_xml_is_deterministic_and_secret_free() -> None:
 def test_import_questions_and_control_flow_and_utf16_offsets() -> None:
     plist = bis.build_shortcut_plist()
     actions = plist["WFWorkflowActions"]
-    assert len(actions) == 68
+    assert len(actions) == 75
 
     questions = plist["WFWorkflowImportQuestions"]
     assert len(questions) == 2
@@ -172,7 +172,48 @@ def test_cli_writes_valid_xml_without_signing(tmp_path: Path) -> None:
     assert rc == 0
     assert out_xml.is_file()
     loaded = plistlib.loads(out_xml.read_bytes())
-    assert len(loaded["WFWorkflowActions"]) == 68
+    assert len(loaded["WFWorkflowActions"]) == 75
+
+
+def test_downloadurl_uses_token_string_and_show_headers() -> None:
+    plist = bis.build_shortcut_plist()
+    download_actions = [
+        act
+        for act in plist["WFWorkflowActions"]
+        if act["WFWorkflowActionIdentifier"] == "is.workflow.actions.downloadurl"
+    ]
+    assert len(download_actions) == 3
+    for act in download_actions:
+        params = act["WFWorkflowActionParameters"]
+        assert params["WFURL"]["WFSerializationType"] == "WFTextTokenString"
+        assert params["WFURL"]["Value"]["string"] == "\uFFFC"
+        has_headers = bool((params.get("WFHTTPHeaders") or {}).get("Value", {}).get("WFDictionaryFieldValueItems"))
+        assert params["ShowHeaders"] is has_headers
+
+
+def test_completion_menu_offers_open_photos_and_done() -> None:
+    actions = bis.build_shortcut_plist()["WFWorkflowActions"]
+    menu_actions = [
+        act for act in actions if act["WFWorkflowActionIdentifier"] == "is.workflow.actions.choosefrommenu"
+    ]
+    assert [act["WFWorkflowActionParameters"]["WFControlFlowMode"] for act in menu_actions] == [0, 1, 1, 2]
+    assert menu_actions[0]["WFWorkflowActionParameters"]["WFMenuItems"] == ["Open Photos", "Done"]
+    assert [act["WFWorkflowActionParameters"]["WFMenuItemTitle"] for act in menu_actions[1:3]] == [
+        "Open Photos",
+        "Done",
+    ]
+    photos_urls = [
+        act
+        for act in actions
+        if act["WFWorkflowActionIdentifier"] == "is.workflow.actions.url"
+        and act["WFWorkflowActionParameters"].get("WFURLActionURL") == "photos-redirect://"
+    ]
+    assert len(photos_urls) == 1
+    photos_uuid = photos_urls[0]["WFWorkflowActionParameters"]["UUID"]
+    open_urls = [act for act in actions if act["WFWorkflowActionIdentifier"] == "is.workflow.actions.openurl"]
+    assert any(
+        act["WFWorkflowActionParameters"]["WFInput"]["Value"].get("OutputUUID") == photos_uuid for act in open_urls
+    )
 
 
 @pytest.mark.parametrize("bad_name", ["..", "../escape", "a/b", ".hidden"])

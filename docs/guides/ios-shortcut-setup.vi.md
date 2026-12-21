@@ -158,8 +158,11 @@ Tạo **Phím tắt mới**, bấm nút **`ⓘ`** (hoặc mũi tên cạnh tên 
      - **End If**
    - **End Repeat / Kết thúc lặp lại**
 
-7. **Thông báo hoàn tất:**
-   - **Show Notification / Hiển thị thông báo**: `Đã lưu <ItemCount> mục từ ParseHubBot.`
+7. **Menu hoàn tất (mở thẳng Ảnh hoặc đóng):**
+   - **Choose from Menu / Chọn từ menu** (Lời nhắc: `Đã lưu <ItemCount> mục.`, các mục: **`Mở Ảnh`**, **`Đóng`**):
+     - Mục **`Mở Ảnh`**: **URL** (`photos-redirect://`) → **Open URLs / Mở URL** (`URL`).
+     - Mục **`Đóng`**: **Nothing / Không làm gì**.
+   - **End Menu / Kết thúc menu**
 
 ### 4.3 (Tùy chọn) Thêm Câu hỏi khi nhập để chia sẻ cho bạn bè
 Sau khi dựng xong các khối trên: mở **`ⓘ` → Setup / Thiết lập → Import Questions / Câu hỏi khi nhập → Add New Question / Thêm câu hỏi mới**, lần lượt chọn nội dung của 2 khối **Text** ở bước 2 (`ServerURL` và `Token`). Khi bạn chia sẻ iCloud Link, iOS sẽ tự xóa giá trị riêng của bạn và hỏi người nhận điền thông tin của họ.

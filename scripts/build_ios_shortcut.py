@@ -223,8 +223,8 @@ def build_shortcut_plist() -> dict[str, Any]:
             "WFWorkflowActionIdentifier": "is.workflow.actions.downloadurl",
             "WFWorkflowActionParameters": {
                 "UUID": u_post,
-                "ShowHeaders": False,
-                "WFURL": _tok_attach_output(u_submit_url, "URL"),
+                "ShowHeaders": True,
+                "WFURL": _tok_string([_out_ref(u_submit_url, "URL")]),
                 "WFHTTPMethod": "POST",
                 "WFHTTPBodyType": "JSON",
                 "WFHTTPHeaders": {
@@ -320,8 +320,8 @@ def build_shortcut_plist() -> dict[str, Any]:
             "WFWorkflowActionIdentifier": "is.workflow.actions.downloadurl",
             "WFWorkflowActionParameters": {
                 "UUID": u_poll,
-                "ShowHeaders": False,
-                "WFURL": _tok_attach_output(u_poll_url, "URL"),
+                "ShowHeaders": True,
+                "WFURL": _tok_string([_out_ref(u_poll_url, "URL")]),
                 "WFHTTPMethod": "GET",
                 "WFHTTPHeaders": {
                     "Value": {
@@ -435,7 +435,7 @@ def build_shortcut_plist() -> dict[str, Any]:
             "WFWorkflowActionParameters": {
                 "UUID": u_media,
                 "ShowHeaders": False,
-                "WFURL": _tok_attach_output(u_dl_url, "URL"),
+                "WFURL": _tok_string([_out_ref(u_dl_url, "URL")]),
                 "WFHTTPMethod": "GET",
             },
         }
@@ -469,12 +469,71 @@ def build_shortcut_plist() -> dict[str, Any]:
         }
     )
 
+    g_menu = _uid("menu_after_save")
+    u_photos_url = _uid("photos_redirect_url")
+    actions.append(
+        _comment(
+            "Ask whether to open Photos after saving:\n"
+            "- Prompt displays ItemCount saved by the loop above\n"
+            "- Open Photos opens photos-redirect://; Done finishes without leaving the current app"
+        )
+    )
     actions.append(
         {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
+            "WFWorkflowActionIdentifier": "is.workflow.actions.choosefrommenu",
             "WFWorkflowActionParameters": {
-                "WFNotificationActionTitle": "ParseHubBot",
-                "WFNotificationActionBody": _tok_string(["Saved ", _var_ref("ItemCount"), " item(s)."]),
+                "GroupingIdentifier": g_menu,
+                "WFControlFlowMode": 0,
+                "WFMenuItems": ["Open Photos", "Done"],
+                "WFMenuPrompt": _tok_string(["Saved ", _var_ref("ItemCount"), " item(s)."]),
+            },
+        }
+    )
+    actions.append(
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.choosefrommenu",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": g_menu,
+                "WFControlFlowMode": 1,
+                "WFMenuItemTitle": "Open Photos",
+            },
+        }
+    )
+    actions.append(
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.url",
+            "WFWorkflowActionParameters": {
+                "UUID": u_photos_url,
+                "WFURLActionURL": "photos-redirect://",
+            },
+        }
+    )
+    actions.append(
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.openurl",
+            "WFWorkflowActionParameters": {
+                "WFInput": _tok_attach_output(u_photos_url, "URL"),
+            },
+        }
+    )
+    actions.append(
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.choosefrommenu",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": g_menu,
+                "WFControlFlowMode": 1,
+                "WFMenuItemTitle": "Done",
+            },
+        }
+    )
+    actions.append({"WFWorkflowActionIdentifier": "is.workflow.actions.nothing", "WFWorkflowActionParameters": {}})
+    actions.append(
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.choosefrommenu",
+            "WFWorkflowActionParameters": {
+                "UUID": _uid("menu_done_end"),
+                "GroupingIdentifier": g_menu,
+                "WFControlFlowMode": 2,
             },
         }
     )
@@ -492,7 +551,7 @@ def build_shortcut_plist() -> dict[str, Any]:
             {
                 "ActionIndex": idx_server,
                 "Category": "Parameter",
-                "DefaultValue": PLACEHOLDER_SERVER_URL,
+                "DefaultValue": "",
                 "ParameterKey": "WFTextActionText",
                 "Text": "Server URL (e.g. https://node.tailnet.ts.net, no trailing slash)",
             },
@@ -507,6 +566,8 @@ def build_shortcut_plist() -> dict[str, Any]:
         "WFWorkflowInputContentItemClasses": [
             "WFURLContentItem",
             "WFStringContentItem",
+            "WFRichTextContentItem",
+            "WFSafariWebPageContentItem",
         ],
         "WFWorkflowMinimumClientVersion": 1113,
         "WFWorkflowMinimumClientVersionString": "1113",

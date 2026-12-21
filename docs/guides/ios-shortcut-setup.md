@@ -116,8 +116,11 @@ In shortcut details (`ⓘ`), enable **Show in Share Sheet**. On the **`Receive .
        - **Open URLs** -> the `URL` output above (opens in Safari / Files using the short-lived `?dl=<ticket>`)
      - `End If`
    - `End Repeat`
-7. **Completion Notification**
-   - **Show Notification**: `Saved <ItemCount> item(s) from ParseHubBot.`
+7. **Completion Menu (Open Photos or Done)**
+   - **Choose from Menu** (Prompt: `Saved <ItemCount> item(s).`, items: **`Open Photos`**, **`Done`**):
+     - **`Open Photos`**: **URL** (`photos-redirect://`) -> **Open URLs** (`URL`).
+     - **`Done`**: **Nothing**.
+   - **End Menu**
 
 ### Optional: Import Questions (Settings -> Import Questions)
 

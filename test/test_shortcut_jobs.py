@@ -885,7 +885,7 @@ def test_newly_ready_job_not_self_evicted_under_pinned_spool_pressure(monkeypatc
 
     async def scenario() -> None:
         _, secret = await store.create("iphone")
-        # 1. Streaming j0 (16B) is protected in _jobs; under 24B cap, j1 (16B) rejects with 413
+        # 1. Streaming j0 (16B) is protected in _jobs; under 24B cap, j1 (16B) returns transient 503
         manager_strict = ShortcutJobManager(
             token_store=store,
             parse_service_factory=lambda: ps,  # type: ignore[arg-type, return-value]
@@ -903,8 +903,8 @@ def test_newly_ready_job_not_self_evicted_under_pinned_spool_pressure(monkeypatc
                 manager_strict._jobs[j0].active_streams = 1
 
             r1_over = await client.post("/api/v1/jobs", json={"url": u1}, headers={"Authorization": f"Bearer {secret}"})
-            assert r1_over.status == 413
-            assert (await r1_over.json())["error"] == "spool_limit_exceeded"
+            assert r1_over.status == 503
+            assert (await r1_over.json())["error"] == "service_unavailable"
             async with manager_strict._lock:
                 assert j0 in manager_strict._jobs
                 assert j0 not in manager_strict._pinned_jobs
@@ -1705,5 +1705,129 @@ def test_guarded_map_error_internal_codes_path_redaction_and_async_spool_account
                 assert manager._total_spool_bytes_locked() == 80
 
         assert rmtree_while_locked and not any(rmtree_while_locked)
+
+    asyncio.run(scenario())
+
+
+def test_review_fixes_alias_chain_timeout_race_network_oserror_and_double_cancel(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    import socket
+
+    import services.shortcut_jobs as sj
+    from services.shortcut_jobs import _SpoolJob
+
+    monkeypatch.setattr("core.shortcut_tokens.SHORTCUT_TOKENS_FILE", tmp_path / "tokens.yaml")
+    store = ShortcutTokenStore()
+    dl_dir = tmp_path / "downloads"
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    vid = src_dir / "v.mp4"
+    vid.write_bytes(b"DATA_1234567890")
+
+    # 1. Network OSError subclasses -> 503 upstream_unavailable; local OSError -> 500 internal_error
+    assert sj._map_error(ConnectionResetError("peer reset"))[:2] == (503, "upstream_unavailable")
+    assert sj._map_error(socket.gaierror(-2, "name or service not known"))[:2] == (503, "upstream_unavailable")
+    assert sj._map_error(OSError("ENOSPC"))[:2] == (500, "internal_error")
+
+    u_ready = "https://www.xiaohongshu.com/explore/timeout_race_ready"
+    u_ready2 = "https://www.xiaohongshu.com/explore/timeout_race_ready2"
+    u_fail = "https://www.xiaohongshu.com/explore/timeout_race_fail"
+    ps = FakeParseService(
+        raw_url_map={u_ready: u_ready, u_ready2: u_ready2, u_fail: u_fail},
+        parse_map={
+            u_ready: FakeParseResult(
+                url=u_ready, post_type=PostType.VIDEO, media=[VideoFile(path=vid, width=1, height=1, duration=1)]
+            ),
+            u_ready2: FakeParseResult(
+                url=u_ready2, post_type=PostType.VIDEO, media=[VideoFile(path=vid, width=1, height=1, duration=1)]
+            ),
+            u_fail: ConnectionRefusedError("upstream refused"),
+        },
+    )
+
+    async def scenario() -> None:
+        tok, secret = await store.create("iphone")
+        hdrs = {"Authorization": f"Bearer {secret}"}
+        manager = ShortcutJobManager(
+            token_store=store,
+            parse_service_factory=lambda: ps,  # type: ignore[arg-type, return-value]
+            normalizer_factory=lambda out: FakeNormalizer(out),  # type: ignore[arg-type, return-value]
+            download_dir=dl_dir,
+        )
+        app = create_shortcut_app(token_store=store, extensions=[create_jobs_extension(manager)])
+        async with TestClient(TestServer(app)) as client:
+            # 2. A -> B -> C transitive alias chain survives pruning and resolves via GET /api/v1/jobs/A
+            r_c = await client.post("/api/v1/jobs", json={"url": u_ready}, headers=hdrs)
+            assert r_c.status == 200
+            job_c_id = (await r_c.json())["job_id"]
+            async with manager._lock:
+                manager._record_job_alias_locked("job_a", "job_b")
+                manager._record_job_alias_locked("job_b", job_c_id)
+                manager._prune_aliases_locked()
+                assert manager._resolve_job_id_locked("job_a") == job_c_id
+                assert manager._resolve_job_id_locked("job_b") == job_c_id
+            r_alias = await client.get("/api/v1/jobs/job_a", headers=hdrs)
+            assert r_alias.status == 200
+            assert (await r_alias.json())["job_id"] == job_c_id
+
+            # 3. TimeoutError race when job completes right at timeout returns ready/failed instead of 202
+            orig_wait_for = sj.asyncio.wait_for
+
+            async def racing_wait_for(aw: Any, timeout: float | None = None) -> Any:
+                await orig_wait_for(aw, timeout=5.0)
+                raise TimeoutError
+
+            monkeypatch.setattr(sj.asyncio, "wait_for", racing_wait_for)
+            r_ready2 = await client.post("/api/v1/jobs?wait=1", json={"url": u_ready2}, headers=hdrs)
+            r_fail = await client.post("/api/v1/jobs?wait=1", json={"url": u_fail}, headers=hdrs)
+            monkeypatch.setattr(sj.asyncio, "wait_for", orig_wait_for)
+            assert r_ready2.status == 200
+            assert (await r_ready2.json())["status"] == "ready"
+            assert r_fail.status == 503
+            body_fail = await r_fail.json()
+            assert body_fail["status"] == "failed"
+            assert body_fail["error"] == "upstream_unavailable"
+
+            # 4. Double-cancellation in handle_get_file still decrements active_streams & _active_stream_count
+            entered_prepare = asyncio.Event()
+            release_entered = asyncio.Event()
+            release_continue = asyncio.Event()
+            orig_release = manager._release_stream
+
+            async def hanging_prepare(self: Any, request: Any) -> Any:
+                entered_prepare.set()
+                await asyncio.Future()
+
+            async def slow_release(job: _SpoolJob) -> None:
+                release_entered.set()
+                await release_continue.wait()
+                await orig_release(job)
+
+            monkeypatch.setattr(web.FileResponse, "prepare", hanging_prepare)
+            monkeypatch.setattr(manager, "_release_stream", slow_release)
+
+            mock_req = make_mocked_request(
+                "GET",
+                f"/api/v1/jobs/{job_c_id}/files/0",
+                match_info={"job_id": job_c_id, "index": "0"},
+            )
+            mock_req[sj.AUTHENTICATED_TOKEN_ID_KEY] = tok.token_id
+
+            stream_task = asyncio.create_task(manager.handle_get_file(mock_req))
+            await entered_prepare.wait()
+            stream_task.cancel()
+            await release_entered.wait()
+            # Second cancel while awaiting shielded release_task must NOT cancel _release_stream
+            stream_task.cancel()
+            await asyncio.sleep(0.02)
+            release_continue.set()
+            with pytest.raises(asyncio.CancelledError):
+                await stream_task
+
+            async with manager._lock:
+                assert manager._jobs[job_c_id].active_streams == 0
+                assert manager._active_stream_count == 0
+                assert manager._streams_idle.is_set()
 
     asyncio.run(scenario())

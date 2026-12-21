@@ -46,9 +46,7 @@ async def _auth_middleware(
     if request.match_info.http_exception is not None:
         return await handler(request)
     matched_handler = request.match_info.handler
-    if (request.method == "GET" and request.path == "/health") or getattr(
-        matched_handler, "allow_anonymous", False
-    ):
+    if request.method == "GET" and request.path == "/health":
         return await handler(request)
 
     store = request.app[TOKEN_STORE_KEY]

@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -234,7 +235,7 @@ def _map_error(exc: BaseException) -> tuple[int, str, str]:
         if status == 503:
             return 503, "upstream_unavailable", "Upstream platform is temporarily unavailable."
         return 422, "unprocessable_content", "Unable to process the requested URL."
-    if isinstance(exc, httpx.HTTPError):
+    if isinstance(exc, (httpx.HTTPError, ConnectionError, socket.gaierror)):
         return 503, "upstream_unavailable", "Upstream platform is temporarily unavailable."
     if isinstance(exc, GalleryMediaError):
         return 502, "media_processing_error", "Failed to process media for gallery delivery."
@@ -282,7 +283,7 @@ class ShortcutJobManager:
         self._jobs: dict[str, _SpoolJob] = {}
         self._job_aliases: dict[str, str] = {}
         self._pinned_jobs: dict[str, _SpoolJob] = {}
-        self._cleanup_tasks: set[asyncio.Task[None]] = set()
+        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
         self._sweeper_task: asyncio.Task[None] | None = None
         self._started: bool = False
         self._shutting_down: bool = False
@@ -294,12 +295,26 @@ class ShortcutJobManager:
     def spool_dir(self) -> Path:
         return self._download_dir / SPOOL_DIR_NAME
 
-    def _schedule_rmtree(self, path: Path) -> asyncio.Task[None]:
-        rm_task = asyncio.create_task(asyncio.to_thread(shutil.rmtree, path, ignore_errors=True))
-        self._cleanup_tasks.add(rm_task)
-        rm_task.add_done_callback(self._cleanup_tasks.discard)
-        rm_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
-        return rm_task
+    def _track_cleanup_task(self, task: asyncio.Task[Any], *, label: str) -> asyncio.Task[Any]:
+        self._cleanup_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            self._cleanup_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                raw_err = redact_error(exc) or type(exc).__name__
+                logger.warning(f"Shortcut cleanup task failed ({label}): {raw_err}")
+
+        task.add_done_callback(_on_done)
+        return task
+
+    def _schedule_rmtree(self, path: Path) -> asyncio.Task[Any]:
+        return self._track_cleanup_task(
+            asyncio.create_task(asyncio.to_thread(shutil.rmtree, path, ignore_errors=True)),
+            label=f"rmtree({path.name})",
+        )
 
     async def _rmtree_async(self, path: Path) -> None:
         rm_task = self._schedule_rmtree(path)
@@ -314,7 +329,10 @@ class ShortcutJobManager:
         self._shutting_down = False
         await self._rmtree_async(self.spool_dir)
         await asyncio.to_thread(self.spool_dir.mkdir, parents=True, exist_ok=True)
-        self._started = True
+        async with self._lock:
+            if self._shutting_down:
+                return
+            self._started = True
         if self._sweeper_task is None or self._sweeper_task.done():
             self._sweeper_task = asyncio.create_task(self._sweep_loop())
 
@@ -329,6 +347,7 @@ class ShortcutJobManager:
                 await sweeper
 
         async with self._lock:
+            self._started = False
             self._shutting_down = True
             tasks: list[asyncio.Task[None]] = []
             for job in list(self._jobs.values()):
@@ -372,26 +391,48 @@ class ShortcutJobManager:
         pinned = sum(job.total_bytes for job in self._pinned_jobs.values())
         return active + pinned
 
+    def _resolve_job_id_locked(self, job_id: str) -> str:
+        cur = job_id
+        seen: set[str] = {cur}
+        while cur in self._job_aliases:
+            nxt = self._job_aliases[cur]
+            if nxt in seen:
+                break
+            seen.add(nxt)
+            cur = nxt
+        return cur
+
+    def _resolve_dedupe_chain_locked(self, job: _SpoolJob) -> _SpoolJob:
+        cur = job
+        seen: set[str] = {cur.job_id}
+        while cur.deduped_to is not None:
+            nxt = cur.deduped_to
+            if nxt.job_id in seen:
+                break
+            seen.add(nxt.job_id)
+            cur = nxt
+        return cur
+
     def _record_job_alias_locked(self, alias_id: str, target_id: str) -> None:
-        self._job_aliases[alias_id] = target_id
+        final_target = self._resolve_job_id_locked(target_id)
+        if final_target == alias_id:
+            return
+        for existing_alias, existing_target in list(self._job_aliases.items()):
+            if existing_target == alias_id:
+                self._job_aliases[existing_alias] = final_target
+        self._job_aliases[alias_id] = final_target
         max_aliases = max(16, self._max_jobs * 4)
         while len(self._job_aliases) > max_aliases:
             oldest_key = next(iter(self._job_aliases))
             self._job_aliases.pop(oldest_key, None)
 
     def _prune_aliases_locked(self) -> None:
-        stale = [alias for alias, target in self._job_aliases.items() if target not in self._jobs]
+        stale = [alias for alias in self._job_aliases if self._resolve_job_id_locked(alias) not in self._jobs]
         for alias in stale:
             self._job_aliases.pop(alias, None)
 
     def _resolve_job_locked(self, job_id: str) -> _SpoolJob | None:
-        job = self._jobs.get(job_id)
-        if job is not None:
-            return job
-        target_id = self._job_aliases.get(job_id)
-        if target_id is not None:
-            return self._jobs.get(target_id)
-        return None
+        return self._jobs.get(self._resolve_job_id_locked(job_id))
 
     def _find_dedupe_job_locked(
         self,
@@ -648,9 +689,13 @@ class ShortcutJobManager:
         capacity_exhausted = False
         job: _SpoolJob | None = None
         async with self._lock:
-            if self._shutting_down:
+            if self._shutting_down or not self._started:
                 return web.json_response(
-                    {"ok": False, "error": "service_unavailable", "message": "Service is shutting down."},
+                    {
+                        "ok": False,
+                        "error": "service_unavailable",
+                        "message": "Service is shutting down." if self._shutting_down else "Service is starting up.",
+                    },
                     status=503,
                 )
             now = self._clock()
@@ -695,39 +740,27 @@ class ShortcutJobManager:
                 try:
                     await asyncio.wait_for(asyncio.shield(job.task), timeout=remaining)
                 except TimeoutError:
-                    if job.deduped_to is not None:
-                        job = job.deduped_to
-                    if not self._token_store.is_active(token_id):
-                        return _unauthorized_response()
-                    if job.retired_reason is not None or self._jobs.get(job.job_id) is not job:
-                        return self._retired_response(job)
-                    return web.json_response(
-                        {
-                            "ok": True,
-                            "job_id": job.job_id,
-                            "status": job.status,
-                            "poll_after_seconds": POLL_AFTER_SECONDS,
-                        },
-                        status=202,
-                    )
+                    break
                 except asyncio.CancelledError:
                     current = asyncio.current_task()
                     if current is not None and current.cancelling() > 0:
                         raise
                     if not self._token_store.is_active(token_id):
                         return _unauthorized_response()
-                    return self._retired_response(job)
-                if job.deduped_to is not None:
-                    job = job.deduped_to
+                    async with self._lock:
+                        job = self._resolve_dedupe_chain_locked(job)
+                        return self._retired_response(job)
+                async with self._lock:
+                    resolved = self._resolve_dedupe_chain_locked(job)
+                if resolved is not job:
+                    job = resolved
                 else:
                     break
-
-        if job.deduped_to is not None:
-            job = job.deduped_to
 
         if not self._token_store.is_active(token_id):
             return _unauthorized_response()
         async with self._lock:
+            job = self._resolve_dedupe_chain_locked(job)
             if job.retired_reason is not None or self._jobs.get(job.job_id) is not job:
                 return self._retired_response(job)
             if job.status in ("queued", "running"):
@@ -903,9 +936,9 @@ class ShortcutJobManager:
                                 if budget_exceeded:
                                     await asyncio.to_thread(norm.path.unlink, True)
                                     raise _JobLimitError(
-                                        413,
-                                        "spool_limit_exceeded",
-                                        "Spool storage capacity exceeded.",
+                                        503,
+                                        "service_unavailable",
+                                        "Spool storage is temporarily busy. Please retry shortly.",
                                     )
 
                                 safe_name = _safe_spool_filename(norm.filename, index=item_idx, used=used_names)
@@ -960,11 +993,14 @@ class ShortcutJobManager:
                     if retired:
                         await self._rmtree_async(job_spool_dir)
         except asyncio.CancelledError:
-            async with self._lock:
-                job.spool_dir = None
-                job.total_bytes = 0
-            with suppress(BaseException):
-                await self._rmtree_async(job_spool_dir)
+            try:
+                async with self._lock:
+                    job.spool_dir = None
+                    job.total_bytes = 0
+            finally:
+                rm_task = self._schedule_rmtree(job_spool_dir)
+                with suppress(BaseException):
+                    await asyncio.shield(rm_task)
             raise
         except Exception as exc:
             with suppress(BaseException):
@@ -1004,8 +1040,17 @@ class ShortcutJobManager:
         job_id = request.match_info["job_id"]
         deferred_dirs: list[Path] = []
         async with self._lock:
+            if self._shutting_down or not self._started:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "service_unavailable",
+                        "message": "Service is shutting down." if self._shutting_down else "Service is starting up.",
+                    },
+                    status=503,
+                )
             now = self._clock()
-            protect_id = self._job_aliases.get(job_id, job_id)
+            protect_id = self._resolve_job_id_locked(job_id)
             self._evict_locked(now=now, protect_job_id=protect_id, deferred_dirs=deferred_dirs)
             job = self._resolve_job_locked(job_id)
             if job is None:
@@ -1059,12 +1104,16 @@ class ShortcutJobManager:
         job: _SpoolJob | None = None
         used_bearer = AUTHENTICATED_TOKEN_ID_KEY in request
         async with self._lock:
-            if self._shutting_down:
+            if self._shutting_down or not self._started:
                 return web.json_response(
-                    {"ok": False, "error": "service_unavailable", "message": "Service is shutting down."},
+                    {
+                        "ok": False,
+                        "error": "service_unavailable",
+                        "message": "Service is shutting down." if self._shutting_down else "Service is starting up.",
+                    },
                     status=503,
                 )
-            protect_id = self._job_aliases.get(job_id, job_id) if used_bearer else job_id
+            protect_id = self._resolve_job_id_locked(job_id) if used_bearer else job_id
             self._evict_locked(now=now, protect_job_id=protect_id, deferred_dirs=deferred_dirs)
             job = self._resolve_job_locked(job_id) if used_bearer else self._jobs.get(job_id)
             if job is None or job.status != "ready" or index >= len(job.items):
@@ -1106,14 +1155,20 @@ class ShortcutJobManager:
         except (ConnectionResetError, OSError):
             pass
         finally:
-            release_task = asyncio.create_task(self._release_stream(job))
-            release_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
-            try:
-                await asyncio.shield(release_task)
-            except asyncio.CancelledError:
-                with suppress(BaseException):
-                    await release_task
-                raise
+            release_task = self._track_cleanup_task(
+                asyncio.create_task(self._release_stream(job)),
+                label=f"release_stream({job.job_id})",
+            )
+            cancelled = False
+            while not release_task.done():
+                try:
+                    await asyncio.shield(release_task)
+                except asyncio.CancelledError:
+                    cancelled = True
+                except BaseException:
+                    break
+            if cancelled:
+                raise asyncio.CancelledError
         return resp
 
 

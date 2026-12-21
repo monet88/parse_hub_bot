@@ -180,7 +180,7 @@ def test_auth_middleware_allowlists_only_get_health_and_bind_all_defaults(
         try:
             base = f"http://127.0.0.1:{endpoint.port}"
             async with aiohttp.ClientSession() as session:
-                # Only GET /health (and explicit allow_anonymous) bypass auth
+                # Only GET /health bypasses auth; allow_anonymous attribute is ignored
                 async with session.get(f"{base}/health") as resp:
                     assert resp.status == 200
                 async with session.post(f"{base}/health") as resp:
@@ -188,7 +188,7 @@ def test_auth_middleware_allowlists_only_get_health_and_bind_all_defaults(
                 async with session.head(f"{base}/health") as resp:
                     assert resp.status == 405
                 async with session.get(f"{base}/public/ping") as resp:
-                    assert resp.status == 200
+                    assert resp.status == 503
 
                 # Unmatched routes keep standard 404
                 async with session.get(f"{base}/unknown/route") as resp:
@@ -196,11 +196,13 @@ def test_auth_middleware_allowlists_only_get_health_and_bind_all_defaults(
                 async with session.get(f"{base}/api/v1/unknown") as resp:
                     assert resp.status == 404
 
-                # Non-/api/v1/ registered route fails closed (503 with 0 tokens, 401 without Bearer)
+                # Non-/api/v1/ registered routes fail closed (503 with 0 tokens, 401 without Bearer)
                 async with session.get(f"{base}/internal/status") as resp:
                     assert resp.status == 503
 
                 _, secret = await store.create("iphone")
+                async with session.get(f"{base}/public/ping") as resp:
+                    assert resp.status == 401
                 async with session.get(f"{base}/internal/status") as resp:
                     assert resp.status == 401
                 async with session.get(
@@ -254,5 +256,49 @@ def test_duplicate_bind_failure_does_not_wipe_active_spool(
             assert active_file.read_bytes() == b"LIVE_SPOOL_CONTENT"
         finally:
             await ep1.stop()
+
+    asyncio.run(scenario())
+
+
+def test_job_handlers_return_503_before_startup_completes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("core.shortcut_tokens.SHORTCUT_TOKENS_FILE", tmp_path / "shortcut_tokens.yaml")
+    store = ShortcutTokenStore()
+    dl_dir = tmp_path / "downloads"
+
+    async def scenario() -> None:
+        _, secret = await store.create("iphone")
+        hdrs = {"Authorization": f"Bearer {secret}"}
+        mgr = ShortcutJobManager(token_store=store, download_dir=dl_dir)
+
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from services.shortcut_api import _DEFER_POST_BIND_KEY, create_shortcut_app
+
+        app = create_shortcut_app(token_store=store, extensions=[create_jobs_extension(mgr)])
+        app[_DEFER_POST_BIND_KEY] = True
+        async with TestClient(TestServer(app)) as client:
+            assert mgr._started is False
+            r_post = await client.post(
+                "/api/v1/jobs",
+                json={"url": "https://www.xiaohongshu.com/explore/startup_race"},
+                headers=hdrs,
+            )
+            assert r_post.status == 503
+            assert (await r_post.json())["error"] == "service_unavailable"
+
+            r_get = await client.get("/api/v1/jobs/anyjob", headers=hdrs)
+            assert r_get.status == 503
+            assert (await r_get.json())["error"] == "service_unavailable"
+
+            r_file = await client.get("/api/v1/jobs/anyjob/files/0", headers=hdrs)
+            assert r_file.status == 503
+            assert (await r_file.json())["error"] == "service_unavailable"
+
+            await mgr.startup()
+            assert mgr._started is True
+            r_get_after = await client.get("/api/v1/jobs/anyjob", headers=hdrs)
+            assert r_get_after.status == 404
 
     asyncio.run(scenario())

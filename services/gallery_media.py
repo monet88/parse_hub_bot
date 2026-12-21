@@ -49,9 +49,30 @@ def _safe_unlink(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+_BACKGROUND_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _track_cleanup_task(task: asyncio.Task[Any], *, label: str) -> asyncio.Task[Any]:
+    _BACKGROUND_CLEANUP_TASKS.add(task)
+
+    def _on_done(done_task: asyncio.Task[Any]) -> None:
+        _BACKGROUND_CLEANUP_TASKS.discard(done_task)
+        if done_task.cancelled():
+            return
+        exc = done_task.exception()
+        if exc is not None:
+            err_msg = redact_secrets(str(exc)) or type(exc).__name__
+            logger.warning(f"Background cleanup task failed ({label}): {err_msg}")
+
+    task.add_done_callback(_on_done)
+    return task
+
+
 async def _rmtree_shielded(path: Path) -> None:
-    rm_task = asyncio.create_task(asyncio.to_thread(shutil.rmtree, path, ignore_errors=True))
-    rm_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+    rm_task = _track_cleanup_task(
+        asyncio.create_task(asyncio.to_thread(shutil.rmtree, path, ignore_errors=True)),
+        label=f"rmtree({path.name})",
+    )
     await asyncio.shield(rm_task)
 
 
@@ -411,8 +432,10 @@ class GalleryMediaNormalizer:
                         except RuntimeError:
                             shutil.rmtree(frames_dir, ignore_errors=True)
                             return
-                        rm = loop.create_task(asyncio.to_thread(shutil.rmtree, frames_dir, ignore_errors=True))
-                        rm.add_done_callback(lambda d: None if d.cancelled() else d.exception())
+                        _track_cleanup_task(
+                            loop.create_task(asyncio.to_thread(shutil.rmtree, frames_dir, ignore_errors=True)),
+                            label=f"rmtree({frames_dir.name})",
+                        )
 
                     extract_task.add_done_callback(_cleanup_on_done)
                     raise

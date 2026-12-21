@@ -74,10 +74,11 @@ def test_sliding_window_rate_limiter_token_and_ip_limits() -> None:
     retry_ip = limiter.check("token_c", "198.51.100.1")
     assert retry_ip is not None and 59.0 <= retry_ip <= 60.0
 
-    # Advancing past window resets both limits
+    # Advancing past window resets both limits and prunes inactive buckets
     now[0] += 60.0
     assert limiter.check("token_a", "198.51.100.1") is None
     assert limiter.check("token_c", "198.51.100.1") is None
+    assert "token_b" not in limiter._token_hits
 
 
 def test_http_rate_limit_per_token_per_ip_and_cf_header(monkeypatch: Any, tmp_path: Path) -> None:

@@ -69,14 +69,28 @@ class SlidingWindowRateLimiter:
         self._clock = clock
         self._token_hits: dict[str, deque[float]] = defaultdict(deque)
         self._ip_hits: dict[str, deque[float]] = defaultdict(deque)
+        self._last_sweep = self._clock()
 
     def _prune(self, bucket: deque[float], cutoff: float) -> None:
         while bucket and bucket[0] <= cutoff:
             bucket.popleft()
 
+    def _prune_map(self, hits: dict[str, deque[float]], cutoff: float) -> None:
+        stale_keys: list[str] = []
+        for key, bucket in hits.items():
+            self._prune(bucket, cutoff)
+            if not bucket:
+                stale_keys.append(key)
+        for key in stale_keys:
+            del hits[key]
+
     def check(self, token_id: str, client_ip: str) -> float | None:
         now = self._clock()
         cutoff = now - self._window_seconds
+        if now - self._last_sweep >= self._window_seconds:
+            self._prune_map(self._token_hits, cutoff)
+            self._prune_map(self._ip_hits, cutoff)
+            self._last_sweep = now
 
         token_bucket = self._token_hits[token_id]
         ip_bucket = self._ip_hits[client_ip]
@@ -90,6 +104,10 @@ class SlidingWindowRateLimiter:
             waits.append(max(0.0, self._window_seconds - (now - ip_bucket[0])))
 
         if waits:
+            if not token_bucket:
+                self._token_hits.pop(token_id, None)
+            if not ip_bucket:
+                self._ip_hits.pop(client_ip, None)
             return max(waits)
 
         token_bucket.append(now)

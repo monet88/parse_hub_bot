@@ -771,3 +771,77 @@ def test_default_jobs_extension_and_bot_unconditional_spool_wipe(monkeypatch: An
     asyncio.run(b.stop())
     assert not spool.exists()
     assert keep.exists()  # debug_skip_cleanup=True kept non-spool files
+
+
+def test_waiting_create_job_handles_concurrent_eviction_and_cancel(monkeypatch: Any, tmp_path: Path) -> None:
+    monkeypatch.setattr("core.shortcut_tokens.SHORTCUT_TOKENS_FILE", tmp_path / "tokens.yaml")
+    store = ShortcutTokenStore()
+    dl_dir = tmp_path / "downloads"
+
+    started = asyncio.Event()
+    call_count = [0]
+
+    class WaitingParseService(FakeParseService):
+        async def parse(self, url: str) -> Any:
+            call_count[0] += 1
+            started.set()
+            await asyncio.Future()
+
+    urls = [
+        "https://www.xiaohongshu.com/explore/evict_wait_1",
+        "https://www.xiaohongshu.com/explore/evict_wait_2",
+    ]
+    ps = WaitingParseService(raw_url_map={u: u for u in urls}, parse_map={})
+
+    async def scenario() -> None:
+        _, secret = await store.create("iphone")
+        manager = ShortcutJobManager(
+            token_store=store,
+            parse_service_factory=lambda: ps,  # type: ignore[arg-type, return-value]
+            normalizer_factory=lambda out: FakeNormalizer(out),  # type: ignore[arg-type, return-value]
+            download_dir=dl_dir,
+        )
+        app = create_shortcut_app(token_store=store, extensions=[create_jobs_extension(manager)])
+        async with TestClient(TestServer(app)) as client:
+            req_task = asyncio.create_task(
+                client.post(
+                    "/api/v1/jobs?wait=5",
+                    json={"url": urls[0]},
+                    headers={"Authorization": f"Bearer {secret}"},
+                )
+            )
+            await started.wait()
+            await asyncio.sleep(0.01)
+
+            async with manager._lock:
+                job = next(iter(manager._jobs.values()))
+                manager._retire_job_locked(job)
+
+            resp = await req_task
+            assert resp.status == 404
+            body = await resp.json()
+            assert body == {"ok": False, "error": "not_found", "message": "Job not found or expired."}
+
+            started.clear()
+            req_task2 = asyncio.create_task(
+                client.post(
+                    "/api/v1/jobs?wait=5",
+                    json={"url": urls[1]},
+                    headers={"Authorization": f"Bearer {secret}"},
+                )
+            )
+            await started.wait()
+            await asyncio.sleep(0.01)
+
+            async with manager._lock:
+                job2 = next(iter(manager._jobs.values()))
+                assert job2.task is not None
+                job2.task.cancel()
+
+            resp2 = await req_task2
+            assert resp2.status == 503
+            body2 = await resp2.json()
+            assert body2["ok"] is False
+            assert body2["error"] == "job_evicted"
+
+    asyncio.run(scenario())

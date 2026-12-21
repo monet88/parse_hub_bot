@@ -486,6 +486,23 @@ class ShortcutJobManager:
                     },
                     status=202,
                 )
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    raise
+                if self._jobs.get(job.job_id) is not job:
+                    return web.json_response(
+                        {"ok": False, "error": "not_found", "message": "Job not found or expired."},
+                        status=404,
+                    )
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "job_evicted",
+                        "message": "Download job was cancelled or evicted before completion.",
+                    },
+                    status=503,
+                )
 
         if job.status in ("queued", "running"):
             return web.json_response(

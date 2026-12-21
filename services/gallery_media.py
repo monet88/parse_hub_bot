@@ -98,6 +98,16 @@ async def _drain_stream(stream: asyncio.StreamReader | None, *, max_bytes: int |
     return bytes(buf)
 
 
+_H264_VIDEO_ARGS = (
+    "-vf",
+    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+    "-c:v",
+    "libx264",
+    "-pix_fmt",
+    "yuv420p",
+)
+
+
 class GalleryMediaNormalizer:
     """Normalize downloaded media into iOS Photos-compatible files."""
 
@@ -180,7 +190,7 @@ class GalleryMediaNormalizer:
                 cmd.extend(["-tag:v", "hvc1"])
             cmd.extend(["-c:a", "aac", "-b:a", "192k"])
         else:
-            cmd.extend(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            cmd.extend(_H264_VIDEO_ARGS)
             if acodec is not None:
                 cmd.extend(["-c:a", "aac", "-b:a", "192k"])
             else:
@@ -249,12 +259,12 @@ class GalleryMediaNormalizer:
         if fmt in _PASSTHROUGH_FORMATS:
             ext, content_type = _PASSTHROUGH_FORMATS[fmt]
             dest = self._output_path(index, ext)
-            await asyncio.to_thread(self._atomic_copy_sync, src, dest)
+            await asyncio.to_thread(self._atomic_copy_sync, src, dest, index=index)
             return self._build_item(dest, kind="image", content_type=content_type)
 
         dest = self._output_path(index, ".jpg")
         try:
-            await asyncio.to_thread(self._convert_image_to_jpeg_sync, src, dest)
+            await asyncio.to_thread(self._convert_image_to_jpeg_sync, src, dest, index=index)
         except (OSError, SyntaxError, ValueError):
             return await self._ffmpeg_image_to_jpeg(src, index=index)
         return self._build_item(dest, kind="image", content_type="image/jpeg")
@@ -265,23 +275,7 @@ class GalleryMediaNormalizer:
         try:
             try:
                 await self._run_subprocess(
-                    "ffmpeg",
-                    "-nostats",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    str(src),
-                    "-vf",
-                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                    "-c:v",
-                    "libx264",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-an",
-                    "-movflags",
-                    "+faststart",
-                    "-y",
-                    str(tmp),
+                    *self._build_h264_mp4_cmd(["-i", str(src)], tmp),
                     timeout=self.ffmpeg_timeout,
                 )
             except GalleryMediaError:
@@ -302,29 +296,30 @@ class GalleryMediaNormalizer:
         try:
             fps = await asyncio.to_thread(self._extract_webp_frames_sync, src, frames_dir)
             await self._run_subprocess(
-                "ffmpeg",
-                "-nostats",
-                "-loglevel",
-                "error",
-                "-framerate",
-                f"{fps:.3f}",
-                "-i",
-                str(frames_dir / "frame_%05d.png"),
-                "-vf",
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-an",
-                "-movflags",
-                "+faststart",
-                "-y",
-                str(tmp_mp4),
+                *self._build_h264_mp4_cmd(
+                    ["-framerate", f"{fps:.3f}", "-i", str(frames_dir / "frame_%05d.png")],
+                    tmp_mp4,
+                ),
                 timeout=self.ffmpeg_timeout,
             )
         finally:
             shutil.rmtree(frames_dir, ignore_errors=True)
+
+    @staticmethod
+    def _build_h264_mp4_cmd(input_args: list[str], output: Path) -> list[str]:
+        return [
+            "ffmpeg",
+            "-nostats",
+            "-loglevel",
+            "error",
+            *input_args,
+            *_H264_VIDEO_ARGS,
+            "-an",
+            "-movflags",
+            "+faststart",
+            "-y",
+            str(output),
+        ]
 
     @staticmethod
     def _extract_webp_frames_sync(src: Path, frames_dir: Path) -> float:
@@ -428,8 +423,8 @@ class GalleryMediaNormalizer:
             is_animated = bool(getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1)
             return fmt, is_animated
 
-    def _atomic_copy_sync(self, src: Path, dest: Path) -> None:
-        tmp = self._temp_path(0, dest.suffix)
+    def _atomic_copy_sync(self, src: Path, dest: Path, *, index: int = 0) -> None:
+        tmp = self._temp_path(index, dest.suffix)
         try:
             shutil.copyfile(src, tmp)
             os.replace(tmp, dest)
@@ -437,8 +432,8 @@ class GalleryMediaNormalizer:
             tmp.unlink(missing_ok=True)
             raise
 
-    def _convert_image_to_jpeg_sync(self, src: Path, dest: Path) -> None:
-        tmp = self._temp_path(0, ".jpg")
+    def _convert_image_to_jpeg_sync(self, src: Path, dest: Path, *, index: int = 0) -> None:
+        tmp = self._temp_path(index, ".jpg")
         try:
             with Image.open(src) as opened:
                 img = ImageOps.exif_transpose(opened)

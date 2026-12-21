@@ -11,16 +11,23 @@ _DL_TICKET_RE = re.compile(r"([?&]dl=)[^&\s\"'<>]+")
 
 def _configured_shortcut_tokens() -> list[str]:
     secrets: list[str] = []
+    min_len = 16
+    try:
+        from core.config import SHORTCUT_MIN_TOKEN_LENGTH
+
+        min_len = SHORTCUT_MIN_TOKEN_LENGTH
+    except Exception:
+        pass
     try:
         from core import bs
 
-        secrets.extend(v for v in bs.shortcut_api_tokens.values() if isinstance(v, str) and len(v) >= 16)
+        secrets.extend(v for v in bs.shortcut_api_tokens.values() if isinstance(v, str) and len(v) >= min_len)
     except Exception:
         pass
     try:
         from core.shortcut_tokens import shortcut_token_store
 
-        secrets.extend(v for v in shortcut_token_store.active_secrets() if isinstance(v, str) and len(v) >= 16)
+        secrets.extend(v for v in shortcut_token_store.active_secrets() if isinstance(v, str) and len(v) >= min_len)
     except Exception:
         pass
     return secrets

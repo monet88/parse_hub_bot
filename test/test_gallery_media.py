@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from parsehub.types import AniFile, ImageFile, LivePhotoFile, MusicFile, VideoFile
+from PIL import Image
+
+from services.gallery_media import (
+    GalleryMediaError,
+    GalleryMediaNormalizer,
+    UnsupportedGalleryMediaError,
+)
+
+
+def _ffprobe_json(path: Path) -> dict[str, Any]:
+    res = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data: dict[str, Any] = json.loads(res.stdout)
+    return data
+
+
+def test_heif_opener_registered_and_music_rejected(tmp_path: Path) -> None:
+    assert "HEIF" in Image.OPEN
+
+    audio_path = tmp_path / "track.mp3"
+    audio_path.write_bytes(b"fake-mp3")
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+
+    with pytest.raises(UnsupportedGalleryMediaError):
+        asyncio.run(normalizer.normalize_media_file(MusicFile(path=audio_path)))
+
+
+@pytest.mark.parametrize(
+    ("fmt", "ext", "expected_ct", "size"),
+    [
+        ("JPEG", ".jpg", "image/jpeg", (1200, 4000)),
+        ("PNG", ".png", "image/png", (3000, 100)),
+        ("GIF", ".gif", "image/gif", (400, 400)),
+    ],
+)
+def test_passthrough_preserves_full_resolution_jpeg_png_gif(
+    tmp_path: Path,
+    fmt: str,
+    ext: str,
+    expected_ct: str,
+    size: tuple[int, int],
+) -> None:
+    src = tmp_path / f"sample{ext}"
+    img = Image.new("RGB", size, (12, 34, 56))
+    img.save(src, format=fmt)
+
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    item = asyncio.run(normalizer.normalize_media_file(ImageFile(path=src), index=2))
+
+    assert item.kind == "image"
+    assert item.content_type == expected_ct
+    assert item.path.exists()
+    assert item.size_bytes == item.path.stat().st_size
+    with Image.open(item.path) as out_img:
+        assert out_img.format == fmt
+        assert out_img.size == size
+
+
+def test_static_webp_exif_and_alpha_converted_to_white_bg_full_res_jpeg(tmp_path: Path) -> None:
+    src = tmp_path / "tall_alpha.webp"
+    # 80x2800 RGBA image; top half transparent, bottom half red; EXIF Orientation=6 (90 deg CW -> 2800x80)
+    img = Image.new("RGBA", (80, 2800), (0, 0, 0, 0))
+    for x in range(80):
+        for y in range(1400, 2800):
+            img.putpixel((x, y), (255, 0, 0, 255))
+    exif = Image.Exif()
+    exif[274] = 6  # Orientation: Rotate 90 CW
+    img.save(src, format="WEBP", exif=exif.tobytes())
+
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    item = asyncio.run(normalizer.normalize_image(src, index=0))
+
+    assert item.kind == "image"
+    assert item.content_type == "image/jpeg"
+    assert item.path.suffix == ".jpg"
+    with Image.open(item.path) as out:
+        assert out.format == "JPEG"
+        assert out.mode == "RGB"
+        assert out.size == (2800, 80)
+        # Transparent region composited onto white (255, 255, 255)
+        # After 90 CW rotation (transpose ROTATE_270), top half (y < 1400) moves to right half (x >= 1400)
+        px1 = out.getpixel((2700, 40))
+        assert isinstance(px1, tuple)
+        assert px1 > (240, 240, 240)
+        px2 = out.getpixel((100, 40))
+        assert isinstance(px2, tuple)
+        assert px2[0] > 200 and px2[1] < 30 and px2[2] < 30
+
+
+@pytest.mark.parametrize(("fmt", "ext"), [("HEIF", ".heic"), ("AVIF", ".avif")])
+def test_heif_and_avif_converted_to_full_res_jpeg(tmp_path: Path, fmt: str, ext: str) -> None:
+    src = tmp_path / f"photo{ext}"
+    img = Image.new("RGB", (120, 90), (10, 120, 220))
+    img.save(src, format=fmt)
+
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    item = asyncio.run(normalizer.normalize_image(src, index=1))
+
+    assert item.kind == "image"
+    assert item.content_type == "image/jpeg"
+    with Image.open(item.path) as out:
+        assert out.format == "JPEG"
+        assert out.size == (120, 90)
+
+
+def test_broken_image_uses_ffmpeg_fallback_and_garbage_cleans_temp(tmp_path: Path) -> None:
+    # Create a valid BMP (not in passthrough) or a JPEG with corrupted/non-Pillow-openable wrapper?
+    # Even simpler: create a valid PNG, then test a file that Pillow cannot open (e.g. raw BMP or monkeypatched)
+    # Wait: BMP IS openable by Pillow and will convert via Pillow!
+    # To exercise ffmpeg fallback deterministically: create a 1-frame MP4/PPM or corrupt Pillow open?
+    # Actually, a 1-frame .y4m or .yuv? No, ffmpeg reads .ppm/.bmp; or we can write a valid JPEG and truncate
+    # a trailing byte or test with a valid image where Image.open raises OSError.
+    # Let's test real ffmpeg fallback with a valid Y4M (YUV4MPEG2) single-frame file (ffmpeg decodes it, Pillow cannot)!
+    src = tmp_path / "broken.jpg"
+    # Valid 4x4 YUV4MPEG2 frame (Pillow cannot identify Y4M, ffmpeg decodes it to JPEG)
+    y4m_header = b"YUV4MPEG2 W4 H4 F25:1 Ip A0:0 C420\nFRAME\n"
+    y4m_data = bytes([128] * (4 * 4 + 2 * 2 + 2 * 2))
+    src.write_bytes(y4m_header + y4m_data)
+
+    out_dir = tmp_path / "out"
+    normalizer = GalleryMediaNormalizer(out_dir)
+    item = asyncio.run(normalizer.normalize_image(src, index=3))
+
+    assert item.kind == "image"
+    assert item.content_type == "image/jpeg"
+    with Image.open(item.path) as out:
+        assert out.format == "JPEG"
+        assert out.size == (4, 4)
+
+    # Completely unreadable garbage raises GalleryMediaError and leaves no temp files
+    bad = tmp_path / "garbage.jpg"
+    bad.write_bytes(b"not an image at all")
+    with pytest.raises(GalleryMediaError):
+        asyncio.run(normalizer.normalize_image(bad, index=4))
+    assert not list(out_dir.glob(".tmp_*"))
+
+
+def test_animated_webp_transcoded_to_even_h264_mp4(tmp_path: Path) -> None:
+    src = tmp_path / "anim.webp"
+    f1 = Image.new("RGB", (65, 49), (255, 0, 0))
+    f2 = Image.new("RGB", (65, 49), (0, 255, 0))
+    f1.save(src, format="WEBP", save_all=True, append_images=[f2], duration=100, loop=0)
+
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    item = asyncio.run(normalizer.normalize_image(src, index=5))
+
+    assert item.kind == "video"
+    assert item.content_type == "video/mp4"
+    assert item.path.suffix == ".mp4"
+    info = _ffprobe_json(item.path)
+    assert "mp4" in info["format"]["format_name"]
+    vstream = next(s for s in info["streams"] if s["codec_type"] == "video")
+    assert vstream["codec_name"] == "h264"
+    assert vstream["pix_fmt"] == "yuv420p"
+    assert vstream["width"] % 2 == 0
+    assert vstream["height"] % 2 == 0
+
+
+def _gen_video(path: Path, *ffmpeg_args: str) -> None:
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", *ffmpeg_args, str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _has_faststart(mp4_path: Path) -> bool:
+    data = mp4_path.read_bytes()
+    moov = data.find(b"moov")
+    mdat = data.find(b"mdat")
+    return moov != -1 and mdat != -1 and moov < mdat
+
+
+def test_video_h264_aac_and_silent_stream_copy(tmp_path: Path) -> None:
+    h264_aac = tmp_path / "h264_aac.mkv"
+    _gen_video(
+        h264_aac,
+        "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.3",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    )
+    h264_silent = tmp_path / "h264_silent.mkv"
+    _gen_video(
+        h264_silent,
+        "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.3",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
+    )
+
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    item1 = asyncio.run(normalizer.normalize_media_file(VideoFile(path=h264_aac), index=0))
+    item2 = asyncio.run(normalizer.normalize_media_file(VideoFile(path=h264_silent), index=1))
+
+    for item, expect_audio in [(item1, True), (item2, False)]:
+        assert item.kind == "video"
+        assert item.content_type == "video/mp4"
+        assert _has_faststart(item.path)
+        info = _ffprobe_json(item.path)
+        vstream = next(s for s in info["streams"] if s["codec_type"] == "video")
+        assert vstream["codec_name"] == "h264"
+        assert vstream["pix_fmt"] == "yuv420p"
+        astreams = [s for s in info["streams"] if s["codec_type"] == "audio"]
+        if expect_audio:
+            assert astreams and astreams[0]["codec_name"] == "aac"
+        else:
+            assert not astreams
+
+
+def test_video_hevc_hev1_retagged_to_hvc1(tmp_path: Path) -> None:
+    hevc_hev1 = tmp_path / "hevc_hev1.mp4"
+    _gen_video(
+        hevc_hev1,
+        "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.3",
+        "-c:v", "libx265", "-tag:v", "hev1", "-an",
+    )
+    src_info = _ffprobe_json(hevc_hev1)
+    src_v = next(s for s in src_info["streams"] if s["codec_type"] == "video")
+    assert src_v["codec_tag_string"] == "hev1"
+
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    item = asyncio.run(normalizer.normalize_video(hevc_hev1, index=2))
+
+    assert item.kind == "video"
+    assert _has_faststart(item.path)
+    out_info = _ffprobe_json(item.path)
+    out_v = next(s for s in out_info["streams"] if s["codec_type"] == "video")
+    assert out_v["codec_name"] == "hevc"
+    assert out_v["codec_tag_string"] == "hvc1"
+
+
+def test_video_compatible_video_with_incompatible_audio_transcodes_audio_only(tmp_path: Path) -> None:
+    src = tmp_path / "h264_opus.mkv"
+    _gen_video(
+        src,
+        "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.3",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "libopus",
+    )
+
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    item = asyncio.run(normalizer.normalize_video(src, index=3))
+
+    assert item.kind == "video"
+    assert _has_faststart(item.path)
+    info = _ffprobe_json(item.path)
+    vstream = next(s for s in info["streams"] if s["codec_type"] == "video")
+    astream = next(s for s in info["streams"] if s["codec_type"] == "audio")
+    assert vstream["codec_name"] == "h264"
+    assert astream["codec_name"] == "aac"
+
+
+def test_video_vp9_opus_odd_dimensions_transcodes_to_even_h264_aac(tmp_path: Path) -> None:
+    src = tmp_path / "vp9_odd.webm"
+    _gen_video(
+        src,
+        "-f", "lavfi", "-i", "testsrc=size=65x49:rate=10:duration=0.3",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+        "-c:v", "libvpx-vp9", "-c:a", "libopus",
+    )
+
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    item = asyncio.run(normalizer.normalize_video(src, index=4))
+
+    assert item.kind == "video"
+    assert _has_faststart(item.path)
+    info = _ffprobe_json(item.path)
+    vstream = next(s for s in info["streams"] if s["codec_type"] == "video")
+    astream = next(s for s in info["streams"] if s["codec_type"] == "audio")
+    assert vstream["codec_name"] == "h264"
+    assert vstream["pix_fmt"] == "yuv420p"
+    assert vstream["width"] % 2 == 0
+    assert vstream["height"] % 2 == 0
+    assert astream["codec_name"] == "aac"
+
+
+def test_live_photo_selects_video_path_and_ani_file_routes_by_container(tmp_path: Path) -> None:
+    cover = tmp_path / "cover.jpg"
+    Image.new("RGB", (64, 64), (0, 128, 255)).save(cover, format="JPEG")
+    motion = tmp_path / "motion.mov"
+    _gen_video(
+        motion,
+        "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.3",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
+    )
+    ani_mp4 = tmp_path / "ani.mp4"
+    _gen_video(
+        ani_mp4,
+        "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.3",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
+    )
+
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    live_item = asyncio.run(
+        normalizer.normalize_media_file(LivePhotoFile(path=cover, video_path=motion), index=5)
+    )
+    assert live_item.kind == "video"
+    assert live_item.content_type == "video/mp4"
+
+    ani_item = asyncio.run(normalizer.normalize_media_file(AniFile(path=ani_mp4), index=6))
+    assert ani_item.kind == "video"
+    assert ani_item.content_type == "video/mp4"
+
+    with pytest.raises(UnsupportedGalleryMediaError):
+        asyncio.run(normalizer.normalize_media_file(LivePhotoFile(path=cover, video_path=None, duration=1), index=7))
+
+
+def test_ffmpeg_timeout_terminates_process_and_cleans_temp_artifacts(tmp_path: Path) -> None:
+    src = tmp_path / "vp9.webm"
+    _gen_video(
+        src,
+        "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.3",
+        "-c:v", "libvpx-vp9", "-an",
+    )
+    out_dir = tmp_path / "out"
+    normalizer = GalleryMediaNormalizer(out_dir, probe_timeout=10.0, ffmpeg_timeout=0.001)
+
+    with pytest.raises(GalleryMediaError, match="timed out"):
+        asyncio.run(normalizer.normalize_video(src, index=8))
+
+    assert not list(out_dir.glob(".tmp_*"))
+    assert not (out_dir / "item_008.mp4").exists()

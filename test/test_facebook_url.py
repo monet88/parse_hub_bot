@@ -839,6 +839,10 @@ def test_canonicalize_accepts_locale_mobile_hosts_and_plural_reels(raw: str, exp
         "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com",
         "https://l.facebook.com/watch/?v=123",
         "https://lm.facebook.com/watch/?v=123",
+        "https://ad.facebook.com/watch/?v=123",
+        "https://dl.facebook.com/watch/?v=123",
+        "https://fb.facebook.com/watch/?v=123",
+        "https://xx-yy.facebook.com/reel/123",
         "https://developers.facebook.com/watch/?v=123",
         "https://graph.facebook.com/reel/123",
         "https://a.b.facebook.com/reel/123",
@@ -856,6 +860,8 @@ def test_rejects_link_shim_non_web_subdomains_and_invalid_reels(bad_url: str) ->
     [
         "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com",
         "https://lm.facebook.com/l.php?u=https%3A%2F%2Fexample.com",
+        "https://ad.facebook.com/watch/?v=123",
+        "https://xx-yy.facebook.com/reel/123",
         "https://developers.facebook.com/docs/",
     ],
 )
@@ -869,3 +875,65 @@ def test_is_facebook_url_and_resolver_reject_link_shim_and_non_web_hosts(shim_ur
         asyncio.run(
             resolve_facebook_url("https://www.facebook.com/share/v/abc/", transport=httpx.MockTransport(handler))
         )
+
+
+def test_resolver_falls_back_to_utf8_on_unknown_charset() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=bogus"},
+            content=b'<meta property="og:url" content="https://www.facebook.com/reel/555">',
+            request=request,
+        )
+
+    out = asyncio.run(
+        resolve_facebook_url("https://www.facebook.com/share/v/abc/", transport=httpx.MockTransport(handler))
+    )
+    assert out == "https://www.facebook.com/reel/555"
+
+
+def test_resolver_fb_watch_login_redirect_does_not_blame_unsent_cookie() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("cookie") is None
+        return httpx.Response(
+            302,
+            headers={"location": "https://www.facebook.com/login/?next=https%3A%2F%2Fwww.facebook.com%2Freel%2F1"},
+            request=request,
+        )
+
+    with pytest.raises(LoginRequiredError) as exc_info:
+        asyncio.run(
+            resolve_facebook_url(
+                "https://fb.watch/abc/",
+                cookie="c_user=111111; xs=secretvalue123",
+                transport=httpx.MockTransport(handler),
+            )
+        )
+    assert exc_info.value.cookie is None
+
+
+def test_resolver_checkpoint_prefix_boundary_not_login_wall() -> None:
+    def video_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers={"location": "https://www.facebook.com/checkpointfoo/videos/123"},
+            request=request,
+        )
+
+    out = asyncio.run(
+        resolve_facebook_url("https://www.facebook.com/share/v/abc/", transport=httpx.MockTransport(video_handler))
+    )
+    assert out == "https://www.facebook.com/checkpointfoo/videos/123"
+
+    def root_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers={"location": "https://www.facebook.com/checkpointfoo"},
+            request=request,
+        )
+
+    with pytest.raises(UnsupportedError) as exc_info:
+        asyncio.run(
+            resolve_facebook_url("https://www.facebook.com/share/v/abc/", transport=httpx.MockTransport(root_handler))
+        )
+    assert not isinstance(exc_info.value, LoginRequiredError)

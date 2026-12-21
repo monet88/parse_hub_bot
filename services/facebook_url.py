@@ -13,6 +13,85 @@ MAX_RESOLVE_HTML_BYTES = 2 * 1024 * 1024
 _FB_ID_RE = re.compile(r"(?:pfbid[A-Za-z0-9]+|\d+)")
 _REEL_ID_RE = re.compile(r"\d+")
 _GROUP_SUBPATH_RE = re.compile(r"[\da-f]+")
+_LOCALE_SUBDOMAINS = frozenset(
+    {
+        "ar-ar",
+        "bg-bg",
+        "bn-in",
+        "cs-cz",
+        "da-dk",
+        "de-de",
+        "el-gr",
+        "en-gb",
+        "en-us",
+        "es-es",
+        "es-la",
+        "fa-ir",
+        "fi-fi",
+        "fr-ca",
+        "fr-fr",
+        "he-il",
+        "hi-in",
+        "hr-hr",
+        "hu-hu",
+        "id-id",
+        "it-it",
+        "ja-jp",
+        "km-kh",
+        "ko-kr",
+        "ms-my",
+        "nb-no",
+        "nl-nl",
+        "pl-pl",
+        "pt-br",
+        "pt-pt",
+        "ro-ro",
+        "ru-ru",
+        "sk-sk",
+        "sv-se",
+        "ta-in",
+        "th-th",
+        "tl-ph",
+        "tr-tr",
+        "uk-ua",
+        "ur-pk",
+        "vi-vn",
+        "zh-cn",
+        "zh-hk",
+        "zh-tw",
+        "ar",
+        "cs",
+        "da",
+        "de",
+        "el",
+        "en",
+        "es",
+        "fa",
+        "fi",
+        "fr",
+        "he",
+        "hi",
+        "hu",
+        "id",
+        "it",
+        "ja",
+        "ko",
+        "ms",
+        "nl",
+        "no",
+        "pl",
+        "pt",
+        "ro",
+        "ru",
+        "sv",
+        "th",
+        "tl",
+        "tr",
+        "uk",
+        "vi",
+        "zh",
+    }
+)
 _CANONICAL_HOSTS = frozenset(
     {
         "facebook.com",
@@ -21,10 +100,9 @@ _CANONICAL_HOSTS = frozenset(
         "web.facebook.com",
         "mbasic.facebook.com",
         "touch.facebook.com",
+        *(f"{locale}.facebook.com" for locale in _LOCALE_SUBDOMAINS),
     }
 )
-_LINK_SHIM_HOSTS = frozenset({"l.facebook.com", "lm.facebook.com"})
-_LOCALE_HOST_RE = re.compile(r"^[a-z]{2}(?:-[a-z]{2})?\.facebook\.com$")
 
 _RESOLVER_HEADERS = {
     "User-Agent": UA,
@@ -57,9 +135,7 @@ def _with_scheme(url: str) -> str:
 
 def _is_canonical_facebook_host(host: str) -> bool:
     host = (host or "").lower().rstrip(".")
-    if host in _LINK_SHIM_HOSTS:
-        return False
-    return host in _CANONICAL_HOSTS or bool(_LOCALE_HOST_RE.fullmatch(host))
+    return host in _CANONICAL_HOSTS
 
 
 def _host_is_facebook(host: str) -> bool:
@@ -121,7 +197,7 @@ def _is_static_photo_or_profile(lower_path: str) -> bool:
 
 
 def _is_login_or_checkpoint_path(lower_path: str) -> bool:
-    return lower_path in ("/login", "/login.php") or lower_path.startswith(("/login/", "/checkpoint"))
+    return lower_path in ("/login", "/login.php", "/checkpoint") or lower_path.startswith(("/login/", "/checkpoint/"))
 
 
 def _is_login_or_checkpoint_url(url: str) -> bool:
@@ -335,11 +411,20 @@ async def _read_capped_html(response: httpx.Response, max_bytes: int) -> str:
         except ValueError:
             pass
     buf = bytearray()
-    async for chunk in response.aiter_bytes():
+    async for chunk in response.aiter_bytes(chunk_size=65536):
         if len(buf) + len(chunk) > max_bytes:
             raise _invalid()
         buf.extend(chunk)
-    return buf.decode(response.encoding or "utf-8", errors="replace")
+    encoding = response.encoding or "utf-8"
+    try:
+        return buf.decode(encoding, errors="replace")
+    except LookupError:
+        return buf.decode("utf-8", errors="replace")
+
+
+def _receives_facebook_cookie(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    return host == "facebook.com" or host.endswith(".facebook.com")
 
 
 async def resolve_facebook_url(
@@ -357,6 +442,7 @@ async def resolve_facebook_url(
     jar = _cookie_jar(cookie)
     visited: set[str] = set()
     hops = 0
+    cookie_sent = False
 
     async with httpx.AsyncClient(
         cookies=jar,
@@ -369,12 +455,15 @@ async def resolve_facebook_url(
         while True:
             if not is_short_share_url(current):
                 if hops > 0 and _is_login_or_checkpoint_url(current):
-                    raise _login_required(cookie)
+                    raise _login_required(cookie if cookie_sent else None)
                 return canonicalize_facebook_url(current)
             key = current.split("#", 1)[0]
             if key in visited:
                 raise _invalid()
             visited.add(key)
+
+            if cookie and _receives_facebook_cookie(current):
+                cookie_sent = True
 
             try:
                 async with client.stream("GET", current) as response:

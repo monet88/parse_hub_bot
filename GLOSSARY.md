@@ -1,6 +1,6 @@
 # ParseHubBot
 
-A private, allowlisted Telegram media inbox in which a small trusted team shares links and receives playable videos.
+A private media downloader combining an allowlisted Telegram bot and a token-gated iOS Shortcut service under one shared fetch identity.
 
 ## Language
 
@@ -11,7 +11,7 @@ The person who operates the bot and controls its **Shared platform credentials**
 _Avoid_: operator, maintainer
 
 **Administrator**:
-A Telegram user authorized to run administrative commands and manage **Shared platform credentials** and the **Parse allowlist**, without that role implying membership in the **Parse allowlist**.
+A Telegram user authorized to run administrative commands and manage **Shared platform credentials**, the **Parse allowlist**, and **Shortcut tokens**, without that role implying membership in the **Parse allowlist**.
 _Avoid_: admin, superuser
 
 **Parse allowlist**:
@@ -67,7 +67,7 @@ One of the media sources the bot accepts: TikTok, Douyin, Xiaohongshu, Facebook,
 _Avoid_: provider, service
 
 **Parse request**:
-A **Team member**'s submission of a URL or **Share text** for resolution, parsing, and delivery.
+A **Team member**'s or **Shortcut caller**'s submission of a URL or **Share text** for resolution, parsing, and delivery.
 _Avoid_: download request, query
 
 **Share text**:
@@ -103,3 +103,25 @@ _Avoid_: original mode, file mode
 **User cache scope**:
 The per-user isolation boundary for cached results across message, inline, and guest flows, identified by Telegram user and **Canonical URL**. A cached result can be replayed only inside the **Team member**'s own scope. In-flight deduplication, where enabled (currently the message preview flow), uses the same scope.
 _Avoid_: global cache, shared cache key
+
+### Shortcut access and delivery
+
+**Shortcut caller**:
+Anyone holding a valid **Shortcut token** — whether the **Owner**, a **Team member**, or an invited external guest — who submits links from iOS Shortcuts under the **Shared fetch identity**.
+_Avoid_: public user, anonymous user, shortcut user
+
+**Shortcut token**:
+A named, revocable access credential issued by an **Administrator** that authorizes a **Shortcut caller** to use the **Shortcut endpoint**.
+_Avoid_: API key, password, session cookie
+
+**Shortcut endpoint**:
+The separate, token-authenticated external HTTP boundary — isolated from the loopback-only **Cookie sync endpoint** — through which a **Shortcut caller** starts **Download jobs** and retrieves **Gallery media**.
+_Avoid_: webhook, cookie endpoint, public API
+
+**Download job**:
+A short-lived, asynchronous media retrieval run initiated by a **Shortcut caller** for a **Candidate URL**, yielding a manifest of **Gallery media** items that are automatically deleted after expiry.
+_Avoid_: cache entry, queue task, sync request
+
+**Gallery media**:
+Output photos and videos prepared for direct saving into iOS Photos without Telegram-specific image splitting, downscaling, or video chunking.
+_Avoid_: Preview, Raw mode, Telegram media

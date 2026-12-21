@@ -691,7 +691,12 @@ class ShortcutJobManager:
 
 
 def create_jobs_extension(manager: ShortcutJobManager | None = None) -> ShortcutExtension:
-    job_manager = manager if manager is not None else ShortcutJobManager()
+    if manager is not None:
+        job_manager = manager
+    else:
+        from services.shortcut_rate_limit import make_post_job_rate_limit_guard
+
+        job_manager = ShortcutJobManager(post_job_guard=make_post_job_rate_limit_guard())
 
     async def get_file_handler(request: web.Request) -> web.StreamResponse:
         return await job_manager.handle_get_file(request)

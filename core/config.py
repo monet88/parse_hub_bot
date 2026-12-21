@@ -80,6 +80,10 @@ class BotSettings(BaseSettings):
     shortcut_api_tokens: Annotated[dict[str, str], NoDecode] = Field(
         default_factory=dict, description="Shortcut API 令牌, JSON 对象: 名称 -> 密钥"
     )
+    shortcut_trust_cf_header: bool = Field(
+        default=False,
+        description="仅在使用 Cloudflared Tunnel 转发 Shortcut API 时启用，信任 CF-Connecting-IP",
+    )
 
     def model_post_init(self, __context: Any) -> None:
         """模型初始化后的操作"""

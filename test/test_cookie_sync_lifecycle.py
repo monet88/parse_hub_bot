@@ -281,7 +281,7 @@ def test_start_does_not_start_endpoint_when_menu_setup_fails(
     if not fail_menu:
         start_prefix.append("set_admin_menu")
     assert events[: len(start_prefix)] == start_prefix
-    assert events[-5:] == ["super.stop", "cleanup_stop", "cancel_background", "cancel_tracked", "close_db"]
+    assert events[-5:] == ["cancel_background", "cancel_tracked", "super.stop", "cleanup_stop", "close_db"]
     assert "endpoint.start" not in events
 
 
@@ -299,10 +299,10 @@ def test_start_leaves_endpoint_unset_when_listener_bind_fails(
     assert bot.cookie_sync_endpoint is None
     assert events[-6:] == [
         "endpoint.start",
-        "super.stop",
-        "cleanup_stop",
         "cancel_background",
         "cancel_tracked",
+        "super.stop",
+        "cleanup_stop",
         "close_db",
     ]
 
@@ -311,7 +311,7 @@ def test_start_cleans_up_when_super_start_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     events: list[str] = []
-    install_fakes(monkeypatch, events, fail_super_start=True)
+    install_fakes(monkeypatch, events, fail_super_start=True, fail_super_stop=True)
     endpoint_cls = make_endpoint_class(monkeypatch, events)
     bot = make_bot(monkeypatch, tmp_path)
 
@@ -325,10 +325,9 @@ def test_start_cleans_up_when_super_start_fails(
         "cleanup_start",
         "set_notifier",
         "super.start",
-        "super.stop",
-        "cleanup_stop",
         "cancel_background",
         "cancel_tracked",
+        "cleanup_stop",
         "close_db",
     ]
 
@@ -344,10 +343,10 @@ def test_stop_continues_teardown_when_super_stop_raises(
         asyncio.run(bot.stop())
 
     assert events == [
-        "super.stop",
-        "cleanup_stop",
         "cancel_background",
         "cancel_tracked",
+        "super.stop",
+        "cleanup_stop",
         "close_db",
     ]
 
@@ -375,10 +374,10 @@ def test_stop_stops_listener_first_in_try_finally_and_preserves_teardown(
     assert result is bot
     assert events == [
         "endpoint.stop",
-        "super.stop",
-        "cleanup_stop",
         "cancel_background",
         "cancel_tracked",
+        "super.stop",
+        "cleanup_stop",
         "close_db",
     ]
     assert endpoint.stop_calls == 1
@@ -387,7 +386,7 @@ def test_stop_stops_listener_first_in_try_finally_and_preserves_teardown(
 
     events.clear()
     asyncio.run(bot.stop())
-    assert events == ["super.stop", "cleanup_stop", "cancel_background", "cancel_tracked", "close_db"]
+    assert events == ["cancel_background", "cancel_tracked", "super.stop", "cleanup_stop", "close_db"]
     assert endpoint.stop_calls == 1
 
 
@@ -406,10 +405,10 @@ def test_stop_continues_teardown_when_endpoint_stop_raises(
 
     assert events == [
         "endpoint.stop",
-        "super.stop",
-        "cleanup_stop",
         "cancel_background",
         "cancel_tracked",
+        "super.stop",
+        "cleanup_stop",
         "close_db",
     ]
     assert bot.cookie_sync_endpoint is None
@@ -424,7 +423,7 @@ def test_stop_without_endpoint_keeps_existing_teardown(
 
     asyncio.run(bot.stop())
 
-    assert events == ["super.stop", "cleanup_stop", "cancel_background", "cancel_tracked", "close_db"]
+    assert events == ["cancel_background", "cancel_tracked", "super.stop", "cleanup_stop", "close_db"]
 
 
 def test_shortcut_bind_all_and_independent_start_stop_isolation(
@@ -493,3 +492,69 @@ def test_failed_start_preserves_existing_downloads_and_shortcut_spool(
 
     assert spool_item.read_bytes() == b"active-video"
     assert other_file.read_bytes() == b"other"
+
+
+def test_stop_cancels_tasks_before_closing_upload_pool_and_super_stop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events)
+    endpoint_cls = make_endpoint_class(monkeypatch, events)
+    shortcut_cls = make_shortcut_endpoint_class(monkeypatch, events)
+    bot = make_bot(monkeypatch, tmp_path)
+    bot.cookie_sync_endpoint = endpoint_cls()
+    bot.shortcut_endpoint = shortcut_cls()
+
+    async def fake_pool_close() -> None:
+        events.append("upload_pool.close")
+
+    monkeypatch.setattr(bot._upload_pool, "close", fake_pool_close)
+
+    asyncio.run(bot.stop())
+
+    assert events == [
+        "endpoint.stop",
+        "shortcut.stop",
+        "cancel_background",
+        "cancel_tracked",
+        "upload_pool.close",
+        "super.stop",
+        "cleanup_stop",
+        "close_db",
+    ]
+
+
+def test_start_cleans_up_db_and_cache_when_init_db_or_start_cleanup_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Case 1: init_db raises -> cleanup runs without calling super.stop
+    events1: list[str] = []
+    install_fakes(monkeypatch, events1, fail_super_stop=True)
+
+    async def failing_init_db() -> None:
+        events1.append("init_db")
+        raise RuntimeError("db init boom")
+
+    monkeypatch.setattr(bot_module, "init_db", failing_init_db)
+    bot1 = make_bot(monkeypatch, tmp_path)
+    with pytest.raises(RuntimeError, match="db init boom"):
+        asyncio.run(bot1.start())
+    assert "super.stop" not in events1
+    assert "close_db" in events1
+    assert "cleanup_stop" in events1
+
+    # Case 2: parse_cache.start_cleanup raises -> init_db is cleaned up via close_db without super.stop
+    events2: list[str] = []
+    install_fakes(monkeypatch, events2, fail_super_stop=True)
+
+    def failing_start_cleanup() -> None:
+        events2.append("cleanup_start")
+        raise RuntimeError("cache cleanup boom")
+
+    monkeypatch.setattr(bot_module.parse_cache, "start_cleanup", failing_start_cleanup)
+    bot2 = make_bot(monkeypatch, tmp_path)
+    with pytest.raises(RuntimeError, match="cache cleanup boom"):
+        asyncio.run(bot2.start())
+    assert "super.stop" not in events2
+    assert "close_db" in events2
+    assert "cleanup_stop" in events2

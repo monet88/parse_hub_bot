@@ -661,20 +661,52 @@ def test_facebook_download_cancellation_during_metadata_read_cleans_output_dir(
 
 def test_bot_set_menu_skips_when_default_en_us_commands_match() -> None:
     from bot import Bot
+    from i18n import ISO639_MAP
 
     set_calls: list[Any] = []
 
     class FakeBot:
         cfg = SimpleNamespace(language="en-us")
 
-        async def get_bot_commands(self) -> list[BotCommand]:
-            return [BotCommand(command=k, description=str(v["en-us"])) for k, v in COMMANDS.items()]
+        async def get_bot_commands(self, language_code: str = "") -> list[BotCommand]:
+            locale = "en-us" if language_code == "" else ISO639_MAP[language_code]
+            return [BotCommand(command=k, description=str(v[locale])) for k, v in COMMANDS.items()]
 
         async def set_bot_commands(self, *args: Any, **kwargs: Any) -> None:
             set_calls.append((args, kwargs))
 
     asyncio.run(Bot.set_menu(FakeBot()))  # type: ignore[arg-type]
     assert set_calls == []
+
+
+def test_bot_set_menu_updates_stale_non_default_language_when_default_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bot import Bot
+    from i18n import ISO639_MAP
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("bot.asyncio.sleep", no_sleep)
+    set_langs: list[str] = []
+
+    class FakeBot:
+        cfg = SimpleNamespace(language="en-us")
+
+        async def get_bot_commands(self, language_code: str = "") -> list[BotCommand]:
+            if language_code == "vi":
+                return []
+            if language_code == "ja":
+                return [BotCommand(command="start", description="stale")]
+            locale = "en-us" if language_code == "" else ISO639_MAP[language_code]
+            return [BotCommand(command=k, description=str(v[locale])) for k, v in COMMANDS.items()]
+
+        async def set_bot_commands(self, commands: list[BotCommand], language_code: str = "") -> None:
+            set_langs.append(language_code)
+
+    asyncio.run(Bot.set_menu(FakeBot()))  # type: ignore[arg-type]
+    assert set(set_langs) == {"vi", "ja"}
 
 
 def test_lang_callback_validates_locale_and_answers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -764,3 +796,62 @@ def test_ttl_cache_stop_cleanup_cancels_and_can_restart() -> None:
         assert second.done()
 
     asyncio.run(scenario())
+
+
+def test_platforms_config_save_posix_atomic_0600_and_ebusy_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import errno
+    import os
+
+    from core.platform_config import PlatformsConfig
+
+    target = tmp_path / "nested" / "platform_config.yaml"
+    cfg = PlatformsConfig.from_data({"platforms": {"facebook": {"cookies": ["c_user=1; xs=secret_val"]}}})
+    calls: list[tuple[Path, int, int]] = []
+    real_open = os.open
+
+    def tracking_open(path: Any, flags: int, mode: int = 0o777) -> int:
+        calls.append((Path(path), flags, mode))
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(os, "open", tracking_open)
+    cfg.save(target)
+
+    assert len(calls) == 1
+    opened_path, flags, mode = calls[0]
+    assert opened_path.name.startswith(".platform_config.yaml.") and opened_path.name.endswith(".tmp")
+    assert flags == (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0))
+    assert mode == 0o600
+    assert target.exists() and not opened_path.exists()
+
+    # EBUSY fallback preserves 0o600
+    calls.clear()
+
+    def busy_replace(src: Path | str, dst: Path | str) -> None:
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    monkeypatch.setattr(os, "replace", busy_replace)
+    cfg.save(target)
+    assert len(calls) == 2
+    assert calls[1][0].as_posix() == target.as_posix()
+    assert calls[1][1] == (os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))
+    assert calls[1][2] == 0o600
+    assert "xs=secret_val" in target.read_text(encoding="utf-8")
+
+
+def test_platforms_config_rejects_non_mapping_platforms_and_invalid_utf8(tmp_path: Path) -> None:
+    from core.platform_config import PlatformConfigError, PlatformsConfig
+
+    for bad_platforms in (["youtube"], [], "youtube", 123):
+        with pytest.raises(PlatformConfigError):
+            PlatformsConfig.from_data({"platforms": bad_platforms})
+
+    bad_file = tmp_path / "platform_config.yaml"
+    bad_file.write_bytes(b"platforms:\n  facebook:\n    cookies:\n      - xs=top-secret-cookie\xff\xfe\n")
+    with pytest.raises(PlatformConfigError) as exc_info:
+        PlatformsConfig.read_file(bad_file)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+    assert "top-secret-cookie" not in str(exc_info.value)

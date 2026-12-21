@@ -94,6 +94,8 @@ class NormalizedGalleryItem:
 
 
 async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
     pid = getattr(proc, "pid", None)
     if os.name == "nt":
         if pid:

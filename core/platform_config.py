@@ -2,6 +2,8 @@ import errno
 import os
 import random
 import re
+import secrets
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -174,7 +176,13 @@ class PlatformsConfig(BaseModel):
             logger.info("未找到 platform_config.yaml, 跳过加载")
             return cls()
 
-        text = file.read_text(encoding="utf-8")
+        decode_error: str | None = None
+        try:
+            text = file.read_text(encoding="utf-8")
+        except UnicodeDecodeError as e:
+            decode_error = f"platform_config.yaml 编码错误: 无法按 UTF-8 解码 (字节偏移 {e.start})"
+        if decode_error is not None:
+            raise PlatformConfigError(decode_error)
         try:
             data = safe_load(text)
         except YAMLError as e:
@@ -208,9 +216,12 @@ class PlatformsConfig(BaseModel):
 
         candidates = _cookie_candidates(data)
         platforms = {}
-        if data.get("platforms"):
+        raw_platforms = data.get("platforms")
+        if raw_platforms is not None:
+            if not isinstance(raw_platforms, dict):
+                raise PlatformConfigError("platform_config.yaml 的 platforms 必须是键值对")
             pid_list = [p.id for p in PPlatform]
-            for name, pdata in data["platforms"].items():
+            for name, pdata in raw_platforms.items():
                 if name not in pid_list:
                     raise PlatformConfigError(f"平台 [{name}] 不存在, 支持的平台id: {pid_list}")
 
@@ -243,18 +254,48 @@ class PlatformsConfig(BaseModel):
             data["platforms"] = platforms
         return data
 
+    @staticmethod
+    def _write_posix_0600(path: Path, text: str, *, exclusive: bool) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is not None:
+                with suppress(OSError):
+                    fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(text)
+        except BaseException:
+            if fd != -1:
+                os.close(fd)
+            if exclusive:
+                path.unlink(missing_ok=True)
+            raise
+
     def save(self, file: Path) -> None:
         """原子写入配置文件; 文件被单独挂载 (Docker bind mount) 无法替换时退回直接覆盖写入"""
+        file.parent.mkdir(parents=True, exist_ok=True)
         text = safe_dump(self.to_data(), allow_unicode=True, sort_keys=False)
-        tmp = file.with_name(f"{file.name}.tmp")
-        tmp.write_text(text, encoding="utf-8")
+        tmp = file.with_name(f".{file.name}.{secrets.token_hex(6)}.tmp")
+        if os.name != "nt":
+            self._write_posix_0600(tmp, text, exclusive=True)
+        else:
+            tmp.write_text(text, encoding="utf-8")
+            with suppress(OSError):
+                os.chmod(tmp, 0o600)
         try:
             os.replace(tmp, file)
         except OSError as e:
             tmp.unlink(missing_ok=True)
             if e.errno != errno.EBUSY:
                 raise
-            file.write_text(text, encoding="utf-8")
+            if os.name != "nt":
+                self._write_posix_0600(file, text, exclusive=False)
+            else:
+                file.write_text(text, encoding="utf-8")
+        with suppress(OSError):
+            os.chmod(file, 0o600)
 
     def update_from(self, other: "PlatformsConfig") -> None:
         """原地替换为另一份配置, 已导入 pl_cfg 的模块会同步看到新值"""

@@ -1204,3 +1204,47 @@ def test_manual_request_rejected_candidate_returns_422_and_leaves_config(
             await endpoint.stop()
 
     asyncio.run(scenario())
+
+
+def test_cookie_sync_endpoint_awaits_writer_wait_closed_and_suppresses_errors() -> None:
+    async def scenario() -> None:
+        class TrackingWriter:
+            def __init__(self, *, error: Exception | None = None, hang: bool = False) -> None:
+                self.closed = False
+                self.waited = False
+                self._error = error
+                self._hang = hang
+
+            def close(self) -> None:
+                self.closed = True
+
+            async def wait_closed(self) -> None:
+                self.waited = True
+                if self._error is not None:
+                    raise self._error
+                if self._hang:
+                    await asyncio.sleep(5)
+
+        class EmptyReader:
+            async def read(self, _n: int) -> bytes:
+                return b""
+
+        endpoint = CookieSyncEndpoint("127.0.0.1", 0, StubService())
+        w_ok = TrackingWriter()
+        await endpoint._handle_client(EmptyReader(), w_ok)  # type: ignore[arg-type]
+        assert w_ok.closed is True and w_ok.waited is True
+
+        w_err = TrackingWriter(error=ConnectionResetError("peer reset"))
+        await endpoint._handle_client(EmptyReader(), w_err)  # type: ignore[arg-type]
+        assert w_err.closed is True and w_err.waited is True
+
+        w_hang = TrackingWriter(hang=True)
+        await endpoint._close_writer_async(w_hang, timeout=0.05)  # type: ignore[arg-type]
+        assert w_hang.closed is True and w_hang.waited is True
+
+        w_stop = TrackingWriter(error=OSError("broken pipe"))
+        endpoint._writers.add(w_stop)  # type: ignore[arg-type]
+        await endpoint.stop()
+        assert w_stop.closed is True and w_stop.waited is True
+
+    asyncio.run(scenario())

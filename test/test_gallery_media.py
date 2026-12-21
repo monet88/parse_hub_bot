@@ -656,3 +656,31 @@ def test_gallery_media_errors_strip_host_paths_and_stderr_and_offload_rmtree(
     item = asyncio.run(normalizer.normalize_image(webp, index=0))
     assert item.kind == "video"
     assert shutil.rmtree in to_thread_funcs
+
+
+def test_terminate_process_tree_skips_already_exited_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    import services.gallery_media as gm
+
+    called: list[str] = []
+
+    async def fail_create_subprocess(*args: Any, **kwargs: Any) -> Any:
+        called.append("taskkill")
+        raise AssertionError("should not spawn taskkill")
+
+    class ExitedProc:
+        returncode = 0
+        pid = 99999
+
+        def kill(self) -> None:
+            called.append("kill")
+
+        async def wait(self) -> int:
+            called.append("wait")
+            return 0
+
+    monkeypatch.setattr(gm.asyncio, "create_subprocess_exec", fail_create_subprocess)
+    if hasattr(gm.os, "killpg"):
+        monkeypatch.setattr(gm.os, "killpg", lambda *_args: called.append("killpg"))
+
+    asyncio.run(gm._terminate_process_tree(ExitedProc()))  # type: ignore[arg-type]
+    assert called == []

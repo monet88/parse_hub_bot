@@ -161,7 +161,13 @@ class ShortcutTokensConfig(BaseModel):
     def read_file(cls, file: Path) -> "ShortcutTokensConfig":
         if not file.exists():
             return cls()
-        text = file.read_text(encoding="utf-8")
+        decode_error: str | None = None
+        try:
+            text = file.read_text(encoding="utf-8")
+        except UnicodeDecodeError as e:
+            decode_error = f"Invalid shortcut_tokens.yaml encoding: UTF-8 decode failed at byte offset {e.start}"
+        if decode_error is not None:
+            raise ShortcutTokenError(decode_error)
         syntax_error: str | None = None
         data: Any = None
         try:

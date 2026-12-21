@@ -359,7 +359,8 @@ class CookieSyncEndpoint:
             server.close()
         current = asyncio.current_task()
         tasks = [task for task in list(self._tasks) if task is not current and not task.done()]
-        for writer in list(self._writers):
+        writers = list(self._writers)
+        for writer in writers:
             self._close_writer(writer)
         for task in tasks:
             task.cancel()
@@ -368,6 +369,8 @@ class CookieSyncEndpoint:
                 await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=1.0)
             except TimeoutError:
                 pass
+        if writers:
+            await asyncio.gather(*(self._wait_writer_closed(w) for w in writers), return_exceptions=True)
         if server is not None:
             try:
                 await asyncio.wait_for(server.wait_closed(), timeout=1.0)
@@ -389,7 +392,7 @@ class CookieSyncEndpoint:
             if task is not None:
                 self._tasks.discard(task)
             self._writers.discard(writer)
-            self._close_writer(writer)
+            await self._close_writer_async(writer)
 
     @staticmethod
     def _close_writer(writer: asyncio.StreamWriter) -> None:
@@ -397,6 +400,21 @@ class CookieSyncEndpoint:
             writer.close()
         except Exception:
             pass
+
+    @staticmethod
+    async def _wait_writer_closed(writer: asyncio.StreamWriter, *, timeout: float = 1.0) -> None:
+        wait_closed = getattr(writer, "wait_closed", None)
+        if wait_closed is None:
+            return
+        try:
+            await asyncio.wait_for(wait_closed(), timeout=timeout)
+        except (TimeoutError, ConnectionError, OSError):
+            pass
+
+    @classmethod
+    async def _close_writer_async(cls, writer: asyncio.StreamWriter, *, timeout: float = 1.0) -> None:
+        cls._close_writer(writer)
+        await cls._wait_writer_closed(writer, timeout=timeout)
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:

@@ -39,6 +39,7 @@ class Bot(Client):
         self.cookie_sync_endpoint: CookieSyncEndpoint | None = None
         self.shortcut_endpoint: ShortcutEndpoint | None = None
         self._cleanup_downloads_on_stop = True
+        self._call_super_stop = True
         self._upload_pool = MediaUploadPool(self)
 
         super().__init__(
@@ -139,14 +140,16 @@ class Bot(Client):
         )
 
     async def start(self, *args: Any, **kwargs: Any) -> "Bot":
-        logger.info("初始化数据库...")
-        await init_db()
-        logger.success("数据库初始化完成")
-
-        parse_cache.start_cleanup()
-        cookie_health.set_notifier(partial(send_cookie_alert, self))
+        self._call_super_stop = False
         try:
+            logger.info("初始化数据库...")
+            await init_db()
+            logger.success("数据库初始化完成")
+
+            parse_cache.start_cleanup()
+            cookie_health.set_notifier(partial(send_cookie_alert, self))
             await super().start(*args, **kwargs)
+            self._call_super_stop = True
             await self.set_menu()
             await self.set_admin_menu()
             await self._start_cookie_sync()
@@ -159,6 +162,7 @@ class Bot(Client):
                 logger.error(f"Startup cleanup failed: {redact_error(exc)}")
             finally:
                 self._cleanup_downloads_on_stop = True
+                self._call_super_stop = True
             raise
         return self
 
@@ -177,6 +181,16 @@ class Bot(Client):
                 except BaseException as exc:
                     if first_error is None:
                         first_error = exc
+        for name, step in (
+            ("cancel_background_tasks", cancel_background_tasks),
+            ("cancel_tracked_tasks", cancel_tracked_tasks),
+        ):
+            try:
+                await step()
+            except BaseException as exc:
+                logger.error(f"Shutdown cleanup failed: step={name}, error={redact_error(exc)}")
+                if first_error is None:
+                    first_error = exc
         upload_pool = getattr(self, "_upload_pool", None)
         if upload_pool is not None:
             try:
@@ -184,18 +198,16 @@ class Bot(Client):
             except BaseException as exc:
                 if first_error is None:
                     first_error = exc
-        try:
-            await super().stop(*args, **kwargs)
-        except BaseException as exc:
-            if first_error is None:
-                first_error = exc
-        cleanup_steps: tuple[tuple[str, Any], ...] = (
+        if getattr(self, "_call_super_stop", True):
+            try:
+                await super().stop(*args, **kwargs)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        for name, step in (
             ("parse_cache.stop_cleanup", parse_cache.stop_cleanup),
-            ("cancel_background_tasks", cancel_background_tasks),
-            ("cancel_tracked_tasks", cancel_tracked_tasks),
             ("close_db", close_db),
-        )
-        for name, step in cleanup_steps:
+        ):
             try:
                 await step()
             except BaseException as exc:
@@ -235,20 +247,22 @@ class Bot(Client):
         self.shortcut_endpoint = endpoint
 
     async def set_menu(self) -> None:
-        commands = await self.get_bot_commands()
-        expected = [(k, str(v[self.cfg.language])) for k, v in COMMANDS.items()]
-        if [(c.command, c.description) for c in commands] == expected:
-            logger.debug("菜单无变化, 跳过设置")
-            return
-
+        updated = False
         for iso639, bcp47 in ISO639_MAP.items():
-            tc = {k: v[bcp47] for k, v in COMMANDS.items()}
+            locale = self.cfg.language if iso639 == "" else bcp47
+            expected = [(k, str(v[locale])) for k, v in COMMANDS.items()]
+            current = await self.get_bot_commands(language_code=iso639)
+            if [(c.command, c.description) for c in current] == expected:
+                continue
             await self.set_bot_commands(
-                [BotCommand(command=k, description=v) for k, v in tc.items()],
+                [BotCommand(command=k, description=desc) for k, desc in expected],
                 language_code=iso639,
             )
-            logger.debug(f"{iso639 or '默认'} 菜单已设置: {tc}")
+            updated = True
+            logger.debug(f"{iso639 or '默认'} 菜单已设置: {dict(expected)}")
             await asyncio.sleep(0.5)
+        if not updated:
+            logger.debug("菜单无变化, 跳过设置")
 
     async def set_admin_menu(self) -> None:
         """管理员的命令菜单额外带上管理命令"""

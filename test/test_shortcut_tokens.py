@@ -246,3 +246,13 @@ def test_redact_secrets_scrubs_shortcut_tokens_and_dl_tickets(
     assert "ticket-secret-2" not in redacted
     assert "?dl=[REDACTED]" in redacted
     assert "&dl=[REDACTED]&x=1" in redacted
+
+
+def test_shortcut_tokens_read_file_invalid_utf8_redacts_raw_bytes(tmp_path: Path) -> None:
+    bad_file = tmp_path / "shortcut_tokens.yaml"
+    bad_file.write_bytes(b"tokens:\n  iphone: super-secret-shortcut-token\xff\xfe\n")
+    with pytest.raises(ShortcutTokenError) as exc_info:
+        ShortcutTokensConfig.read_file(bad_file)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+    assert "super-secret-shortcut-token" not in str(exc_info.value)

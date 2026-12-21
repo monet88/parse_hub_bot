@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import ipaddress
+import math
+import time
+from collections import defaultdict, deque
+from collections.abc import Awaitable, Callable
+
+from aiohttp import web
+
+from core.config import bs
+from services.shortcut_api import AUTHENTICATED_TOKEN_ID_KEY, BIND_ALL_KEY
+
+type _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+def _parse_ip(raw: str | None) -> _IPAddress | None:
+    if not raw:
+        return None
+    candidate = raw.strip()
+    if not candidate:
+        return None
+    try:
+        parsed = ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        return parsed.ipv4_mapped
+    return parsed
+
+
+def extract_client_ip(request: web.Request, *, bind_all: bool, trust_cf_header: bool) -> str:
+    """Extract client IP from request, trusting proxy headers only from trusted peers."""
+    peer = _parse_ip(request.remote)
+    if peer is None:
+        return request.remote or "unknown"
+
+    trusted_peer = peer.is_loopback or (bind_all and peer.is_private)
+    if not trusted_peer:
+        return str(peer)
+
+    if trust_cf_header:
+        cf_ip = _parse_ip(request.headers.get("CF-Connecting-IP"))
+        if cf_ip is not None:
+            return str(cf_ip)
+
+    xff = request.headers.get("X-Forwarded-For", "")
+    for part in reversed(xff.split(",")):
+        parsed = _parse_ip(part)
+        if parsed is not None:
+            return str(parsed)
+
+    return str(peer)
+
+
+class SlidingWindowRateLimiter:
+    """In-memory sliding-window rate limiter enforcing per-token and per-IP caps."""
+
+    def __init__(
+        self,
+        token_limit: int = 10,
+        ip_limit: int = 20,
+        window_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._token_limit = token_limit
+        self._ip_limit = ip_limit
+        self._window_seconds = window_seconds
+        self._clock = clock
+        self._token_hits: dict[str, deque[float]] = defaultdict(deque)
+        self._ip_hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def _prune(self, bucket: deque[float], cutoff: float) -> None:
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+
+    def check(self, token_id: str, client_ip: str) -> float | None:
+        now = self._clock()
+        cutoff = now - self._window_seconds
+
+        token_bucket = self._token_hits[token_id]
+        ip_bucket = self._ip_hits[client_ip]
+        self._prune(token_bucket, cutoff)
+        self._prune(ip_bucket, cutoff)
+
+        waits: list[float] = []
+        if len(token_bucket) >= self._token_limit:
+            waits.append(max(0.0, self._window_seconds - (now - token_bucket[0])))
+        if len(ip_bucket) >= self._ip_limit:
+            waits.append(max(0.0, self._window_seconds - (now - ip_bucket[0])))
+
+        if waits:
+            return max(waits)
+
+        token_bucket.append(now)
+        ip_bucket.append(now)
+        return None
+
+
+def make_post_job_rate_limit_guard(
+    limiter: SlidingWindowRateLimiter | None = None,
+    *,
+    trust_cf_header: bool | None = None,
+) -> Callable[[web.Request], Awaitable[web.StreamResponse | None]]:
+    """Create a ShortcutJobManager post_job_guard enforcing token and IP rate limits."""
+    active_limiter = limiter if limiter is not None else SlidingWindowRateLimiter()
+
+    async def guard(request: web.Request) -> web.StreamResponse | None:
+        token_id = request[AUTHENTICATED_TOKEN_ID_KEY]
+        bind_all = bool(request.app.get(BIND_ALL_KEY, False))
+        trust_cf = trust_cf_header if trust_cf_header is not None else bs.shortcut_trust_cf_header
+        client_ip = extract_client_ip(request, bind_all=bind_all, trust_cf_header=trust_cf)
+        retry_after = active_limiter.check(token_id, client_ip)
+        if retry_after is None:
+            return None
+        retry_seconds = max(1, math.ceil(retry_after))
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "rate_limited",
+                "message": "Rate limit exceeded. Please retry later.",
+            },
+            status=429,
+            headers={"Retry-After": str(retry_seconds)},
+        )
+
+    return guard

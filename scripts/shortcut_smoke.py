@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 
@@ -21,6 +23,17 @@ def _join_url(base_url: str, path: str) -> str:
     return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
 
 
+def _safe_output_filename(filename: str) -> str:
+    name = Path(filename).name
+    if name in ("", ".", ".."):
+        return "item_0.bin"
+    return name
+
+
+def _extract_dl_tickets(path: str) -> list[str]:
+    return [val for val in parse_qs(urlsplit(path).query).get("dl", ()) if val]
+
+
 async def run_smoke(
     *,
     base_url: str,
@@ -32,8 +45,18 @@ async def run_smoke(
     session: aiohttp.ClientSession | None = None,
 ) -> dict[str, Any]:
     """Run an end-to-end smoke check against the Shortcut HTTP API without printing secrets."""
+    raw_token = token
+    token = token.strip()
+    if not token or any(ch in token for ch in ("\r", "\n")):
+        raise ValueError("Invalid Shortcut token.")
+    secrets_to_redact: list[str] = [raw_token, token]
+
     owns_session = session is None
-    client = session if session is not None else aiohttp.ClientSession()
+    client = (
+        session
+        if session is not None
+        else aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=max(30.0, poll_timeout)))
+    )
     auth_headers = {"Authorization": f"Bearer {token}"}
     try:
         # 1. GET /health
@@ -96,6 +119,7 @@ async def run_smoke(
         first = items[0]
         download_path = str(first["download_path"])
         ticket_download_path = str(first["ticket_download_path"])
+        secrets_to_redact.extend(_extract_dl_tickets(ticket_download_path))
         filename = str(first.get("filename") or "item_0.bin")
 
         async with client.get(_join_url(base_url, download_path), headers=auth_headers) as resp:
@@ -106,7 +130,11 @@ async def run_smoke(
             raise RuntimeError("Downloaded file was empty")
         if output_dir is not None:
             output_dir.mkdir(parents=True, exist_ok=True)
-            (output_dir / Path(filename).name).write_bytes(full_bytes)
+            resolved_dir = output_dir.resolve()
+            dest = (resolved_dir / _safe_output_filename(filename)).resolve()
+            if dest.parent != resolved_dir:
+                raise RuntimeError("Resolved output path escapes output directory")
+            dest.write_bytes(full_bytes)
         print(f"[OK] Bearer download {download_path} -> 200 ({len(full_bytes)} bytes)", flush=True)
 
         range_end = min(1023, len(full_bytes) - 1)
@@ -139,6 +167,11 @@ async def run_smoke(
             "range_status": range_status,
             "ticket_status": ticket_status,
         }
+    except Exception as exc:
+        redacted = redact_error(exc, secrets_to_redact)
+        if isinstance(exc, TimeoutError):
+            raise TimeoutError(redacted) from None
+        raise RuntimeError(redacted) from None
     finally:
         if owns_session:
             await client.close()
@@ -156,12 +189,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--wait", type=int, default=15, help="Initial POST wait seconds (default: 15).")
     parser.add_argument("--poll-timeout", type=float, default=120.0, help="Max poll seconds (default: 120).")
     parser.add_argument("--output-dir", type=Path, default=None, help="Optional directory to save downloaded item.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.wait < 0:
+        parser.error("--wait must be >= 0")
+    if not math.isfinite(args.poll_timeout) or args.poll_timeout <= 0:
+        parser.error("--poll-timeout must be a finite number > 0")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    token = args.token or os.environ.get("SHORTCUT_SMOKE_TOKEN")
+    raw_token = args.token if args.token is not None else os.environ.get("SHORTCUT_SMOKE_TOKEN", "")
+    token = raw_token.strip()
     if not token:
         print("Error: missing Shortcut token (--token or SHORTCUT_SMOKE_TOKEN).", file=sys.stderr)
         return 2
@@ -177,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
     except Exception as exc:
-        print(f"Smoke check failed: {redact_error(exc, (token,))}", file=sys.stderr)
+        print(f"Smoke check failed: {redact_error(exc, (raw_token, token))}", file=sys.stderr)
         return 1
     return 0
 

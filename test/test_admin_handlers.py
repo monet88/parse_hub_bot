@@ -241,12 +241,27 @@ def test_admin_users_panel_add_by_text_forward_and_delete(
     assert is_parse_allowed(303) is True
     assert build_page(t_["en-us"], USERS) is not None
 
-    # 5. Navigating away with open clears lingering prompts
+    # 5. Navigating away with open clears and deletes lingering prompts; stale replies are deleted safely
     admin.PENDING[(10, 350)] = admin.PendingInput("users", USERS, 10, 50, "prompt")
     cq_open = SimpleNamespace(data="adm|open|home", from_user=SimpleNamespace(id=10), message=panel_msg, answer=answer)
     asyncio.run(admin.admin_callback(cli, cq_open))  # type: ignore[arg-type]
     assert (10, 350) not in admin.PENDING
+    assert (10, 350) in deleted
     assert asyncio.run(admin._pending_input(None, cli, msg_fwd)) is False  # type: ignore[arg-type]
+
+    stale_reply = SimpleNamespace(
+        id=351,
+        chat=SimpleNamespace(id=10),
+        from_user=SimpleNamespace(id=10),
+        reply_to_message_id=350,
+        forward_origin=None,
+        document=None,
+        text="secret-cookie-leak",
+        caption=None,
+    )
+    assert asyncio.run(admin._pending_input(None, cli, stale_reply)) is True  # type: ignore[arg-type]
+    asyncio.run(admin._handle_input(cli, stale_reply))  # type: ignore[arg-type]
+    assert (10, 351) in deleted
 
     # 6. Expired pending prompts are pruned and never intercept later forwards
     expired = admin.PendingInput("users", USERS, 10, 50, "prompt", expires_at=0.0)
@@ -254,7 +269,7 @@ def test_admin_users_panel_add_by_text_forward_and_delete(
     assert asyncio.run(admin._pending_input(None, cli, msg_fwd)) is False  # type: ignore[arg-type]
     assert (10, 360) not in admin.PENDING
 
-    # 7. Closing panel with Done clears lingering prompts so later forwards are not intercepted
+    # 7. Closing panel with Done clears lingering prompts and marks panel closed
     admin.PENDING[(10, 400)] = admin.PendingInput("users", USERS, 10, 50, "prompt")
     panel_msg.reply_to_message = None
     panel_msg.delete = answer
@@ -262,6 +277,25 @@ def test_admin_users_panel_add_by_text_forward_and_delete(
     asyncio.run(admin.admin_callback(cli, cq_done))  # type: ignore[arg-type]
     assert (10, 400) not in admin.PENDING
     assert asyncio.run(admin._pending_input(None, cli, msg_fwd)) is False  # type: ignore[arg-type]
+
+    # 8. _refresh_panel skips editing closed or navigated panels without spawning duplicates
+    edits_before = len(edited_pages)
+    stale_pending = admin.PendingInput("users", USERS, 10, 50, "prompt", panel_gen=0)
+    asyncio.run(admin._refresh_panel(cli, t_["en-us"], stale_pending, "done"))  # type: ignore[arg-type]
+    assert len(edited_pages) == edits_before
+
+    # 9. _prompt HTML-escapes error strings containing <tags>
+    sent_prompt_kwargs: list[dict[str, Any]] = []
+    orig_send = cli.send_message
+
+    async def capture_send(chat_id: int, text: str, **kwargs: Any) -> SimpleNamespace:
+        sent_prompt_kwargs.append(kwargs)
+        return await orig_send(chat_id, text, **kwargs)
+
+    cli.send_message = capture_send  # type: ignore[method-assign]
+    asyncio.run(admin._prompt(cli, t_["en-us"], admin.PendingInput("users", USERS, 10, 99, "prompt"), "<bad_tag>"))  # type: ignore[arg-type]
+    assert "&lt;bad_tag&gt;" in prompts[-1]
+    assert str(sent_prompt_kwargs[-1].get("parse_mode")) == "ParseMode.HTML"
 
 
 def test_translations_cover_all_ui_strings_without_cjk_or_broken_placeholders() -> None:

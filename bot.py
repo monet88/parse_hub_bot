@@ -35,6 +35,7 @@ class Bot(Client):
         self.shortcut_bind_all = shortcut_bind_all
         self.cookie_sync_endpoint: CookieSyncEndpoint | None = None
         self.shortcut_endpoint: ShortcutEndpoint | None = None
+        self._cleanup_downloads_on_stop = True
 
         super().__init__(
             self.cfg.bot_session_name,
@@ -53,18 +54,21 @@ class Bot(Client):
 
         parse_cache.start_cleanup()
         cookie_health.set_notifier(partial(send_cookie_alert, self))
-        shutil.rmtree(self.cfg.download_dir / SPOOL_DIR_NAME, ignore_errors=True)
         try:
             await super().start(*args, **kwargs)
             await self.set_menu()
             await self.set_admin_menu()
             await self._start_cookie_sync()
+            shutil.rmtree(self.cfg.download_dir / SPOOL_DIR_NAME, ignore_errors=True)
             await self._start_shortcut_api()
-        except Exception:
+        except BaseException:
+            self._cleanup_downloads_on_stop = False
             try:
                 await self.stop()
-            except Exception:
-                logger.exception("Startup cleanup failed")
+            except BaseException as exc:
+                logger.error(f"Startup cleanup failed: {redact_error(exc)}")
+            finally:
+                self._cleanup_downloads_on_stop = True
             raise
         return self
 
@@ -101,13 +105,14 @@ class Bot(Client):
                 logger.error(f"Shutdown cleanup failed: step={name}, error={redact_error(exc)}")
                 if first_error is None:
                     first_error = exc
-        try:
-            shutil.rmtree(self.cfg.download_dir / SPOOL_DIR_NAME, ignore_errors=True)
-            if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:
-                shutil.rmtree(self.cfg.download_dir, ignore_errors=True)
-        except BaseException as exc:
-            if first_error is None:
-                first_error = exc
+        if getattr(self, "_cleanup_downloads_on_stop", True):
+            try:
+                shutil.rmtree(self.cfg.download_dir / SPOOL_DIR_NAME, ignore_errors=True)
+                if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:
+                    shutil.rmtree(self.cfg.download_dir, ignore_errors=True)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
         if first_error is not None:
             raise first_error
         return self

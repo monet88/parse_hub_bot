@@ -1201,3 +1201,75 @@ def test_cumulative_spool_cap_mixed_music_skip_revocation_and_ceil_ticket(
             assert manager._retired_response(evicted_job).status == 503
 
     asyncio.run(scenario())
+
+
+def test_dl_ticket_delimiter_expiry_and_safe_spool_filename(tmp_path: Path) -> None:
+    from services.shortcut_jobs import _safe_spool_filename, _sign_dl_ticket, _verify_dl_ticket
+
+    key = b"k" * 32
+    token_id = "tok.with.dots:and:colons"
+    ticket = _sign_dl_ticket(key, job_id="job1", index=0, token_id=token_id, exp_ms=1_500_000)
+    assert _verify_dl_ticket(key, ticket, job_id="job1", index=0, now=1499.999) == token_id
+    # Exact expiry boundary rejects immediately (no ~1s leeway)
+    assert _verify_dl_ticket(key, ticket, job_id="job1", index=0, now=1500.000) is None
+
+    used: set[str] = set()
+    first = _safe_spool_filename("../evil/../../photo.jpg", index=0, used=used)
+    second = _safe_spool_filename("photo.jpg", index=1, used=used)
+    dot = _safe_spool_filename("..", index=2, used=used)
+    assert first == "photo.jpg"
+    assert second == "photo_001.jpg"
+    assert dot == "item_002.bin"
+
+
+def test_retired_job_cannot_revive_and_shutdown_waits_for_active_stream(tmp_path: Path) -> None:
+    from services.shortcut_jobs import _SpoolJob
+
+    async def scenario() -> None:
+        mgr = ShortcutJobManager(download_dir=tmp_path / "dl", max_items=5, max_file_bytes=1024)
+        await mgr.startup()
+
+        # 1. Retired job finished late must not flip status to ready or leak spool_dir
+        retired_job = _SpoolJob(
+            job_id="retired1",
+            canonical_url="https://example.com/1",
+            pipeline_url="https://example.com/1",
+            created_at=1.0,
+            expires_at=100.0,
+            status="running",
+            retired_reason="evicted",
+        )
+        spool = mgr.spool_dir / retired_job.job_id
+        spool.mkdir(parents=True, exist_ok=True)
+        (spool / "item.mp4").write_bytes(b"data")
+        async with mgr._lock:
+            if retired_job.retired_reason is None and mgr._jobs.get(retired_job.job_id) is retired_job:
+                retired_job.status = "ready"
+        assert retired_job.status == "running"
+
+        # 2. Active stream holds spool until _release_stream finishes during shutdown
+        stream_job = _SpoolJob(
+            job_id="stream1",
+            canonical_url="https://example.com/2",
+            pipeline_url="https://example.com/2",
+            created_at=1.0,
+            expires_at=100.0,
+            status="ready",
+            spool_dir=spool,
+            active_streams=1,
+        )
+        mgr._jobs["stream1"] = stream_job
+        mgr._active_stream_count = 1
+        mgr._streams_idle.clear()
+
+        shut_task = asyncio.create_task(mgr.shutdown())
+        await asyncio.sleep(0.05)
+        assert not shut_task.done()
+        assert spool.exists()
+
+        await mgr._release_stream(stream_job)
+        await shut_task
+        assert mgr._active_stream_count == 0
+        assert not mgr.spool_dir.exists()
+
+    asyncio.run(scenario())

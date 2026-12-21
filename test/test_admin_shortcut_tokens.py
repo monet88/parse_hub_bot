@@ -110,6 +110,9 @@ def test_admin_shortcut_tokens_lifecycle_and_live_http(
 
     cli = FakeClient()
     admin.PENDING.clear()
+    admin.STALE_PROMPTS.clear()
+    admin.PANEL_GEN.clear()
+    admin.CLOSED_PANELS.clear()
     admin.SELECTIONS.clear()
 
     answers: list[tuple[str, dict[str, object]]] = []
@@ -331,6 +334,9 @@ def test_admin_shortcut_token_html_escaping_and_rpcerror_rollback(monkeypatch: A
 
     cli = FakeClient()
     admin.PENDING.clear()
+    admin.STALE_PROMPTS.clear()
+    admin.PANEL_GEN.clear()
+    admin.CLOSED_PANELS.clear()
 
     # 1. Backticks and <tag> in token name are HTML-escaped cleanly without corrupting secret
     admin.PENDING[(10, 900)] = admin.PendingInput("shortcut_token", SHORTCUT_TOKENS, 10, 50, "prompt")
@@ -369,3 +375,26 @@ def test_admin_shortcut_token_html_escaping_and_rpcerror_rollback(monkeypatch: A
     assert len(edited_pages) == 1  # not refreshed with false success notice
     assert len(sent_messages) >= 2
     assert secret not in sent_messages[-1][1]
+
+    # 3. Non-RPCError (TimeoutError) during secret send still rolls back created token
+    async def timeout_send(chat_id: int, text: str, **kwargs: object) -> SimpleNamespace:
+        if "<code>" in text:
+            raise TimeoutError("telegram send timeout")
+        sent_messages.append((chat_id, text, kwargs))
+        return SimpleNamespace(chat=SimpleNamespace(id=chat_id), id=900 + len(sent_messages))
+
+    cli.send_message = timeout_send  # type: ignore[method-assign]
+    admin.PENDING[(10, 960)] = admin.PendingInput("shortcut_token", SHORTCUT_TOKENS, 10, 50, "prompt")
+    msg_timeout = SimpleNamespace(
+        id=3,
+        chat=SimpleNamespace(id=10),
+        from_user=SimpleNamespace(id=10),
+        reply_to_message_id=960,
+        forward_origin=None,
+        document=None,
+        text="Timeout-Rollback-Token",
+        caption=None,
+    )
+    asyncio.run(admin._handle_input(cli, msg_timeout))  # type: ignore[arg-type]
+    assert "Timeout-Rollback-Token" not in [info.name for info in store.list()]
+    assert len(store.list()) == 1

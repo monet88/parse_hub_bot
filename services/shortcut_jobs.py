@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import time
@@ -142,26 +144,49 @@ class _OnceFileResponse(web.FileResponse):
             raise
 
 
-def _sign_dl_ticket(key: bytes, *, job_id: str, index: int, token_id: str, exp_epoch: int) -> str:
-    payload = f"{job_id}:{index}:{token_id}:{exp_epoch}".encode()
+_SAFE_FILENAME_CHAR_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _safe_spool_filename(raw_name: str, *, index: int, used: set[str]) -> str:
+    base = Path(raw_name).name if raw_name else ""
+    cleaned = _SAFE_FILENAME_CHAR_RE.sub("_", base).strip(".")
+    if not cleaned or cleaned in (".", ".."):
+        cleaned = f"item_{index:03d}.bin"
+    stem = Path(cleaned).stem or f"item_{index:03d}"
+    suffix = Path(cleaned).suffix
+    candidate = cleaned
+    if candidate in used:
+        candidate = f"{stem}_{index:03d}{suffix}"
+    while candidate in used:
+        candidate = f"{stem}_{index:03d}_{secrets.token_hex(2)}{suffix}"
+    used.add(candidate)
+    return candidate
+
+
+def _sign_dl_ticket(key: bytes, *, job_id: str, index: int, token_id: str, exp_ms: int) -> str:
+    encoded_tid = base64.urlsafe_b64encode(token_id.encode("utf-8")).decode("ascii").rstrip("=")
+    payload = json.dumps([job_id, index, token_id, exp_ms], separators=(",", ":")).encode("utf-8")
     sig = hmac.new(key, payload, hashlib.sha256).hexdigest()
-    return f"{exp_epoch}.{token_id}.{sig}"
+    return f"{exp_ms}.{encoded_tid}.{sig}"
 
 
 def _verify_dl_ticket(key: bytes, ticket: str, *, job_id: str, index: int, now: float) -> str | None:
     parts = ticket.split(".")
     if len(parts) != 3:
         return None
-    exp_raw, token_id, provided_sig = parts
-    if not token_id or not provided_sig:
+    exp_raw, encoded_tid, provided_sig = parts
+    if not encoded_tid or not provided_sig:
         return None
     try:
-        exp_epoch = int(exp_raw)
-    except ValueError:
+        exp_ms = int(exp_raw)
+        padded = encoded_tid + ("=" * ((-len(encoded_tid)) % 4))
+        token_id = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
         return None
-    if now > exp_epoch:
+    if not token_id or int(now * 1000) >= exp_ms:
         return None
-    expected_sig = hmac.new(key, f"{job_id}:{index}:{token_id}:{exp_epoch}".encode(), hashlib.sha256).hexdigest()
+    payload = json.dumps([job_id, index, token_id, exp_ms], separators=(",", ":")).encode("utf-8")
+    expected_sig = hmac.new(key, payload, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected_sig, provided_sig):
         return None
     return token_id
@@ -232,12 +257,17 @@ class ShortcutJobManager:
         self._jobs: dict[str, _SpoolJob] = {}
         self._pinned_jobs: dict[str, _SpoolJob] = {}
         self._sweeper_task: asyncio.Task[None] | None = None
+        self._shutting_down: bool = False
+        self._active_stream_count: int = 0
+        self._streams_idle: asyncio.Event = asyncio.Event()
+        self._streams_idle.set()
 
     @property
     def spool_dir(self) -> Path:
         return self._download_dir / SPOOL_DIR_NAME
 
     async def startup(self) -> None:
+        self._shutting_down = False
         shutil.rmtree(self.spool_dir, ignore_errors=True)
         self.spool_dir.mkdir(parents=True, exist_ok=True)
         if self._sweeper_task is None or self._sweeper_task.done():
@@ -252,14 +282,21 @@ class ShortcutJobManager:
                 await sweeper
 
         async with self._lock:
+            self._shutting_down = True
             tasks: list[asyncio.Task[None]] = []
-            for job in self._jobs.values():
+            for job in list(self._jobs.values()):
+                job.retired_reason = "shutdown"
                 if job.task is not None and not job.task.done():
-                    job.retired_reason = "shutdown"
                     job.task.cancel()
                     tasks.append(job.task)
+                if job.active_streams > 0:
+                    job.pending_delete = True
+                    self._pinned_jobs[job.job_id] = job
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if not self._streams_idle.is_set():
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._streams_idle.wait(), timeout=5.0)
 
         async with self._lock:
             self._jobs.clear()
@@ -293,13 +330,20 @@ class ShortcutJobManager:
             shutil.rmtree(job.spool_dir, ignore_errors=True)
             job.spool_dir = None
 
-    def _release_stream(self, job: _SpoolJob) -> None:
-        job.active_streams = max(0, job.active_streams - 1)
-        if job.active_streams == 0 and job.pending_delete:
-            self._pinned_jobs.pop(job.job_id, None)
-            if job.spool_dir is not None:
-                shutil.rmtree(job.spool_dir, ignore_errors=True)
-                job.spool_dir = None
+    async def _release_stream(self, job: _SpoolJob) -> None:
+        spool_to_remove: Path | None = None
+        async with self._lock:
+            job.active_streams = max(0, job.active_streams - 1)
+            self._active_stream_count = max(0, self._active_stream_count - 1)
+            if self._active_stream_count == 0:
+                self._streams_idle.set()
+            if job.active_streams == 0 and job.pending_delete:
+                self._pinned_jobs.pop(job.job_id, None)
+                if job.spool_dir is not None:
+                    spool_to_remove = job.spool_dir
+                    job.spool_dir = None
+        if spool_to_remove is not None:
+            shutil.rmtree(spool_to_remove, ignore_errors=True)
 
     def _evict_locked(
         self,
@@ -375,7 +419,7 @@ class ShortcutJobManager:
                 status=job.error_status or 502,
             )
 
-        exp_epoch = math.ceil(job.expires_at)
+        exp_ms = math.floor(job.expires_at * 1000)
         items_payload = []
         for item in job.items:
             ticket = _sign_dl_ticket(
@@ -383,7 +427,7 @@ class ShortcutJobManager:
                 job_id=job.job_id,
                 index=item.index,
                 token_id=token_id,
-                exp_epoch=exp_epoch,
+                exp_ms=exp_ms,
             )
             dl_path = f"/api/v1/jobs/{job.job_id}/files/{item.index}"
             save_target = "photos" if item.size_bytes <= self._photos_limit_bytes else "files"
@@ -494,6 +538,11 @@ class ShortcutJobManager:
             return _unauthorized_response()
 
         async with self._lock:
+            if self._shutting_down:
+                return web.json_response(
+                    {"ok": False, "error": "service_unavailable", "message": "Service is shutting down."},
+                    status=503,
+                )
             now = self._clock()
             self._evict_locked(now=now)
             existing = next(
@@ -614,6 +663,7 @@ class ShortcutJobManager:
                         normalizer = self._normalizer_factory(tmp_norm_dir)
                         job_spool_dir.mkdir(parents=True, exist_ok=True)
                         spool_items: list[SpoolItem] = []
+                        used_names: set[str] = set()
                         cumulative_bytes = 0
                         for processed in result.processed_list:
                             if processed.source is None or isinstance(processed.source, (MusicFile, MusicRef)):
@@ -639,13 +689,16 @@ class ShortcutJobManager:
                                     "file_too_large",
                                     f"Post exceeds maximum spool size of {self._max_spool_bytes} bytes.",
                                 )
-                            dest = job_spool_dir / norm.filename
+                            safe_name = _safe_spool_filename(norm.filename, index=item_idx, used=used_names)
+                            dest = job_spool_dir / safe_name
+                            if dest.resolve().parent != job_spool_dir.resolve():
+                                raise _JobLimitError(422, "unsupported_media", "Invalid normalized filename.")
                             os.replace(norm.path, dest)
                             spool_items.append(
                                 SpoolItem(
                                     index=item_idx,
                                     kind=norm.kind,
-                                    filename=norm.filename,
+                                    filename=safe_name,
                                     content_type=norm.content_type,
                                     size_bytes=norm.size_bytes,
                                     path=dest,
@@ -658,14 +711,20 @@ class ShortcutJobManager:
                                 "No downloadable photo or video found.",
                             )
 
+                    retired = False
                     async with self._lock:
-                        now = self._clock()
-                        job.items = spool_items
-                        job.spool_dir = job_spool_dir
-                        job.total_bytes = sum(i.size_bytes for i in spool_items)
-                        job.expires_at = now + self._job_ttl
-                        job.status = "ready"
-                        self._evict_locked(now=now, protect_job_id=job.job_id)
+                        if job.retired_reason is not None or self._jobs.get(job.job_id) is not job:
+                            retired = True
+                        else:
+                            now = self._clock()
+                            job.items = spool_items
+                            job.spool_dir = job_spool_dir
+                            job.total_bytes = sum(i.size_bytes for i in spool_items)
+                            job.expires_at = now + self._job_ttl
+                            job.status = "ready"
+                            self._evict_locked(now=now, protect_job_id=job.job_id)
+                    if retired:
+                        shutil.rmtree(job_spool_dir, ignore_errors=True)
         except asyncio.CancelledError:
             shutil.rmtree(job_spool_dir, ignore_errors=True)
             raise
@@ -674,12 +733,13 @@ class ShortcutJobManager:
             status, code, msg = _map_error(exc)
             logger.warning(f"Shortcut job failed: job_id={job.job_id}, status={status}, error={msg}")
             async with self._lock:
-                job.status = "failed"
-                job.error_status = status
-                job.error_code = code
-                job.error_message = msg
-                job.spool_dir = None
-                job.total_bytes = 0
+                if job.retired_reason is None and self._jobs.get(job.job_id) is job:
+                    job.status = "failed"
+                    job.error_status = status
+                    job.error_code = code
+                    job.error_message = msg
+                    job.spool_dir = None
+                    job.total_bytes = 0
         finally:
             shutil.rmtree(tmp_norm_dir, ignore_errors=True)
 
@@ -739,6 +799,11 @@ class ShortcutJobManager:
             )
 
         async with self._lock:
+            if self._shutting_down:
+                return web.json_response(
+                    {"ok": False, "error": "service_unavailable", "message": "Service is shutting down."},
+                    status=503,
+                )
             self._evict_locked(now=now, protect_job_id=job_id)
             job = self._jobs.get(job_id)
             if job is None or job.status != "ready" or index >= len(job.items):
@@ -762,13 +827,22 @@ class ShortcutJobManager:
                 },
             )
             job.active_streams += 1
+            self._active_stream_count += 1
+            self._streams_idle.clear()
 
         try:
             await resp.prepare(request)
         except (ConnectionResetError, OSError):
             pass
         finally:
-            self._release_stream(job)
+            release_task = asyncio.create_task(self._release_stream(job))
+            release_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            try:
+                await asyncio.shield(release_task)
+            except asyncio.CancelledError:
+                with suppress(BaseException):
+                    await release_task
+                raise
         return resp
 
 

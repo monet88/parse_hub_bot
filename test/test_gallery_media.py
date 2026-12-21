@@ -464,3 +464,97 @@ def test_run_subprocess_double_cancel_kills_process_synchronously(
         await asyncio.sleep(0.05)
 
     asyncio.run(scenario())
+
+
+def test_isobmff_still_image_not_routed_to_video_and_ffmpeg_jpeg_alpha_white(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+
+    async def fake_probe(path: Path) -> dict[str, Any]:
+        return {
+            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "tags": {"major_brand": "avif"}},
+            "streams": [{"index": 0, "codec_type": "video", "codec_name": "av1"}],
+        }
+
+    fake_avif = tmp_path / "pic.avif"
+    fake_avif.write_bytes(b"not-valid-for-pillow")
+    monkeypatch.setattr(normalizer, "_probe_media", fake_probe)
+    assert asyncio.run(normalizer._is_video_container(fake_avif)) is False
+
+    # RGBA PNG directly through _ffmpeg_image_to_jpeg composites transparency onto white
+    rgba_png = tmp_path / "alpha.png"
+    img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    for x in range(16):
+        for y in range(8, 16):
+            img.putpixel((x, y), (255, 0, 0, 255))
+    img.save(rgba_png, format="PNG")
+    out_item = asyncio.run(normalizer._ffmpeg_image_to_jpeg(rgba_png, index=11))
+    with Image.open(out_item.path) as out_img:
+        assert out_img.format == "JPEG"
+        top_px = out_img.getpixel((8, 2))
+        assert isinstance(top_px, tuple) and top_px >= (245, 245, 245)
+
+
+def test_hevc_copy_fallback_empty_audio_codec_and_decompression_bomb(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import services.gallery_media as gm
+
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    src = tmp_path / "sample.mp4"
+    src.write_bytes(b"stub")
+
+    async def probe_hevc_empty_audio(path: Path) -> dict[str, Any]:
+        return {
+            "format": {"format_name": "mov,mp4"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p"},
+                {"index": 1, "codec_type": "audio", "codec_name": ""},
+            ],
+        }
+
+    calls: list[tuple[str, ...]] = []
+
+    async def fake_run(*cmd: str, timeout: float, capture_stdout: bool = False) -> bytes:
+        calls.append(cmd)
+        if "-c" in cmd and "copy" in cmd:
+            raise GalleryMediaError("ffmpeg failed (code=1): invalid bitstream")
+        out_path = Path(cmd[-1])
+        out_path.write_bytes(b"MP4DATA")
+        return b""
+
+    monkeypatch.setattr(normalizer, "_probe_media", probe_hevc_empty_audio)
+    monkeypatch.setattr(normalizer, "_run_subprocess", fake_run)
+    item = asyncio.run(normalizer.normalize_video(src, index=12))
+    assert item.kind == "video"
+    assert len(calls) == 2
+    assert "-c" in calls[0] and "copy" in calls[0]
+    assert "-map" in calls[0] and calls[0].count("-map") == 1  # empty audio codec skipped
+    assert "libx264" in calls[1]
+
+    # Missing ffmpeg executable wraps OSError cleanly in GalleryMediaError
+    async def missing_exec(*args: Any, **kwargs: Any) -> Any:
+        raise FileNotFoundError("no such binary")
+
+    normalizer2 = GalleryMediaNormalizer(tmp_path / "out2")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", missing_exec)
+    with pytest.raises(GalleryMediaError, match="Failed to execute"):
+        asyncio.run(normalizer2._run_subprocess("nonexistent-bin", timeout=5.0))
+
+    # DecompressionBombError raises GalleryMediaError directly (no ffmpeg fallback)
+    def raise_bomb(_src: Path) -> tuple[str, bool]:
+        raise Image.DecompressionBombError("too many pixels")
+
+    monkeypatch.setattr(gm.GalleryMediaNormalizer, "_inspect_image_sync", staticmethod(raise_bomb))
+    with pytest.raises(GalleryMediaError, match="safe pixel limit"):
+        asyncio.run(normalizer.normalize_image(src, index=13))
+
+    # Animated WebP frame cap raises GalleryMediaError
+    webp = tmp_path / "anim_cap.webp"
+    frames = [Image.new("RGB", (8, 8), (i * 50, 0, 0)) for i in range(4)]
+    frames[0].save(webp, format="WEBP", save_all=True, append_images=frames[1:], duration=50, loop=0)
+    frames_dir = tmp_path / "frames_out"
+    frames_dir.mkdir()
+    with pytest.raises(GalleryMediaError, match="maximum of 2 frames"):
+        normalizer._extract_webp_frames_sync(webp, frames_dir, max_frames=2)

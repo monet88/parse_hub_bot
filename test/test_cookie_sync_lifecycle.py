@@ -461,3 +461,23 @@ def test_shortcut_bind_all_and_independent_start_stop_isolation(
     assert "shortcut.stop" in events
     assert bot2.cookie_sync_endpoint is None
     assert bot2.shortcut_endpoint is None
+
+
+def test_failed_start_preserves_existing_downloads_and_shortcut_spool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    install_fakes(monkeypatch, events, fail_super_start=True)
+    downloads = tmp_path / "downloads"
+    spool_item = downloads / ".shortcut_spool" / "job1" / "item.mp4"
+    spool_item.parent.mkdir(parents=True)
+    spool_item.write_bytes(b"active-video")
+    other_file = downloads / "existing.mp4"
+    other_file.write_bytes(b"other")
+
+    bot = make_bot(monkeypatch, tmp_path, download_dir=downloads, debug_skip_cleanup=False)
+    with pytest.raises(RuntimeError, match="super start failed"):
+        asyncio.run(bot.start())
+
+    assert spool_item.read_bytes() == b"active-video"
+    assert other_file.read_bytes() == b"other"

@@ -136,3 +136,21 @@ def test_smoke_main_redacts_secrets_and_dl_tickets_in_errors(monkeypatch: Any, c
     assert secret not in combined
     assert "supersecretticket999" not in combined
     assert "[REDACTED]" in combined
+
+
+def test_smoke_validates_whitespace_token_args_and_degenerate_filenames(monkeypatch: Any) -> None:
+    import pytest
+
+    from scripts.shortcut_smoke import _safe_output_filename, parse_args
+
+    monkeypatch.delenv("SHORTCUT_SMOKE_TOKEN", raising=False)
+    assert main(["--token", "   \n  ", "--url", "https://www.xiaohongshu.com/explore/123"]) == 2
+    assert _safe_output_filename(".") == "item_0.bin"
+    assert _safe_output_filename("..") == "item_0.bin"
+    assert _safe_output_filename("/") == "item_0.bin"
+    assert _safe_output_filename("../nested/video.mp4") == "video.mp4"
+
+    with pytest.raises(SystemExit):
+        parse_args(["--url", "https://www.xiaohongshu.com/explore/123", "--wait", "-1"])
+    with pytest.raises(SystemExit):
+        parse_args(["--url", "https://www.xiaohongshu.com/explore/123", "--poll-timeout", "0"])

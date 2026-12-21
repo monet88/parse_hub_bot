@@ -1,6 +1,7 @@
-import os
+import asyncio
 import tempfile
 from collections.abc import Sequence
+from pathlib import Path
 
 from parsehub import AnyParseResult
 from parsehub.errors import ParseHubError
@@ -89,10 +90,10 @@ async def _fetch_video_thumb(media_ref: VideoRef | MusicRef | None) -> str | Non
     try:
         path = await fetch_thumb(str(thumb_url), tmp.name)
         if path is None:
-            os.unlink(tmp.name)
+            Path(tmp.name).unlink(missing_ok=True)
         return path
     except Exception as e:
-        os.unlink(tmp.name)
+        Path(tmp.name).unlink(missing_ok=True)
         logger.warning(f"内联视频封面下载失败, 跳过: {redact_error(e)}")
         return None
 
@@ -158,9 +159,10 @@ async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
         if is_facebook:
             await inline_query.answer([], cache_time=1, is_personal=True)
         return
-    except Exception:
+    except Exception as e:
         if not is_facebook:
             raise
+        logger.warning(f"inline 解析失败: {redact_error(e)}")
         await inline_query.answer([], cache_time=1, is_personal=True)
 
 
@@ -176,7 +178,12 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
         lang = await UserService(session).get_lang(chosen_result.from_user.id)
         config = await SettingsService(session).get_config_by_user(chosen_result.from_user.id)
         _t = t_[lang]
-    media_index = int(chosen_result.result_id.split("_")[1])
+    try:
+        media_index = int(chosen_result.result_id.split("_")[1])
+    except (IndexError, ValueError):
+        return
+    if media_index < 0:
+        return
     inline_message_id = chosen_result.inline_message_id
     if inline_message_id is None:
         return
@@ -189,10 +196,11 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
     except ParseHubError as e:
         logger.warning(f"inline 获取原始 URL 失败: {redact_error(e)}")
         return
-    except Exception:
-        if is_facebook:
-            return
-        raise
+    except Exception as e:
+        if not is_facebook:
+            raise
+        logger.warning(f"inline 获取原始 URL 失败: {redact_error(e)}")
+        return
     parse_input = raw_url if svc.is_facebook(raw_url) else query
     scope_key = cache_scope_key(chosen_result.from_user.id, raw_url)
 
@@ -216,16 +224,22 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
         caption = build_caption(parse_result, config=config)
 
         # ── 上传 ──
+        if media_index >= len(result.processed_list):
+            logger.warning(f"inline 媒体索引越界: media_index={media_index}, count={len(result.processed_list)}")
+            return
         await reporter.report(_t("上 传 中..."))
 
         processed = result.processed_list[media_index]
-        media_ref = parse_result.media[media_index] if isinstance(parse_result.media, Sequence) else parse_result.media
+        if isinstance(parse_result.media, Sequence):
+            media_ref = parse_result.media[media_index] if media_index < len(parse_result.media) else None
+        else:
+            media_ref = parse_result.media
 
         try:
             file_paths = processed.output_paths or [processed.source.path]
             file_path_str = str(file_paths[0])
             logger.debug(f"inline 上传文件: {file_path_str}")
-            width, height, duration = resolve_media_info(processed, file_path_str)
+            width, height, duration = await asyncio.to_thread(resolve_media_info, processed, file_path_str)
 
             thumb_path = await _fetch_video_thumb(media_ref)
             try:
@@ -251,7 +265,7 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
                 await cli.edit_inline_media(inline_message_id, media=media)
             finally:
                 if thumb_path:
-                    os.unlink(thumb_path)
+                    Path(thumb_path).unlink(missing_ok=True)
         except Exception as e:
             logger.error(f"inline 上传失败: {redact_error(e)}")
             await reporter.report_error(_t("上传"), e)

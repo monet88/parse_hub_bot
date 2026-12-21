@@ -1,8 +1,9 @@
+import time
 from pathlib import Path
 
 from yaml import safe_load
 
-from plugins.parse.sender import build_result_markup
+from plugins.parse.sender import _direct_url_expires_at, build_result_markup
 
 
 def test_build_result_markup_has_download_and_source_buttons() -> None:
@@ -32,3 +33,23 @@ def test_docker_compose_uses_local_build_and_declares_volumes() -> None:
     assert bot["build"] == "."
     assert "z-mio" not in str(bot.get("image", ""))
     assert set(compose["volumes"]) >= {"data", "logs"}
+
+
+def test_direct_url_expires_at_does_not_extend_already_expired_urls() -> None:
+    past_ts = int(time.time()) - 3600
+    expired = _direct_url_expires_at(f"https://scontent.example/v.mp4?oe={past_ts:x}")
+    assert expired is not None
+    assert expired <= time.time()
+
+    future_ts = int(time.time()) + 3600
+    valid = _direct_url_expires_at(f"https://scontent.example/v.mp4?expires={future_ts}")
+    assert valid == float(future_ts)
+
+    far_future = int(time.time()) + 30 * 24 * 3600
+    clamped = _direct_url_expires_at(f"https://scontent.example/v.mp4?expires={far_future}")
+    assert clamped is not None
+    assert abs(clamped - (time.time() + 7 * 24 * 3600)) < 5
+
+    fallback = _direct_url_expires_at("https://scontent.example/v.mp4")
+    assert fallback is not None
+    assert abs(fallback - (time.time() + 6 * 3600)) < 5

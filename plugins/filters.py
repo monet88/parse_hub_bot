@@ -85,7 +85,7 @@ async def _allow_channel_auto_forward_parse_filter(_: Any, cli: Client, update: 
     except Exception:
         return True
 
-    if not (platform := ParseService().classify(update.text)):
+    if not (platform := ParseService().classify(update.caption or update.text)):
         return False
 
     async with get_session() as session:

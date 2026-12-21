@@ -69,7 +69,7 @@ def upgrade() -> None:
     rows_to_insert = []
     for row in legacy_rows:
         config = dict(row["settings_json"] or {})
-        config.pop("schema_version")
+        config.pop("schema_version", None)
         config = {
             key: value
             for key, value in config.items()

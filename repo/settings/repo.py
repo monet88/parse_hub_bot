@@ -2,7 +2,9 @@ from dataclasses import dataclass
 from typing import Any, Self
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from db.models.settings import Settings, SettingsScope
 from log import logger
@@ -58,44 +60,41 @@ class SettingsRepo:
         settings = await self._session.scalar(select(Settings).filter_by(**target.dump()))
         return settings
 
-    async def add(self, target: SettingsTarget, config: SettingsConfig | None = None) -> Settings:
-        settings = Settings(
-            **target.dump(),
-            config=_config_to_patch(config or DEFAULT_SETTINGS_CONFIG),
-        )
-        self._session.add(settings)
-        await self._session.flush()
-        return settings
-
-    async def get_raw_config(self, target: SettingsTarget) -> dict:
+    async def get_raw_config(self, target: SettingsTarget) -> dict[str, Any]:
         """获取 config patch"""
-        settings = await self.get(target)
+        settings = await self.migrate(target)
         return settings.config if settings else {}
 
-    async def get_current_config(self, target: SettingsTarget) -> SettingsConfig:
-        """获取最新完整配置"""
-        migrated = await self.migrate(target)
-        if not migrated:
-            return DEFAULT_SETTINGS_CONFIG
-        return _hydrate_config_patch(migrated.config)
-
-    async def _save_config_patch(self, target: SettingsTarget, config_patch: dict[str, Any]) -> Settings:
-        settings = await self.get(target)
-        if not settings:
-            settings = Settings(**target.dump(), config=config_patch)
-            self._session.add(settings)
-        else:
-            settings.config = config_patch
-        await self._session.flush()
-        return settings
+    async def _save_config_patch(self, target: SettingsTarget, updates: dict[str, Any]) -> SettingsConfig:
+        for _ in range(3):
+            settings = await self.get(target)
+            if not settings:
+                initial = _hydrate_config_patch(updates)
+                config_patch = initial.model_dump(mode="json", include=set(updates))
+                try:
+                    async with self._session.begin_nested():
+                        settings = Settings(**target.dump(), config=config_patch)
+                        self._session.add(settings)
+                        await self._session.flush()
+                    return initial
+                except IntegrityError:
+                    settings = await self.get(target)
+                    if not settings:
+                        raise
+            next_patch = dict(settings.config) | updates
+            config = _hydrate_config_patch(next_patch)
+            try:
+                async with self._session.begin_nested():
+                    settings.config = config.model_dump(mode="json", include=set(next_patch))
+                    await self._session.flush()
+                return config
+            except StaleDataError:
+                self._session.expunge(settings)
+        raise StaleDataError("settings concurrent update conflict")
 
     async def patch_config(self, target: SettingsTarget, **kwargs: Any) -> SettingsConfig:
-        migrated = await self.migrate(target)
-        current_patch = dict(migrated.config) if migrated else {}
-        next_patch = current_patch | kwargs
-        config = _hydrate_config_patch(next_patch)
-        await self._save_config_patch(target, config.model_dump(mode="json", include=set(next_patch)))
-        return config
+        await self.migrate(target)
+        return await self._save_config_patch(target, kwargs)
 
     async def migrate(self, target: SettingsTarget) -> Settings | None:
         """对 config patch 进行迁移"""
@@ -127,8 +126,9 @@ class SettingsRepo:
 
             log.debug(f"执行设置配置迁移: v{schema_version} -> v{schema_version + 1}")
             config = fn(settings.config)
+            schema_version += 1
             settings.config = config
-            settings.schema_version = schema_version + 1
+            settings.schema_version = schema_version
             await self._session.flush()
 
         log.debug(f"设置配置迁移完成: schema_version={schema_version}")
@@ -137,10 +137,3 @@ class SettingsRepo:
 
 def _hydrate_config_patch(config_patch: dict[str, Any]) -> SettingsConfig:
     return SettingsConfig.model_validate(DEFAULT_SETTINGS_CONFIG.model_dump(mode="json") | config_patch)
-
-
-def _config_to_patch(config: SettingsConfig, base: SettingsConfig = DEFAULT_SETTINGS_CONFIG) -> dict[str, Any]:
-    config_data = config.model_dump(mode="json")
-    base_data = base.model_dump(mode="json")
-
-    return {key: value for key, value in config_data.items() if value != base_data.get(key)}

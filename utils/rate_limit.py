@@ -2,7 +2,7 @@ import asyncio
 import functools
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -54,10 +54,10 @@ class ParseRateLimiter:
     def decorator[T](
         self,
         get_user_id: Callable[..., int | str | None],
-    ) -> Callable[[Callable[..., Awaitable[T]]], Callable[..., Awaitable[T]]]:
+    ) -> Callable[[Callable[..., Awaitable[T]]], Callable[..., Coroutine[Any, Any, T]]]:
         """按用户维度限制解析频率。"""
 
-        def decorator(func: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
+        def decorator(func: Callable[..., Awaitable[T]]) -> Callable[..., Coroutine[Any, Any, T]]:
             @functools.wraps(func)
             async def wrapper(*args: Any, **kwargs: Any) -> T:
                 user_id = get_user_id(*args, **kwargs)

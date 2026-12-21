@@ -16,6 +16,7 @@ from log import logger, setup_logging
 from plugins.admin.alert import send_cookie_alert
 from plugins.helpers import ADMIN_COMMANDS, COMMANDS
 from services import cookie_health, parse_cache
+from utils.helpers import cancel_tracked_tasks
 from utils.redaction import redact_error
 
 pillow_heif.register_heif_opener()
@@ -52,16 +53,22 @@ class Bot(Client):
         return self
 
     async def stop(self, *args: Any, **kwargs: Any) -> Client:
+        from plugins.parse.handlers import cancel_background_tasks
+
         await super().stop(*args, **kwargs)
+        await parse_cache.stop_cleanup()
+        await cancel_background_tasks()
+        await cancel_tracked_tasks()
         await close_db()
         # 结束时清理下载残留
         if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:
-            shutil.rmtree(self.cfg.download_dir)
+            shutil.rmtree(self.cfg.download_dir, ignore_errors=True)
         return self
 
     async def set_menu(self) -> None:
         commands = await self.get_bot_commands()
-        if len(commands) == len(COMMANDS) and all(c.description in str(COMMANDS.values()) for c in commands):
+        expected = [(k, str(v[self.cfg.language])) for k, v in COMMANDS.items()]
+        if [(c.command, c.description) for c in commands] == expected:
             logger.debug("菜单无变化, 跳过设置")
             return
 

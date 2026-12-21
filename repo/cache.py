@@ -1,7 +1,8 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import CursorResult, delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models.cache import Cache
@@ -18,14 +19,21 @@ class CacheRepo:
     async def upsert(self, *, key: str, url: str, entry_json: dict[str, Any], accessed_at: datetime) -> Cache:
         cache = await self.get(key)
         if cache is None:
-            cache = Cache(
-                key=key,
-                url=url,
-                entry_json=entry_json,
-                accessed_at=accessed_at,
-            )
-            self._session.add(cache)
-            return cache
+            try:
+                async with self._session.begin_nested():
+                    cache = Cache(
+                        key=key,
+                        url=url,
+                        entry_json=entry_json,
+                        accessed_at=accessed_at,
+                    )
+                    self._session.add(cache)
+                    await self._session.flush()
+                return cache
+            except IntegrityError:
+                cache = await self.get(key)
+                if cache is None:
+                    raise
 
         cache.url = url
         cache.entry_json = entry_json
@@ -49,17 +57,13 @@ class CacheRepo:
         return count or 0
 
     async def remove_stale(self, stale_before: datetime) -> int:
-        keys = await self._session.scalars(select(Cache.key).where(Cache.accessed_at < stale_before))
-        return await self.remove_by_keys(list(keys.all()))
+        stmt = delete(Cache).where(Cache.accessed_at < stale_before)
+        result = cast(CursorResult[Any], await self._session.execute(stmt))
+        return int(result.rowcount or 0)
 
     async def remove_oldest(self, limit: int) -> int:
-        keys = await self._session.scalars(
-            select(Cache.key).order_by(Cache.accessed_at, Cache.updated_at, Cache.created_at).limit(limit)
-        )
-        return await self.remove_by_keys(list(keys.all()))
-
-    async def remove_by_keys(self, keys: list[str]) -> int:
-        if not keys:
+        if limit <= 0:
             return 0
-        await self._session.execute(delete(Cache).where(Cache.key.in_(keys)))
-        return len(keys)
+        oldest_keys = select(Cache.key).order_by(Cache.accessed_at, Cache.updated_at, Cache.created_at).limit(limit)
+        result = cast(CursorResult[Any], await self._session.execute(delete(Cache).where(Cache.key.in_(oldest_keys))))
+        return int(result.rowcount or 0)

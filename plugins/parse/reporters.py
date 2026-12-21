@@ -15,7 +15,7 @@ from plugins.helpers import format_label
 from plugins.parse.sender import MessageSender
 from repo.settings import SettingsConfig
 from services import ParseService, SettingsService, StatusReporter
-from utils.helpers import is_private_chat_type
+from utils.helpers import is_private_chat_type, track_task
 from utils.redaction import redact_error
 
 logger = logger.bind(name="ParseReporter")
@@ -88,13 +88,14 @@ class MessageStatusReporter(StatusReporter):
             await asyncio.sleep(15)
             await self.dismiss()
 
-        loop = asyncio.get_running_loop()
-        loop.create_task(fn())
+        track_task(fn())
 
     async def dismiss(self) -> None:
-        if self._msg:
+        msg = self._msg
+        self._msg = None
+        if msg:
             try:
-                await self._msg.delete()
+                await msg.delete()
             except (FloodWait, SlowmodeWait, TimeoutError):
                 pass
             except RPCError as e:
@@ -165,8 +166,7 @@ class InlineStatusReporter(StatusReporter):
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
 
-        loop = asyncio.get_running_loop()
-        loop.create_task(fn())
+        track_task(fn())
 
     async def _edit_inline_text(self, **kwargs: Any) -> None:
         try:

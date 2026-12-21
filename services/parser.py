@@ -63,7 +63,7 @@ def extract_url_candidates(text: str | None) -> list[str]:
 
 
 def _used_cookie(e: BaseException) -> bool:
-    return isinstance(e, ParseHubError) and bool(e.cookie)
+    return isinstance(e, ParseHubError) and bool(getattr(e, "cookie", None))
 
 
 def _cookie_failure(pr: AnyParseResult) -> FallbackAttempt | None:
@@ -72,14 +72,14 @@ def _cookie_failure(pr: AnyParseResult) -> FallbackAttempt | None:
 
 class ParseService:
     _instance: Self | None = None
+    parser: ParseHub
 
     def __new__(cls) -> Self:
         if cls._instance is None:
-            cls._instance = super().__new__(cls)
+            instance = super().__new__(cls)
+            instance.parser = ParseHub()
+            cls._instance = instance
         return cls._instance
-
-    def __init__(self) -> None:
-        self.parser = ParseHub()
 
     def get_platform(self, url: str) -> Platform:
         p = self.classify(url)

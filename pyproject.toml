@@ -64,3 +64,8 @@ no_implicit_optional = true
 testpaths = ["test"]
 pythonpath = ["."]
 python_files = ["test_*.py"]
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.12"

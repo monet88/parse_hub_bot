@@ -81,6 +81,14 @@ class TTLCache:
             self._cleanup_task = asyncio.create_task(self._periodic_cleanup())
             self.logger.debug(f"后台清理任务已启动, interval={self._cleanup_interval}s")
 
+    async def stop_cleanup(self) -> None:
+        """停止后台清理任务"""
+        if self._cleanup_task is not None:
+            task = self._cleanup_task
+            self._cleanup_task = None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def _periodic_cleanup(self) -> None:
         while True:
             await asyncio.sleep(self._cleanup_interval)

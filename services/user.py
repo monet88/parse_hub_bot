@@ -5,10 +5,6 @@ from db.models.user import User
 from repo.user import UserRepo
 
 
-class UserNotFoundError(Exception):
-    pass
-
-
 class UserService:
     def __init__(self, session: AsyncSession) -> None:
         self.user = UserRepo(session)
@@ -19,15 +15,8 @@ class UserService:
     async def get(self, telegram_user_id: int) -> User | None:
         return await self.user.get_by_tg_user_id(telegram_user_id)
 
-    async def get_or_raise(self, telegram_user_id: int) -> User:
-        if not (user := await self.get(telegram_user_id)):
-            raise UserNotFoundError(f"在数据库中找不到用户: {telegram_user_id}")
-        return user
-
     async def ensure(self, telegram_user_id: int) -> User:
-        if not (user := await self.get(telegram_user_id)):
-            return await self.add(telegram_user_id)
-        return user
+        return await self.user.get_or_create(telegram_user_id)
 
     async def get_lang(self, telegram_user_id: int) -> str:
         if user := await self.get(telegram_user_id):

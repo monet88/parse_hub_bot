@@ -4,4 +4,12 @@
 /downloads
 .env
 *.session
+*.session-journal
 /data
+__pycache__/
+*.py[cod]
+/.codegraph
+/.serena
+/.mypy_cache
+/.pytest_cache
+/.ruff_cache

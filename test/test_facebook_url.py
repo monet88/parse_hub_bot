@@ -211,6 +211,23 @@ def test_resolver_does_not_send_cookie_to_fb_me() -> None:
             '<meta property="og:url" content="https://m.facebook.com/watch/?v=888&rdid=z">',
             "https://www.facebook.com/watch/?v=888",
         ),
+        (
+            '<html><head><noscript><meta http-equiv="refresh" content="0; URL=/?_fb_noscript=1" /></noscript>'
+            '<link rel="canonical" href="https://www.facebook.com/reel/999/" />'
+            '<meta property="og:url" content="https://www.facebook.com/reel/999/" /></head></html>',
+            "https://www.facebook.com/reel/999",
+        ),
+        (
+            '<html><head><noscript><link rel="canonical" href="https://www.facebook.com/reel/111/" />'
+            '<meta property="og:url" content="https://www.facebook.com/reel/222/" /></noscript>'
+            '<meta property="og:url" content="https://www.facebook.com/reel/999/" /></head></html>',
+            "https://www.facebook.com/reel/999",
+        ),
+        (
+            '<html><head><noscript><link rel="canonical" href="https://www.facebook.com/reel/111/" />'
+            '</head><body><meta http-equiv="refresh" content="0; url=/watch/?v=333" /></body></html>',
+            "https://www.facebook.com/watch/?v=333",
+        ),
     ],
 )
 def test_resolver_follows_html_targets(html: str, expected: str) -> None:

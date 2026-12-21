@@ -218,7 +218,7 @@ async def _guest_parse(
                 hide_desc=config.hide_desc,
             )
             await responder.answer(
-                _cached_rich_result(cached, raw_url, config),
+                _cached_rich_result(cached, raw_url, config, _t),
                 fallback=_text_result(caption),
             )
         else:
@@ -253,7 +253,7 @@ async def _guest_parse(
     ) as pipeline:
         pr = await pipeline.run()
         if pr is not None and pr.processed_list:
-            await responder.answer(await _to_guest_rich(pr, config), fallback=fallback)
+            await responder.answer(await _to_guest_rich(pr, config, _t), fallback=fallback)
         else:
             await responder.answer(fallback)
 
@@ -273,12 +273,14 @@ def _guest_article(
     content: str | None,
     raw_url: str,
     config: SettingsConfig,
+    _t: PreLocaleSelector | None = None,
 ) -> InlineQueryResultArticle:
     message = rich_media_messages(
         media_blocks[:RICH_MEDIA_LIMIT],
         rich_caption_blocks(title, content, raw_url, config),
         slideshow=config.rich_slideshow,
         limit=RICH_MEDIA_LIMIT,
+        _t=_t,
     )[0]
     return InlineQueryResultArticle(
         title=title or "-",
@@ -287,7 +289,9 @@ def _guest_article(
     )
 
 
-async def _to_guest_rich(pr: PipelineResult, config: SettingsConfig) -> InlineQueryResultArticle:
+async def _to_guest_rich(
+    pr: PipelineResult, config: SettingsConfig, _t: PreLocaleSelector | None = None
+) -> InlineQueryResultArticle:
     """下载完成 → 本地文件富文本消息: 媒体块在上(幻灯片), caption 块在下"""
     return _guest_article(
         await build_rich_media_blocks(pr, video_cover=True),
@@ -295,16 +299,20 @@ async def _to_guest_rich(pr: PipelineResult, config: SettingsConfig) -> InlineQu
         pr.parse_result.content,
         pr.parse_result.raw_url,
         config,
+        _t,
     )
 
 
-def _cached_rich_result(entry: CacheEntry, raw_url: str, config: SettingsConfig) -> InlineQueryResultArticle:
+def _cached_rich_result(
+    entry: CacheEntry, raw_url: str, config: SettingsConfig, _t: PreLocaleSelector | None = None
+) -> InlineQueryResultArticle:
     return _guest_article(
         cached_rich_media_blocks(entry.media or []),
         entry.parse_result.title,
         entry.parse_result.content,
         raw_url,
         config,
+        _t,
     )
 
 

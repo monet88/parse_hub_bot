@@ -216,10 +216,18 @@ class _MetaTargetParser(HTMLParser):
         self.refresh: str | None = None
         self.canonical: str | None = None
         self.og_url: str | None = None
+        self._noscript_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attributes = {key.lower(): (value or "") for key, value in attrs}
         name = tag.lower()
+        if name == "noscript":
+            self._noscript_depth += 1
+            return
+        if name in ("head", "body"):
+            self._noscript_depth = 0
+        if self._noscript_depth > 0:
+            return
+        attributes = {key.lower(): (value or "") for key, value in attrs}
         if name == "meta":
             if attributes.get("http-equiv", "").lower() == "refresh" and self.refresh is None:
                 match = re.search(r"url\s*=\s*(['\"]?)([^'\";]+)\1", attributes.get("content", ""), re.IGNORECASE)
@@ -234,6 +242,13 @@ class _MetaTargetParser(HTMLParser):
                 href = attributes.get("href", "").strip()
                 if href:
                     self.canonical = href
+
+    def handle_endtag(self, tag: str) -> None:
+        name = tag.lower()
+        if name == "noscript" and self._noscript_depth > 0:
+            self._noscript_depth -= 1
+        elif name in ("head", "body"):
+            self._noscript_depth = 0
 
 
 def extract_html_facebook_target(html_text: str) -> str | None:

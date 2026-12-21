@@ -57,6 +57,44 @@ def test_message_reporter_keeps_private_facebook_errors_visible() -> None:
     assert "链接格式无效" in edits[0]
 
 
+def test_dismiss_clears_message_reference_so_reporter_can_report_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ReusableMsg:
+        def __init__(self, text: str) -> None:
+            self.text = text
+            self.deleted = False
+
+        async def delete(self) -> None:
+            self.deleted = True
+
+        async def edit_text(self, text: str, **kwargs: object) -> None:
+            raise AssertionError("must not edit a deleted status message")
+
+    created: list[ReusableMsg] = []
+
+    class FakeSender:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def text(self, text: str, **kwargs: object) -> ReusableMsg:
+            msg = ReusableMsg(text)
+            created.append(msg)
+            return msg
+
+    import plugins.parse.reporters as reporters_module
+
+    monkeypatch.setattr(reporters_module, "MessageSender", FakeSender)
+    reporter = make_reporter("https://example.com/1", ChatType.PRIVATE)
+    old = ReusableMsg("等待解析完成...")
+    reporter._msg = old  # type: ignore[assignment]
+    asyncio.run(reporter.dismiss())
+    assert reporter._msg is None
+    asyncio.run(reporter.report("解 析 中..."))
+    assert old.deleted is True
+    assert reporter._msg is created[0]
+
+
 def test_guest_error_visibility_follows_resolved_query_not_reply_context(monkeypatch: pytest.MonkeyPatch) -> None:
     from plugins.parse.guest import call_guest_parse
 

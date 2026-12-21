@@ -238,9 +238,38 @@ def _decode(data: bytes | str | None) -> str:
     return data or ""
 
 
+_SUBPROCESS_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "DENO_INSTALL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "LANG",
+    "LC_ALL",
+)
+
+
+def _subprocess_env() -> dict[str, str]:
+    # Strip bot credentials and ambient proxy env so yt-dlp/deno only see runtime paths.
+    env = {k: v for k in _SUBPROCESS_ENV_KEYS if (v := os.environ.get(k)) is not None}
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 async def _run_ytdlp(args: list[str], url: str, *, cookie: CookieInput, timeout: float) -> tuple[int, str, str]:
     tmpdir = Path(tempfile.mkdtemp(prefix="ph-fb-"))
     proc: Any = None
+    terminated = False
     try:
         pairs = _normalized_cookie_pairs(cookie)
         cmd = [sys.executable, "-m", "yt_dlp", "--ignore-config"]
@@ -253,7 +282,7 @@ async def _run_ytdlp(args: list[str], url: str, *, cookie: CookieInput, timeout:
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
             "stdin": asyncio.subprocess.DEVNULL,
-            "env": {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+            "env": _subprocess_env(),
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -261,7 +290,6 @@ async def _run_ytdlp(args: list[str], url: str, *, cookie: CookieInput, timeout:
             kwargs["start_new_session"] = True
 
         proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
-        terminated = False
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except TimeoutError:
@@ -419,35 +447,36 @@ class FacebookVideoParseResult(VideoParseResult):
             args += ["--proxy", proxy]
         url = self.download_url or self.raw_url
         try:
-            returncode, stdout, stderr = await _run_ytdlp(
-                args, url, cookie=cookie_value, timeout=DOWNLOAD_TIMEOUT
-            )
-        except TimeoutError as e:
-            raise DownloadError("Facebook 视频下载超时") from e
+            try:
+                returncode, stdout, stderr = await _run_ytdlp(
+                    args, url, cookie=cookie_value, timeout=DOWNLOAD_TIMEOUT
+                )
+            except TimeoutError as e:
+                raise DownloadError("Facebook 视频下载超时") from e
+            if returncode != 0:
+                raise _download_failure(stdout, stderr, cookie=cookie_value)
+
+            path = _find_downloaded_file(output_dir)
+            if path is None:
+                raise DownloadError("yt-dlp 未生成视频文件")
+
+            ref = self.media if isinstance(self.media, VideoRef) else None
+            width = ref.width if ref else 0
+            height = ref.height if ref else 0
+            duration = ref.duration if ref else 0
+            try:
+                info = await asyncio.to_thread(MediaInfoReader.read, path)
+            except Exception:
+                info = None
+            if info is not None:
+                width = info.width or width
+                height = info.height or height
+                duration = info.duration or duration
+            video = VideoFile(path=path, width=width, height=height, duration=duration)
+            return DownloadResult(video, output_dir)
         except BaseException:
             shutil.rmtree(output_dir, ignore_errors=True)
             raise
-        if returncode != 0:
-            raise _download_failure(stdout, stderr, cookie=cookie_value)
-
-        path = _find_downloaded_file(output_dir)
-        if path is None:
-            raise DownloadError("yt-dlp 未生成视频文件")
-
-        ref = self.media if isinstance(self.media, VideoRef) else None
-        width = ref.width if ref else 0
-        height = ref.height if ref else 0
-        duration = ref.duration if ref else 0
-        try:
-            info = MediaInfoReader.read(path)
-        except Exception:
-            info = None
-        if info is not None:
-            width = info.width or width
-            height = info.height or height
-            duration = info.duration or duration
-        video = VideoFile(path=path, width=width, height=height, duration=duration)
-        return DownloadResult(video, output_dir)
 
 
 def _find_downloaded_file(output_dir: Path) -> Path | None:

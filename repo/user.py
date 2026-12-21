@@ -1,4 +1,5 @@
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models.user import User
@@ -17,3 +18,14 @@ class UserRepo:
         self._session.add(user)
         await self._session.flush()
         return user
+
+    async def get_or_create(self, telegram_user_id: int) -> User:
+        if user := await self.get_by_tg_user_id(telegram_user_id):
+            return user
+        try:
+            async with self._session.begin_nested():
+                return await self.add(telegram_user_id)
+        except IntegrityError:
+            if user := await self.get_by_tg_user_id(telegram_user_id):
+                return user
+            raise

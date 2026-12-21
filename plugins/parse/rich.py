@@ -1,7 +1,9 @@
+import asyncio
 import html
 import re
 from itertools import batched
 
+from easy_ai18n import PreLocaleSelector
 from parsehub.types import (
     AniFile,
     AnyParseResult,
@@ -33,6 +35,8 @@ from pyrogram.types import (
     RichTextUrl,
 )
 
+from core import bs
+from i18n import t_
 from repo.settings import SettingsConfig
 from services import CacheMedia, CacheMediaType, PipelineResult
 from services.media import fetch_thumb, make_thumb, resolve_media_info
@@ -104,7 +108,7 @@ async def build_rich_media_blocks(
         file_paths = processed.output_paths or [processed.source.path]
         for file_path in file_paths:
             file_path_str = str(file_path)
-            width, height, duration = resolve_media_info(processed, file_path_str)
+            width, height, duration = await asyncio.to_thread(resolve_media_info, processed, file_path_str)
 
             match processed.source:
                 case ImageFile():
@@ -136,7 +140,7 @@ async def build_rich_media_blocks(
                     if video_cover and pr.output_dir is not None:
                         thumb_path = pr.output_dir / f"_thumb_{thumb_index}.jpg"
                         thumb_index += 1
-                        thumb = make_thumb(file_path_str, thumb_path)
+                        thumb = await asyncio.to_thread(make_thumb, file_path_str, thumb_path)
                     blocks.append(
                         InputRichBlockVideo(
                             InputMediaVideo(
@@ -153,9 +157,15 @@ async def build_rich_media_blocks(
 
 
 def rich_media_messages(
-    media_blocks: list[InputRichBlock], caption_blocks: list[InputRichBlock], *, slideshow: bool, limit: int
+    media_blocks: list[InputRichBlock],
+    caption_blocks: list[InputRichBlock],
+    *,
+    slideshow: bool,
+    limit: int,
+    _t: PreLocaleSelector | None = None,
 ) -> list[InputRichMessage]:
     """媒体块+caption 块 → 富文本消息序列: 文档块独立, 其余按 limit 进幻灯片/拼图, 文档与 caption 附在最后一条"""
+    _t = _t or t_[bs.language]
     standalone = [b for b in media_blocks if isinstance(b, InputRichBlockDocument)]
     gallery_blocks = [b for b in media_blocks if not isinstance(b, InputRichBlockDocument)]
     container: type = InputRichBlockSlideshow if slideshow else InputRichBlockCollage
@@ -172,9 +182,10 @@ def rich_media_messages(
             blocks.extend(caption_blocks)
         if len(chunk) > 1:
             if fold:
+                count = len(chunk)
                 blocks.append(
                     InputRichBlockDetails(
-                        f"展开媒体 ({len(chunk)})",  # type: ignore[arg-type]
+                        _t(f"展开媒体 ({count})"),  # type: ignore[arg-type]
                         blocks=[InputRichBlockCollage(list(chunk))],
                         is_open=False,
                     )

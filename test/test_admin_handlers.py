@@ -241,8 +241,21 @@ def test_admin_users_panel_add_by_text_forward_and_delete(
     assert is_parse_allowed(303) is True
     assert build_page(t_["en-us"], USERS) is not None
 
-    # 5. Closing panel with Done clears lingering prompts so later forwards are not intercepted
-    admin.PENDING[(10, 400)] = pending
+    # 5. Navigating away with open clears lingering prompts
+    admin.PENDING[(10, 350)] = admin.PendingInput("users", USERS, 10, 50, "prompt")
+    cq_open = SimpleNamespace(data="adm|open|home", from_user=SimpleNamespace(id=10), message=panel_msg, answer=answer)
+    asyncio.run(admin.admin_callback(cli, cq_open))  # type: ignore[arg-type]
+    assert (10, 350) not in admin.PENDING
+    assert asyncio.run(admin._pending_input(None, cli, msg_fwd)) is False  # type: ignore[arg-type]
+
+    # 6. Expired pending prompts are pruned and never intercept later forwards
+    expired = admin.PendingInput("users", USERS, 10, 50, "prompt", expires_at=0.0)
+    admin.PENDING[(10, 360)] = expired
+    assert asyncio.run(admin._pending_input(None, cli, msg_fwd)) is False  # type: ignore[arg-type]
+    assert (10, 360) not in admin.PENDING
+
+    # 7. Closing panel with Done clears lingering prompts so later forwards are not intercepted
+    admin.PENDING[(10, 400)] = admin.PendingInput("users", USERS, 10, 50, "prompt")
     panel_msg.reply_to_message = None
     panel_msg.delete = answer
     cq_done = SimpleNamespace(data="adm|done", from_user=SimpleNamespace(id=10), message=panel_msg, answer=answer)

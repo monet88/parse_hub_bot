@@ -5,8 +5,10 @@ import json
 import math
 import mimetypes
 import os
+import shutil
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -110,10 +112,15 @@ class MediaProcessingUnit:
                     os.remove(p)
 
     @staticmethod
+    def _inspect_image_sync(file_path: Path) -> tuple[str, str]:
+        with Image.open(file_path) as img:
+            return (img.format or "").upper(), img.mode
+
+    @staticmethod
     async def _detect_image_format(file_path: Path) -> tuple[str, bool, str]:
         try:
-            with Image.open(file_path) as img:
-                return (img.format or "").upper(), False, img.mode
+            fmt, mode = await asyncio.to_thread(MediaProcessingUnit._inspect_image_sync, file_path)
+            return fmt, False, mode
         except OSError:
             return await MediaProcessingUnit._probe_image_format(file_path), True, ""
 
@@ -169,12 +176,16 @@ class MediaProcessingUnit:
             self.logger(f"长图切割: segments={segments}, seg_h={seg_h}")
             return self._split_image(file_path, seg_h)
 
+    @staticmethod
+    def _save_jpg_sync(file_path: Path, output: Path) -> None:
+        with Image.open(file_path) as pil_img:
+            img = pil_img.convert("RGB") if pil_img.mode != "RGB" else pil_img
+            img.save(output, format="JPEG")
+
     async def _img2jpg(self, file_path: Path) -> Path:
         output = self.output_dir / file_path.with_suffix(".jpg").name
         try:
-            with Image.open(file_path) as pil_img:
-                img = pil_img.convert("RGB") if pil_img.mode != "RGB" else pil_img
-                img.save(output, format="JPEG")
+            await asyncio.to_thread(self._save_jpg_sync, file_path, output)
         except OSError as e:
             self.logger(f"Pillow 转换失败，尝试 ffmpeg: {e}")
             await run_cmd(
@@ -296,22 +307,6 @@ class MediaProcessingUnit:
         return MediaProcessResult(output_paths=[source])
 
     @staticmethod
-    async def get_video_codec(file_path: Path) -> str:
-        out = await run_cmd(
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=codec_name",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(file_path),
-        )
-        return out.strip().lower() if out else ""
-
-    @staticmethod
     async def get_container(file_path: Path) -> str:
         result = await run_cmd(
             "ffprobe", "-v", "error", "-show_entries", "format=format_name", "-of", "json", str(file_path)
@@ -335,87 +330,72 @@ class MediaProcessingUnit:
         )
         return float(out.strip()) if out else 0.0
 
+    @staticmethod
+    async def _run_ffmpeg(*cmd: str, timeout: float = 600) -> None:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stderr = proc.stderr
+        assert stderr is not None
+        tail = bytearray()
+
+        async def drain_stderr() -> None:
+            while chunk := await stderr.read(4096):
+                tail.extend(chunk)
+                if len(tail) > 4096:
+                    del tail[:-4096]
+
+        drain_task = asyncio.create_task(drain_stderr())
+        try:
+            await asyncio.wait_for(asyncio.gather(proc.wait(), drain_task), timeout=timeout)
+        except TimeoutError:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+            drain_task.cancel()
+            await asyncio.gather(drain_task, return_exceptions=True)
+            raise TimeoutError(f"ffmpeg 超时 (>{timeout}s)") from None
+        except BaseException:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+            drain_task.cancel()
+            await asyncio.gather(drain_task, return_exceptions=True)
+            raise
+        if proc.returncode != 0:
+            detail = bytes(tail).decode("utf-8", errors="replace").strip()[-300:] if tail else ""
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"ffmpeg 失败 (code={proc.returncode}){suffix}")
+
     async def remux_to_mp4(self, file_path: Path) -> Path:
         out = self.output_dir / (file_path.stem + "_remux" + ".mp4")
-        cmd = ["ffmpeg", "-i", str(file_path), "-c", "copy", "-movflags", "+faststart", "-y", str(out)]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        await proc.wait()
-        return out
-
-    async def ensure_h264(self, file_path: Path) -> Path:
-        out = self.output_dir / (file_path.stem + "_h264" + file_path.suffix)
-        duration = await self.get_duration(file_path)
-        height = await self._get_video_height(file_path)
-
-        cmd = self._build_sw_transcode_cmd(file_path, out, duration, height)
-
-        self.logger(f"h264 转码: {file_path.name} -> {out.name}, duration={duration:.0f}s, encoder=SW:libx264")
-
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        await proc.wait()
-
-        if out.exists() and out.stat().st_size > 0:
-            self.logger(f"h264 转码成功: size={out.stat().st_size / 1024 / 1024:.1f}MB")
-            return out
-
-        self.logger(f"h264 转码失败，返回原文件: {file_path}")
-        return file_path
-
-    @staticmethod
-    async def _get_video_height(file_path: Path) -> int:
-        out = await run_cmd(
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=height",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(file_path),
-        )
-        return int(out.strip()) if out and out.strip().isdigit() else 0
-
-    def _build_sw_transcode_cmd(self, file_path: Path, out: Path, duration: float, height: int) -> list[str]:
-        if duration <= 30:
-            preset, crf = "slow", "18"
-        elif duration <= 60:
-            preset, crf = "medium", "20"
-        elif duration <= 600:
-            preset, crf = "fast", "23"
-        elif duration <= 1800:
-            preset, crf = "veryfast", "26"
-        else:
-            preset, crf = "ultrafast", "28"
-
-        scale = ["-vf", "scale=-2:720"] if duration > 1800 and height > 720 else []
-        self.logger(f"SW 转码策略: preset={preset}, crf={crf}, scale={'720p' if scale else 'original'}")
-
-        return [
+        cmd = [
             "ffmpeg",
+            "-nostats",
+            "-loglevel",
+            "error",
             "-i",
             str(file_path),
-            "-c:v",
-            "libx264",
-            "-preset",
-            preset,
-            "-crf",
-            crf,
-            *scale,
-            "-c:a",
-            "aac",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
             "-y",
             str(out),
         ]
+        try:
+            await self._run_ffmpeg(*cmd)
+        except BaseException:
+            out.unlink(missing_ok=True)
+            raise
+        if not out.exists() or out.stat().st_size == 0:
+            out.unlink(missing_ok=True)
+            raise RuntimeError(f"ffmpeg remux 未生成有效文件: {out.name}")
+        return out
 
     async def split_video(
         self,
@@ -432,43 +412,51 @@ class MediaProcessingUnit:
         split_dir = output_dir / f"{base}_split"
         split_dir.mkdir(parents=True, exist_ok=True)
         ext = file_path.suffix.lstrip(".")
-        total_duration = int(await self.get_duration(file_path))
+        total_duration = await self.get_duration(file_path)
+        if total_duration <= 0:
+            shutil.rmtree(split_dir, ignore_errors=True)
+            raise RuntimeError(f"无法获取视频时长: {file_path.name}")
         self.logger(
-            f"视频分割: duration={total_duration}s, "
+            f"视频分割: duration={total_duration:.1f}s, "
             f"size_limit={size_limit / 1000 / 1000:.0f} MB ({size_limit / 1024 / 1024:.1f} MiB)"
         )
 
         cur, part, output_paths = 0, 1, []
-        while cur < total_duration:
-            out_file = split_dir / f"{base}_part_{part:03d}.{ext}"
-            output_paths.append(out_file)
-            cmd = [
-                "ffmpeg",
-                "-ss",
-                str(cur),
-                "-i",
-                str(file_path),
-                "-fs",
-                str(size_limit),
-                *ffmpeg_args,
-                "-y",
-                str(out_file),
-            ]
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await proc.wait()
+        overlap = max(int(keep_sec), 0)
+        try:
+            while cur < total_duration:
+                out_file = split_dir / f"{base}_part_{part:03d}.{ext}"
+                cmd = [
+                    "ffmpeg",
+                    "-nostats",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    str(cur),
+                    "-i",
+                    str(file_path),
+                    "-fs",
+                    str(size_limit),
+                    *ffmpeg_args,
+                    "-y",
+                    str(out_file),
+                ]
+                await self._run_ffmpeg(*cmd)
+                if not out_file.exists() or out_file.stat().st_size == 0:
+                    raise RuntimeError(f"视频分割第 {part} 段生成失败")
 
-            new_dur = int(await self.get_duration(out_file))
-            self.logger(f"分割 part {part}: offset={cur}s, duration={new_dur}s, file={out_file}")
-            if new_dur <= 0:
-                break
-            cur += new_dur
-            if cur < total_duration:
-                cur = max(cur - int(keep_sec), 0)
-            part += 1
+                part_dur = await self.get_duration(out_file)
+                self.logger(f"分割 part {part}: offset={cur}s, duration={part_dur:.1f}s, file={out_file}")
+                if part_dur <= 0:
+                    raise RuntimeError(f"视频分割第 {part} 段时长无效")
+                output_paths.append(out_file)
+                if cur + part_dur >= total_duration:
+                    break
+                cur += max(int(part_dur) - overlap, 1)
+                part += 1
+        except BaseException:
+            shutil.rmtree(split_dir, ignore_errors=True)
+            raise
 
         self.logger(f"视频分割完成: {len(output_paths)} 段")
         return output_paths, split_dir
@@ -488,17 +476,3 @@ class MediaProcessingUnit:
             if mime.startswith("audio/"):
                 return "audio"
         return "unknown"
-
-
-async def main() -> None:
-    mpu = MediaProcessingUnit(
-        output_dir=Path(r"/home/mio/Projects/personal/parse_hub_bot/downloads/与辉同行25年6月13日-一")
-    )
-    result = await mpu.process(
-        r"/home/mio/Projects/personal/parse_hub_bot/downloads/与辉同行25年6月13日-一/与辉同行25年6月13日-一.mp4"
-    )
-    print(result.output_paths)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())

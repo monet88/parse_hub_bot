@@ -41,7 +41,14 @@ async def selected_lang(_: Client, cq: CallbackQuery) -> None:
     if not cq.message:
         return
 
-    _key, uid, selected = str(cq.data).split("|", 2)
+    parts = str(cq.data).split("|", 2)
+    if len(parts) != 3:
+        await cq.answer()
+        return
+    _key, uid, selected = parts
+    if not uid.isascii() or not uid.isdigit() or selected not in LANG_MAP:
+        await cq.answer()
+        return
     if cq.from_user.id != int(uid):
         async with get_session() as session:
             lang = await UserService(session).get_lang(cq.from_user.id)
@@ -52,3 +59,4 @@ async def selected_lang(_: Client, cq: CallbackQuery) -> None:
         user = await UserService(session).set_lang(cq.from_user.id, selected)
 
     await cq.message.edit(format_label(t_[user.language_code](f"已切换为: {LANG_MAP[selected]}")))
+    await cq.answer()

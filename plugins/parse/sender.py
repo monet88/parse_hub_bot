@@ -52,6 +52,7 @@ from plugins.parse.cache import (
     cache_media_from_message,
     cache_media_from_rich_message,
 )
+from plugins.parse.context import GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD
 from plugins.parse.rich import (
     RICH_MEDIA_LIMIT,
     cached_rich_media_blocks,
@@ -62,12 +63,11 @@ from plugins.parse.rich import (
 from repo.settings import SettingsConfig
 from services import CacheEntry, CacheMedia, CacheMediaType, CacheParseResult, PipelineResult, StatusReporter
 from services.media import ProcessedMedia, fetch_thumb, resolve_media_info
-from utils.helpers import pack_dir_to_tar_gz, to_list
+from utils.helpers import pack_dir_to_tar_gz, to_list, track_task
 from utils.redaction import redact_error
 
 logger = logger.bind(name="ParseSender")
 MAX_RETRIES = 5
-GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD = 5
 
 
 type ReplyMediaGroupItem = InputMediaPhoto | InputMediaVideo | InputMediaDocument
@@ -99,10 +99,11 @@ class MessageSender:
                     await message.delete()
                 except Exception as e:
                     logger.debug(
-                        f"定时删除消息失败: chat_id={message.chat and message.chat.id}, msg_id={message.id}, error={e}"
+                        f"定时删除消息失败: chat_id={message.chat and message.chat.id}, "
+                        f"msg_id={message.id}, error={redact_error(e)}"
                     )
 
-        asyncio.get_running_loop().create_task(fn())
+        track_task(fn())
 
     async def _send_and_schedule_delete[T](self, send_coro_fn: Callable[[], Awaitable[T]]) -> T:
         sent = await self._send(send_coro_fn)
@@ -404,7 +405,7 @@ async def send_raw(
     *,
     _t: PreLocaleSelector,
     custom_content: str = "",
-) -> None:
+) -> bool:
     """Raw 模式：将文件以原始文档形式上传。"""
     logger.debug("Raw 模式, 直接上传文件")
     await reporter.report(_t("上 传 中..."))
@@ -458,9 +459,10 @@ async def send_raw(
     except Exception as e:
         logger.error(f"Raw 模式上传失败: {redact_error(e)}")
         await reporter.report_error(_t("上传"), e)
-        return
+        return False
     else:
         await reporter.dismiss()
+        return True
     finally:
         result.cleanup()
 
@@ -472,7 +474,7 @@ async def send_zip(
     *,
     _t: PreLocaleSelector,
     custom_content: str = "",
-) -> None:
+) -> bool:
     logger.debug("Zip 模式, 开始打包")
     await reporter.report(_t("打 包 中..."))
     try:
@@ -483,7 +485,7 @@ async def send_zip(
     except Exception as e:
         logger.error(f"打包失败: {redact_error(e)}")
         await reporter.report_error(_t("打包"), Exception("..."))
-        return
+        return False
     finally:
         result.cleanup()
 
@@ -494,13 +496,14 @@ async def send_zip(
     except Exception as e:
         logger.error(f"上传失败: {redact_error(e)}")
         await reporter.report_error(_t("上传"), e)
-        return
+        return False
     else:
         await reporter.dismiss()
+        return True
     finally:
         if not bs.debug_skip_cleanup:
             logger.debug("清理压缩包")
-            os.remove(pack_path)
+            pack_path.unlink(missing_ok=True)
 
 
 async def send_media(
@@ -526,7 +529,9 @@ async def send_media(
             reply_markup=reply_markup,
         )
     else:
-        photos_videos, animations = build_input_media(media_refs, processed_list, video_cover=sender.config.video_cover)
+        photos_videos, animations = await asyncio.to_thread(
+            build_input_media, media_refs, processed_list, video_cover=sender.config.video_cover
+        )
         all_count = len(photos_videos) + len(animations)
         logger.debug(f"媒体分类完成: animations={len(animations)}, photos_videos={len(photos_videos)}")
 
@@ -554,6 +559,7 @@ async def send_cached(
     url: str,
     *,
     custom_content: str = "",
+    _t: PreLocaleSelector | None = None,
 ) -> None:
     """从 file_id 缓存直接发送，跳过解析/下载/转码。"""
     logger.debug(f"缓存发送: media={entry.media}")
@@ -595,7 +601,11 @@ async def send_cached(
                 custom_content=custom_content,
             )
             await send_rich_media(
-                sender, cached_rich_media_blocks(entry.media), caption_blocks, slideshow=sender.config.rich_slideshow
+                sender,
+                cached_rich_media_blocks(entry.media),
+                caption_blocks,
+                slideshow=sender.config.rich_slideshow,
+                _t=_t,
             )
             return
         except Exception as e:
@@ -615,6 +625,7 @@ async def send_rich_media(
     caption_blocks: list[InputRichBlock],
     *,
     slideshow: bool,
+    _t: PreLocaleSelector | None = None,
 ) -> list[CacheMedia] | None:
     """图文/多媒体以富文本消息发送: 所有媒体进幻灯片/拼图(超出上限自动分条, 文档块除外),
     文档独立块和 caption 块附在最后一条。返回缓存媒体, 与返回块数不符时返回 None。"""
@@ -623,7 +634,7 @@ async def send_rich_media(
     slideshow_blocks = [b for b in blocks if not isinstance(b, InputRichBlockDocument)]
 
     media_list: list[CacheMedia] = []
-    for message in rich_media_messages(blocks, caption_blocks, slideshow=slideshow, limit=RICH_MEDIA_LIMIT):
+    for message in rich_media_messages(blocks, caption_blocks, slideshow=slideshow, limit=RICH_MEDIA_LIMIT, _t=_t):
         await sender.upload_photo()
         sent = await sender.rich_message(message)
         if sent:
@@ -804,8 +815,9 @@ def _direct_url_expires_at(url: str | None) -> float | None:
         value = query.get("oe") or query.get("expires") or query.get("expire")
         if value:
             timestamp = int(value, 16) if "oe" in query and value == query.get("oe") else int(value)
-            if timestamp > now:
-                return min(float(timestamp), now + 7 * 24 * 3600)
+            if timestamp <= now:
+                return float(timestamp)
+            return min(float(timestamp), now + 7 * 24 * 3600)
     except (TypeError, ValueError):
         pass
     return now + 6 * 3600
@@ -826,7 +838,7 @@ def build_result_markup(raw_url: str, direct_url: str | None) -> Ikm | None:
     return Ikm([buttons]) if buttons else None
 
 
-def build_gif_button(media_refs: Sequence[AnyMediaRef]) -> Ikm:
+def build_gif_button(media_refs: Sequence[AnyMediaRef | None]) -> Ikm:
     buttons = []
     n = 5
     for i, v in enumerate(media_refs):

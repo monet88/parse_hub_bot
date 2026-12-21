@@ -2,11 +2,38 @@ import asyncio
 import functools
 import tarfile
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from log import logger
+from utils.redaction import redact_error
+
+_tracked_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _on_tracked_task_done(task: asyncio.Task[Any]) -> None:
+    _tracked_tasks.discard(task)
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        logger.error(f"后台定时任务异常: {redact_error(exc)}")
+
+
+def track_task(coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+    """Keep a strong reference to a fire-and-forget asyncio task until completion."""
+    task = asyncio.get_running_loop().create_task(coro)
+    _tracked_tasks.add(task)
+    task.add_done_callback(_on_tracked_task_done)
+    return task
+
+
+async def cancel_tracked_tasks() -> None:
+    """Cancel and drain tracked background tasks during shutdown."""
+    tasks = list(_tracked_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def run_cmd(*cmd: str, timeout: float = 30) -> str:
@@ -19,9 +46,17 @@ async def run_cmd(*cmd: str, timeout: float = 30) -> str:
     try:
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except TimeoutError:
-        proc.kill()
-        await proc.wait()
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
         return ""
+    except BaseException:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+        raise
     return stdout.decode().strip()
 
 

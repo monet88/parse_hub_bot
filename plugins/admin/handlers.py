@@ -1,7 +1,7 @@
 import asyncio
 import io
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 from easy_ai18n import PreLocaleSelector
@@ -43,6 +43,7 @@ from utils.redaction import redact_error
 PROXY_TEST_URL = "https://cp.cloudflare.com/generate_204"
 MAX_INPUT_FILE_SIZE = 1024 * 1024
 COOKIE_TEST_TIMEOUT = 60
+PENDING_TTL_SECONDS = 300.0
 
 admin_filter = filters.user(list[int | str](bs.admin_ids))
 
@@ -58,6 +59,7 @@ class PendingInput:
     proxy_kind: str | None = None
     cookie_index: int | None = None
     test_cookies: list[str] | None = None
+    expires_at: float = field(default_factory=lambda: time.monotonic() + PENDING_TTL_SECONDS)
 
 
 PENDING: dict[tuple[int, int], PendingInput] = {}
@@ -65,6 +67,17 @@ PENDING: dict[tuple[int, int], PendingInput] = {}
 
 SELECTIONS: dict[tuple[int, int], tuple[str, Selection]] = {}
 """(chat_id, 面板消息 id) -> (页面, 多选状态); 离开页面即清空"""
+
+
+def _prune_pending() -> None:
+    now = time.monotonic()
+    for key in [k for k, v in PENDING.items() if now > v.expires_at]:
+        PENDING.pop(key, None)
+
+
+def _clear_panel_pending(chat_id: int, message_id: int) -> None:
+    for key in [k for k, v in PENDING.items() if v.panel_chat_id == chat_id and v.panel_message_id == message_id]:
+        PENDING.pop(key, None)
 
 
 def _selection(chat_id: int, message_id: int, page: str, *, create: bool = False) -> Selection:
@@ -125,6 +138,7 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
             case "open":
                 page = args[0]
                 SELECTIONS.pop((chat_id, cq.message.id), None)
+                _clear_panel_pending(chat_id, cq.message.id)
                 if len(args) == 3:
                     refs = list_values(pl_cfg, page, args[1])
                     if picked := {c for c in refs if cookie_ref(c) == args[2]}:
@@ -205,10 +219,7 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 return
             case "done":
                 SELECTIONS.pop((chat_id, cq.message.id), None)
-                for pending_key in [
-                    k for k, v in PENDING.items() if v.panel_chat_id == chat_id and v.panel_message_id == cq.message.id
-                ]:
-                    PENDING.pop(pending_key, None)
+                _clear_panel_pending(chat_id, cq.message.id)
                 await _close_panel(cq.message)
                 await cq.answer()
                 return
@@ -338,6 +349,8 @@ async def _send_prompt(cli: Client, cq: CallbackQuery, _t: PreLocaleSelector, ac
 
 
 async def _prompt(cli: Client, _t: PreLocaleSelector, pending: PendingInput, error: str | None = None) -> None:
+    _prune_pending()
+    pending.expires_at = time.monotonic() + PENDING_TTL_SECONDS
     text = f"❌ {error}\n\n{pending.prompt}" if error else pending.prompt
     m = await cli.send_message(
         pending.panel_chat_id,
@@ -352,6 +365,7 @@ async def _prompt(cli: Client, _t: PreLocaleSelector, pending: PendingInput, err
 
 
 def _find_pending_key(msg: Message) -> tuple[int, int] | None:
+    _prune_pending()
     chat_id = _chat_id(msg)
     if msg.reply_to_message_id and (chat_id, msg.reply_to_message_id) in PENDING:
         return (chat_id, msg.reply_to_message_id)

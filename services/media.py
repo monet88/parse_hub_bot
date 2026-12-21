@@ -1,3 +1,4 @@
+import asyncio
 import io
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,9 +25,10 @@ class ProcessedMedia:
 def make_thumb(src: bytes | str | Path, out_path: str | Path) -> str | None:
     """压到 TG thumb 规格(≤320px JPEG), 失败返回 None"""
     try:
-        img = Image.open(io.BytesIO(src) if isinstance(src, bytes) else src).convert("RGB")
-        img.thumbnail((320, 320))
-        img.save(out_path, "JPEG", quality=85)
+        with Image.open(io.BytesIO(src) if isinstance(src, bytes) else src) as opened:
+            img = opened.convert("RGB")
+            img.thumbnail((320, 320))
+            img.save(out_path, "JPEG", quality=85)
         return str(out_path)
     except Exception as e:
         logger.debug(f"缩略图处理失败: {redact_error(e)}")
@@ -39,7 +41,7 @@ async def fetch_thumb(url: str, out_path: str | Path) -> str | None:
         async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
             resp = await client.get(url)
             resp.raise_for_status()
-        return make_thumb(resp.content, out_path)
+        return await asyncio.to_thread(make_thumb, resp.content, out_path)
     except Exception as e:
         logger.warning(f"缩略图获取失败, 跳过({url}): {redact_error(e)}")
         return None

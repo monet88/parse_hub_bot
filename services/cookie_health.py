@@ -67,6 +67,11 @@ class CookieHealth:
     def last_failed_url(self, platform_id: str) -> str | None:
         return self._last_failed_url.get(platform_id)
 
+    def record_failed_url(self, platform_id: str, url: str) -> None:
+        """Seed last_failed_url without penalizing a cookie (e.g. empty cookie pool)."""
+        if platform_id and url:
+            self._last_failed_url[platform_id] = url
+
     def record_success(self, cookie: str, *, platform_id: str | None = None) -> None:
         stat = self._stats.setdefault(self._key(cookie), CookieStat())
         stat.fail_streak = 0

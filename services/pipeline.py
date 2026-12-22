@@ -10,7 +10,7 @@ from typing import Any, Protocol
 from easy_ai18n import PreLocaleSelector
 from parsehub import DownloadResult
 from parsehub.errors import LoginRequiredError
-from parsehub.types import AniRef, AnyParseResult, Platform, PostType, ProgressUnit
+from parsehub.types import AniRef, AnyParseResult, PostType, ProgressUnit
 
 from core import bs, pl_cfg
 from log import logger
@@ -267,22 +267,22 @@ class ParsePipeline:
             finally:
                 await progress_cb.close()
 
-        is_facebook = parse_result.platform == Platform.FACEBOOK
+        secret = getattr(parse_result, "selected_cookie", None)
         selected_cookie: str | None = None
-        if is_facebook:
-            secret = getattr(parse_result, "selected_cookie", None)
-            if secret is not None:
-                selected_cookie = secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret)
+        if secret is not None:
+            selected_cookie = secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret)
 
         def record_download_failure(error: Exception) -> None:
-            if is_facebook and selected_cookie:
+            if selected_cookie:
                 cookie_health.record_failure(
-                    "facebook",
+                    p.id,
                     selected_cookie,
                     error,
                     self._raw_url or self._url,
                     update_last_failed_url=isinstance(error, LoginRequiredError),
                 )
+            elif isinstance(error, LoginRequiredError):
+                cookie_health.record_failed_url(p.id, self._raw_url or self._url)
 
         t_download = time.perf_counter()
         download_result = await self._step(
@@ -290,15 +290,15 @@ class ParsePipeline:
             lambda: fn(),
             timeout=60 * 30,  # 30分钟
             retries=2,
-            stop_on=(lambda e: isinstance(e, LoginRequiredError)) if is_facebook else None,
-            on_failure=record_download_failure if (is_facebook and selected_cookie) else None,
+            stop_on=lambda e: isinstance(e, LoginRequiredError),
+            on_failure=record_download_failure,
         )
         download_s = time.perf_counter() - t_download
         if download_result is None:
             return None
         self._output_dir = download_result.output_dir
-        if is_facebook and selected_cookie:
-            cookie_health.record_success(selected_cookie, platform_id="facebook")
+        if selected_cookie:
+            cookie_health.record_success(selected_cookie, platform_id=p.id)
         logger.debug(f"下载完成: output_dir={download_result.output_dir}")
 
         # ── 3. 媒体处理 ──

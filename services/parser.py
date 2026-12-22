@@ -4,7 +4,7 @@ from typing import Literal, Self
 
 import httpx
 from parsehub import ParseHub, Platform
-from parsehub.errors import ParseHubError
+from parsehub.errors import LoginRequiredError, ParseHubError
 from parsehub.types import (
     AnyParseResult,
     ContentUnavailableError,
@@ -220,6 +220,8 @@ class ParseService:
                 )
                 if cookie_value and _used_cookie(e):
                     cookie_health.record_failure(p.id, cookie_value, e, candidate_url)
+                elif not cookie_value and isinstance(e, LoginRequiredError):
+                    cookie_health.record_failed_url(p.id, candidate_url)
                 if isinstance(e, ContentUnavailableError):
                     raise
                 if attempt >= max_retries:
@@ -251,6 +253,8 @@ class ParseService:
                 )
                 if cookie_value and _used_cookie(e):
                     cookie_health.record_failure("facebook", cookie_value, e, url)
+                elif not cookie_value and isinstance(e, LoginRequiredError):
+                    cookie_health.record_failed_url("facebook", url)
                 if isinstance(e, ContentUnavailableError) or attempt >= max_retries:
                     raise
         raise
@@ -293,11 +297,19 @@ class ParseService:
         p, candidate_url = match
         if p is Platform.FACEBOOK:
             cookie = pl_cfg.roll_cookie("facebook")
-            return await resolve_facebook_url(
-                candidate_url,
-                cookie=cookie.get_secret_value() if cookie else None,
-                proxy=pl_cfg.roll_parser_proxy("facebook"),
-            )
+            cookie_value = cookie.get_secret_value() if cookie else None
+            try:
+                return await resolve_facebook_url(
+                    candidate_url,
+                    cookie=cookie_value,
+                    proxy=pl_cfg.roll_parser_proxy("facebook"),
+                )
+            except LoginRequiredError as e:
+                if cookie_value and _used_cookie(e):
+                    cookie_health.record_failure("facebook", cookie_value, e, candidate_url)
+                elif not cookie_value:
+                    cookie_health.record_failed_url("facebook", candidate_url)
+                raise
 
         max_retries = 3
         for attempt in range(1, max_retries + 1):

@@ -1,6 +1,7 @@
 import re
 import sys
 from collections.abc import Iterable
+from urllib.parse import unquote
 
 from parsehub.utils.helpers import SecretCookie
 
@@ -74,6 +75,9 @@ def _configured_cookie_strings() -> list[str]:
 
 def _cookie_tokens(cookie: str) -> set[str]:
     tokens = {cookie}
+    decoded_cookie = unquote(cookie)
+    if decoded_cookie and decoded_cookie != cookie:
+        tokens.add(decoded_cookie)
     try:
         normalized = SecretCookie.normalize_cookie(cookie) or {}
     except Exception:
@@ -86,6 +90,11 @@ def _cookie_tokens(cookie: str) -> set[str]:
             # from corrupting unrelated error text.
             if len(value) >= 4:
                 tokens.add(value)
+            decoded = unquote(value)
+            if decoded and decoded != value:
+                tokens.add(f"{name}={decoded}")
+                if len(decoded) >= 4:
+                    tokens.add(decoded)
     return tokens
 
 

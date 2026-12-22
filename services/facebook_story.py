@@ -538,7 +538,7 @@ def _extract_video_plan(story_node: dict[str, Any]) -> _VideoMediaPlan | None:
     if best_dash is not None:
         if best_prog is None:
             use_dash = True
-        elif best_dash.video.is_8bit_h264 and (best_dash.audio is None or best_dash.audio.is_aac):
+        elif best_dash.video.is_8bit_h264 and best_dash.audio is not None and best_dash.audio.is_aac:
             dash_area = best_dash.video.width * best_dash.video.height
             prog_area = best_prog.width * best_prog.height
             if not best_prog.is_hd:
@@ -603,6 +603,8 @@ async def _fetch_story_node(
     payloads = extract_script_json_payloads(ssr.html, required_keys=_STORY_CONTAINER_KEYS)
     story_node = _find_target_story_node(payloads, bucket=bucket, token=token)
     if story_node is None:
+        if ssr.cookie_sent and is_logged_out_facebook_html(ssr.html):
+            raise LoginRequiredError("Facebook 需要登录", cookie=SecretCookie(cookie))
         raise ContentUnavailableError("Facebook Story 不存在或已过期")
     return story_node
 
@@ -610,6 +612,11 @@ async def _fetch_story_node(
 _FB_ZERO_USER_ID_RE = re.compile(r'"(?:USER_ID|ACCOUNT_ID)"\s*:\s*"0"')
 _FB_LOGGED_OUT_RE = re.compile(r'"is_logged_in"\s*:\s*false\b', re.IGNORECASE)
 _FB_NONZERO_USER_ID_RE = re.compile(r'"(?:USER_ID|ACCOUNT_ID)"\s*:\s*"[1-9]\d*"')
+
+
+def is_logged_out_facebook_html(html: str) -> bool:
+    """Return True when Facebook SSR HTML carries explicit logged-out viewer markers."""
+    return bool(html) and bool(_FB_LOGGED_OUT_RE.search(html) or _FB_ZERO_USER_ID_RE.search(html))
 
 
 def _is_root_path_url(url: str) -> bool:

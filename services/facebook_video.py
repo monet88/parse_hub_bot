@@ -25,6 +25,7 @@ from pydantic import SecretStr
 from yt_dlp.utils import DownloadError as YtDlpDownloadError
 
 from log import logger
+from services.gallery_media import _rmtree_shielded
 from utils.parsehub_speed import (
     YdlCancelled as _YdlCancelled,
 )
@@ -53,9 +54,15 @@ _LIVE_STATUSES = {"is_live", "is_upcoming"}
 _PHOTO_EXTS = {"jpg", "jpeg", "png", "webp", "gif", "heic", "bmp", "avif"}
 _VIDEO_EXTS = {"mp4", "mkv", "webm", "mov", "m4v", "avi", "flv", "ts", "3gp"}
 
+_ACTIVE_DOWNLOAD_DIRS: set[Path] = set()
+
 _LOGIN_RE = re.compile(
-    r"(?i)(?:log[ -]?in|sign[ -]?in|authentication|not logged in|logged out|requires? (?:a )?cookies?|"
-    r"cookies? (?:are |is )?required|use --cookies|registered users|login_required|checkpoint)"
+    r"(?i)(?:log[ -]?in|sign[ -]?in|not logged in|logged out|requires? (?:a )?cookies?|"
+    r"cookies? (?:are |is )?required|registered users|login_required|checkpoint)"
+)
+_PROXY_AUTH_RE = re.compile(r"(?i)(?:proxy authentication required|\b407\b.*proxy|proxy.*\b407\b)")
+_YTDLP_COOKIE_HINT_RE = re.compile(
+    r"(?is)use --cookies(?:-from-browser)?\b[^\n]*(?:\n|$)"
 )
 _UNSUPPORTED_RE = re.compile(
     r"(?i)(?:no video|no video formats|no downloadable video|not a video|is a photo|photo post|"
@@ -99,7 +106,12 @@ def _failure_error(
 ) -> Exception:
     raw = f"{stderr or ''}\n{stdout or ''}"
     detail = _sanitized_detail(stderr or stdout, cookie)
-    if _is_login_failure(raw):
+    if _PROXY_AUTH_RE.search(raw):
+        return fallback(detail)
+    cleaned_for_login = _YTDLP_COOKIE_HINT_RE.sub("", raw)
+    if _is_unsupported_failure(raw) and "no video formats" in raw.lower():
+        return cast(Exception, UnsupportedError(detail or "链接不支持"))
+    if _is_login_failure(cleaned_for_login):
         return cast(
             Exception,
             LoginRequiredError(detail or "Facebook 需要登录", cookie=SecretCookie(cookie) if cookie else None),
@@ -379,11 +391,13 @@ async def _download_facebook_video(
         def _cleanup_after_thread(task: asyncio.Task[None]) -> None:
             if not task.cancelled():
                 task.exception()
+            _ACTIVE_DOWNLOAD_DIRS.discard(output_dir)
             shutil.rmtree(output_dir, ignore_errors=True)
 
         if thread_task.done():
             _cleanup_after_thread(thread_task)
         else:
+            _ACTIVE_DOWNLOAD_DIRS.add(output_dir)
             thread_task.add_done_callback(_cleanup_after_thread)
         raise
 
@@ -585,7 +599,8 @@ class FacebookVideoParseResult(VideoParseResult):
             video = VideoFile(path=path, width=width, height=height, duration=duration)
             return DownloadResult(video, output_dir)
         except BaseException:
-            shutil.rmtree(output_dir, ignore_errors=True)
+            if output_dir not in _ACTIVE_DOWNLOAD_DIRS:
+                await _rmtree_shielded(output_dir)
             raise
 
 

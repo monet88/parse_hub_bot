@@ -32,6 +32,7 @@ from services.facebook_story import (
     _extract_image_candidate_from_obj,
     _photo_extension,
     _PhotoCandidate,
+    is_logged_out_facebook_html,
 )
 from services.facebook_url import (
     _CANONICAL_HOSTS,
@@ -284,6 +285,8 @@ async def _fetch_post_photos(
     payloads = extract_script_json_payloads(ssr.html, required_keys=_POST_CONTAINER_KEYS)
     story_node = _find_target_post_node(payloads, canonical_url=canonical_url)
     if story_node is None:
+        if cookie and ssr.cookie_sent and is_logged_out_facebook_html(ssr.html):
+            raise LoginRequiredError("Facebook 需要登录", cookie=SecretCookie(cookie))
         raise ContentUnavailableError("Facebook 帖子不存在或不可访问")
     return _extract_post_caption(story_node), _extract_post_photos(story_node)
 

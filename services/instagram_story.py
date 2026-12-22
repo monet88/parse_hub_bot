@@ -987,7 +987,15 @@ class InstagramStoryMultimediaParseResult(MultimediaParseResult):
                     if callback is not None:
                         await callback(completed, total, ProgressUnit.COUNT, *callback_args, **cb_kwargs)
 
-            await asyncio.gather(*(worker(idx, pk) for idx, pk in enumerate(target_pks)))
+            worker_tasks = [asyncio.create_task(worker(idx, pk)) for idx, pk in enumerate(target_pks)]
+            try:
+                await asyncio.gather(*worker_tasks)
+            except BaseException:
+                for t in worker_tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*worker_tasks, return_exceptions=True)
+                raise
 
             downloaded = [item for item in results if item is not None]
             if not downloaded:

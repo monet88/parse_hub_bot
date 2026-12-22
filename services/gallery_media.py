@@ -539,8 +539,10 @@ class GalleryMediaNormalizer:
     ) -> None:
         for t in tasks:
             t.cancel()
-        term_task = asyncio.create_task(_terminate_process_tree(proc))
-        term_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        term_task = _track_cleanup_task(
+            asyncio.create_task(_terminate_process_tree(proc)),
+            label=f"terminate({getattr(proc, 'pid', '?')})",
+        )
         try:
             await asyncio.shield(term_task)
         except asyncio.CancelledError:
@@ -567,7 +569,9 @@ class GalleryMediaNormalizer:
         except OSError as exc:
             logger.warning(f"Failed to execute {tool_name}: {redact_secrets(exc)}")
             raise GalleryMediaError(f"Failed to execute {tool_name}") from exc
-        stdout_task = asyncio.create_task(_drain_stream(proc.stdout)) if capture_stdout else None
+        stdout_task = (
+            asyncio.create_task(_drain_stream(proc.stdout, max_bytes=1024 * 1024)) if capture_stdout else None
+        )
         stderr_task = asyncio.create_task(_drain_stream(proc.stderr, max_bytes=4096))
         tasks = [t for t in (stdout_task, stderr_task) if t is not None]
 

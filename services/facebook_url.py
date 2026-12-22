@@ -450,8 +450,9 @@ async def _read_capped_html(response: httpx.Response, max_bytes: int) -> str:
 
 
 def _receives_facebook_cookie(url: str) -> bool:
-    host = (urlsplit(url).hostname or "").lower().rstrip(".")
-    return host == "facebook.com" or host.endswith(".facebook.com")
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower().rstrip(".")
+    return parts.scheme.lower() == "https" and (host == "facebook.com" or host.endswith(".facebook.com"))
 
 
 async def resolve_facebook_url(

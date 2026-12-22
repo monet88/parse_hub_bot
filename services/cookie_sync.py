@@ -202,7 +202,7 @@ class CookieSyncService:
             selected = self._validation_urls(platform)
             if selected is None:
                 outcome: int | None = None
-                if platform in ("instagram", "facebook") and not self._has_invalid_configured_url(platform):
+                if platform in ("instagram", "facebook", "threads") and not self._has_invalid_configured_url(platform):
                     outcome = await self._validate_session(platform, normalized)
                 if outcome is None:
                     return _error_result(

@@ -35,6 +35,7 @@ from .instagram_story import (
 )
 from .instagram_story import probe_instagram_session as _probe_instagram_session
 from .instagram_url import canonicalize_instagram_story_url, is_instagram_story_url
+from .threads_session import probe_threads_session as _probe_threads_session
 
 logger = logger.bind(name="ParseService")
 
@@ -384,6 +385,13 @@ class ParseService:
         is_authed = await _probe_instagram_session(cookie, proxy=proxy)
         if not is_authed:
             raise LoginRequiredError("Instagram 需要登录", cookie=SecretCookie(cookie))
+
+    async def probe_threads_session(self, cookie: str) -> None:
+        """Metadata-only authenticated viewer check for zero-config Threads Cookie Sync."""
+        proxy = pl_cfg.roll_parser_proxy("threads")
+        is_authed = await _probe_threads_session(cookie, proxy=proxy)
+        if not is_authed:
+            raise LoginRequiredError("Threads 需要登录", cookie=SecretCookie(cookie))
 
     async def get_raw_url(self, url: str, clean_all: bool = True) -> str:
         match = self._first_supported_candidate(url)

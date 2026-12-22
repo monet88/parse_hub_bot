@@ -335,6 +335,42 @@ def test_invalid_threads_validation_urls_return_503_without_side_effects(
     asyncio.run(scenario())
 
 
+def test_threads_zero_config_probe_replaces_and_rejects(tmp_path: Path) -> None:
+    from parsehub.errors import LoginRequiredError
+
+    class ProbingParseService(ThreadsParseStub):
+        def __init__(self, *, authed: bool) -> None:
+            super().__init__(None)
+            self.authed = authed
+            self.probed: list[str] = []
+
+        async def probe_threads_session(self, cookie: str) -> None:
+            self.probed.append(cookie)
+            if not self.authed:
+                raise LoginRequiredError("Threads 需要登录")
+
+    async def scenario() -> None:
+        service, _parse_ok, cfg_ok, _health, _cfg = build_service(tmp_path, urls={})
+        prober_ok = ProbingParseService(authed=True)
+        service._get_parse_service = lambda: prober_ok  # type: ignore[method-assign]
+        async with running_endpoint(service) as endpoint:
+            status, _, payload = await post_cookie(endpoint.port, "threads", THREADS_CANDIDATE_RAW)
+        assert status == 200 and payload["ok"] is True and payload["changed"] is True
+        assert prober_ok.probed == [THREADS_CANDIDATE]
+        assert cfg_ok.edits == 1
+
+        service_bad, _parse_bad, cfg_bad, _health2, _cfg2 = build_service(tmp_path, urls={})
+        prober_bad = ProbingParseService(authed=False)
+        service_bad._get_parse_service = lambda: prober_bad  # type: ignore[method-assign]
+        async with running_endpoint(service_bad) as endpoint:
+            status, _, payload = await post_cookie(endpoint.port, "threads", THREADS_CANDIDATE_RAW)
+        assert status == 422 and payload["error"] == "validation_rejected"
+        assert prober_bad.probed == [THREADS_CANDIDATE]
+        assert cfg_bad.edits == 0
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "invalid_url",
     [

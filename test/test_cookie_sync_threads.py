@@ -247,7 +247,7 @@ def test_endpoint_rejects_threads_missing_or_invalid_session_cookie(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("platform", ["instagram", "tiktok", "douyin", "threads_extra", "Threads"])
+@pytest.mark.parametrize("platform", ["Instagram", "tiktok", "douyin", "threads_extra", "Threads"])
 def test_endpoint_rejects_unsupported_platforms(tmp_path: Path, platform: str) -> None:
     async def scenario() -> None:
         service, parse, cfg_service, health, config = build_service(tmp_path)

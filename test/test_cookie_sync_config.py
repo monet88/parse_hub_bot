@@ -57,6 +57,7 @@ def test_test_urls_default_blank_and_json_object(monkeypatch: pytest.MonkeyPatch
     urls = {
         "facebook": "https://www.facebook.com/watch/?v=1",
         "threads": "https://www.threads.com/@author/post/abc",
+        "instagram": "https://www.instagram.com/stories/alice/1234567890/",
     }
     monkeypatch.setenv("COOKIE_SYNC_TEST_URLS", __import__("json").dumps(urls))
     assert _make_settings(monkeypatch, tmp_path).cookie_sync_test_urls == urls
@@ -72,7 +73,13 @@ def test_test_urls_default_blank_and_json_object(monkeypatch: pytest.MonkeyPatch
         '{"facebook": 123}',
         '{"facebook": ["https://www.facebook.com/watch/?v=1"]}',
         '{"facebook": null}',
+        '{"tiktok": "https://www.tiktok.com/@user/video/1"}',
         '{"instagram": "https://www.instagram.com/p/abc/"}',
+        '{"instagram": "https://www.instagram.com/reel/abc/"}',
+        '{"instagram": "https://www.instagram.com/alice/"}',
+        '{"instagram": "https://www.instagram.com/accounts/edit/"}',
+        '{"instagram": "https://example.com/stories/alice/123"}',
+        '{"instagram": ""}',
     ],
 )
 def test_test_urls_rejects_non_object_or_non_string_urls(
@@ -110,3 +117,20 @@ def test_legacy_dotenv_values_are_ignored_and_only_test_urls_load(
     assert not hasattr(settings, "cookie_sync_token")
     assert not hasattr(settings, "cookie_sync_port")
     assert not hasattr(settings, "cookie_sync_host")
+
+
+@pytest.mark.parametrize(
+    "ig_url",
+    [
+        "https://www.instagram.com/stories/alice/1234567890/",
+        "https://www.instagram.com/stories/alice/",
+        "https://www.instagram.com/stories/highlights/17912345678901234/",
+        "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTEyMzQ1Njc4OTAxMjM0?story_media_id=12345_67890",
+    ],
+)
+def test_test_urls_accepts_instagram_story_and_highlight_urls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ig_url: str
+) -> None:
+    monkeypatch.setenv("COOKIE_SYNC_TEST_URLS", __import__("json").dumps({"instagram": ig_url}))
+    settings = _make_settings(monkeypatch, tmp_path)
+    assert settings.cookie_sync_test_urls == {"instagram": ig_url}

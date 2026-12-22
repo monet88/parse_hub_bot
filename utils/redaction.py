@@ -1,9 +1,15 @@
 import re
 import sys
-from collections.abc import Iterable
-from urllib.parse import unquote
+import threading
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from urllib.parse import quote, unquote
 
 from parsehub.utils.helpers import SecretCookie
+
+_EPHEMERAL_SECRETS_LOCK = threading.Lock()
+_EPHEMERAL_SECRETS: Counter[str] = Counter()
 
 _COOKIE_LINE_RE = re.compile(r"^[^\n]*使用的 Cookie:[^\n]*(?:\n|$)", re.MULTILINE)
 _PROXY_CREDENTIALS_RE = re.compile(r"""(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/?"'#]+@""")
@@ -73,6 +79,38 @@ def _configured_cookie_strings() -> list[str]:
     return cookies
 
 
+def _ephemeral_secret_strings() -> list[str]:
+    with _EPHEMERAL_SECRETS_LOCK:
+        return list(_EPHEMERAL_SECRETS.keys())
+
+
+@contextmanager
+def ephemeral_redaction_secrets(secrets: Iterable[str] | str) -> Iterator[None]:
+    """Temporarily register unpersisted secrets (such as candidate cookies) for redaction.
+
+    Reference-counted under a lock so overlapping async validations and background
+    logging sinks scrub active candidate secrets until every holder exits.
+    """
+    raw_items = (secrets,) if isinstance(secrets, str) else tuple(secrets)
+    registered = [str(item) for item in raw_items if item]
+    if not registered:
+        yield
+        return
+    with _EPHEMERAL_SECRETS_LOCK:
+        for item in registered:
+            _EPHEMERAL_SECRETS[item] += 1
+    try:
+        yield
+    finally:
+        with _EPHEMERAL_SECRETS_LOCK:
+            for item in registered:
+                remaining = _EPHEMERAL_SECRETS.get(item, 0) - 1
+                if remaining > 0:
+                    _EPHEMERAL_SECRETS[item] = remaining
+                else:
+                    _EPHEMERAL_SECRETS.pop(item, None)
+
+
 def _cookie_tokens(cookie: str) -> set[str]:
     tokens = {cookie}
     decoded_cookie = unquote(cookie)
@@ -95,6 +133,11 @@ def _cookie_tokens(cookie: str) -> set[str]:
                 tokens.add(f"{name}={decoded}")
                 if len(decoded) >= 4:
                     tokens.add(decoded)
+            encoded = quote(value, safe="")
+            if encoded and encoded != value:
+                tokens.add(f"{name}={encoded}")
+                if len(encoded) >= 4:
+                    tokens.add(encoded)
     return tokens
 
 
@@ -106,7 +149,7 @@ def redact_secrets(text: object, extra_secrets: Iterable[str] = ()) -> str:
     if isinstance(extra_secrets, str):
         extra_secrets = (extra_secrets,)
     tokens: set[str] = {secret for secret in (*_configured_shortcut_tokens(), *_configured_bot_secrets()) if secret}
-    for cookie in (*_configured_cookie_strings(), *extra_secrets):
+    for cookie in (*_configured_cookie_strings(), *_ephemeral_secret_strings(), *extra_secrets):
         if cookie:
             tokens |= {token for token in _cookie_tokens(str(cookie)) if token}
     for token in sorted(tokens, key=len, reverse=True):

@@ -72,13 +72,18 @@ class CookieHealth:
         if platform_id and url:
             self._last_failed_url[platform_id] = url
 
+    def clear_failed_url(self, platform_id: str) -> None:
+        """Clear a stored last_failed_url for platform_id."""
+        if platform_id:
+            self._last_failed_url.pop(platform_id, None)
+
     def record_success(self, cookie: str, *, platform_id: str | None = None) -> None:
         stat = self._stats.setdefault(self._key(cookie), CookieStat())
         stat.fail_streak = 0
         stat.alerted = False
         stat.last_success_at = time.time()
         if platform_id is not None:
-            self._last_failed_url.pop(platform_id, None)
+            self.clear_failed_url(platform_id)
 
     def record_failure(
         self,

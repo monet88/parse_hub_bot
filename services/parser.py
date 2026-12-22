@@ -10,6 +10,7 @@ from parsehub.types import (
     ContentUnavailableError,
     FallbackAttempt,
 )
+from parsehub.utils.helpers import SecretCookie
 
 from core import pl_cfg
 from log import logger
@@ -26,7 +27,11 @@ from .facebook_url import (
     resolve_facebook_url,
 )
 from .facebook_video import parse_facebook_video
-from .instagram_story import parse_instagram_story, validate_instagram_story_cookie
+from .instagram_story import (
+    parse_instagram_story,
+    validate_instagram_story_cookie,
+)
+from .instagram_story import probe_instagram_session as _probe_instagram_session
 from .instagram_url import canonicalize_instagram_story_url, is_instagram_story_url
 
 logger = logger.bind(name="ParseService")
@@ -355,6 +360,13 @@ class ParseService:
             raise failed.error
         if record_health:
             cookie_health.record_success(cookie, platform_id=p.id)
+
+    async def probe_instagram_session(self, cookie: str) -> None:
+        """Metadata-only authenticated viewer check for zero-config Instagram Cookie Sync."""
+        proxy = pl_cfg.roll_parser_proxy("instagram")
+        is_authed = await _probe_instagram_session(cookie, proxy=proxy)
+        if not is_authed:
+            raise LoginRequiredError("Instagram 需要登录", cookie=SecretCookie(cookie))
 
     async def get_raw_url(self, url: str, clean_all: bool = True) -> str:
         match = self._first_supported_candidate(url)

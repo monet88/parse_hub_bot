@@ -231,7 +231,11 @@ async def probe_instagram_session(
         transport=transport,
         allow_404=allow_404,
     )
-    if _is_challenge_or_checkpoint_url(ssr.url) or _is_accounts_login_url(ssr.url):
+    if (
+        _is_challenge_or_checkpoint_url(ssr.url)
+        or _is_accounts_login_url(ssr.url)
+        or (treat_root_as_login and _is_root_path_url(ssr.url))
+    ):
         raise LoginRequiredError(
             "Instagram 需要登录",
             cookie=SecretCookie(cookie_text) if ssr.cookie_sent else None,
@@ -584,6 +588,8 @@ async def validate_instagram_story_cookie(
         raise LoginRequiredError("Instagram Story 需要登录", cookie=None)
     try:
         _reel, ssr = await _fetch_story_reel(target, cookie=cookie_text, proxy=proxy, transport=transport)
+    except LoginRequiredError:
+        raise
     except ContentUnavailableError:
         return
     if not has_authenticated_instagram_viewer(ssr.html):

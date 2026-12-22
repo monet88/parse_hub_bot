@@ -8,6 +8,8 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy import make_url
 
+from utils.instagram_url import is_instagram_story_url
+
 load_dotenv()
 
 _TOKEN_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -146,9 +148,11 @@ class BotSettings(BaseSettings):
             if not isinstance(key, str) or not isinstance(value, str):
                 raise ValueError("COOKIE_SYNC_TEST_URLS must map platform IDs to URL strings")
             urls[key] = value
-        unknown = sorted(set(urls) - {"facebook", "threads"})
+        unknown = sorted(set(urls) - {"facebook", "threads", "instagram"})
         if unknown:
             raise ValueError(f"COOKIE_SYNC_TEST_URLS contains unsupported platforms: {', '.join(unknown)}")
+        if "instagram" in urls and not is_instagram_story_url(urls["instagram"]):
+            raise ValueError("COOKIE_SYNC_TEST_URLS['instagram'] must be a valid Instagram Story or Highlight URL")
         return urls
 
     @field_validator("shortcut_api_tokens", mode="before")

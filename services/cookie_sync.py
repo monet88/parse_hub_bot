@@ -10,14 +10,17 @@ from core.platform_config import MaskedSecretStr, Platform, PlatformsConfig
 from log import logger
 from services.cookie_health import CookieHealth, cookie_health
 from services.facebook_url import canonicalize_facebook_url, is_short_share_url
+from services.instagram_url import is_instagram_story_url
 from services.parser import ParseService, classify_validation_error
 from services.platform_config import platform_config_service
+from utils.redaction import ephemeral_redaction_secrets
 
 logger = logger.bind(name="CookieSync")
 
 REQUIRED_SESSION_COOKIES: dict[str, tuple[str, ...]] = {
     "facebook": ("c_user", "xs"),
     "threads": ("sessionid",),
+    "instagram": ("sessionid",),
 }
 PLATFORM_URL_PREFIXES: dict[str, tuple[str, ...]] = {
     "threads": ("https://www.threads.com/", "https://threads.com/"),
@@ -174,17 +177,19 @@ class CookieSyncService:
     async def sync(self, platform: str, cookies: str) -> CookieSyncResult:
         if platform not in REQUIRED_SESSION_COOKIES:
             return _error_result(400, "unsupported_platform", "Unsupported platform.")
-        try:
-            normalized = normalize_candidate_cookie(platform, cookies)
-        except CookieSyncError as e:
-            return CookieSyncResult(status=e.status, ok=False, error=e.code, message=e.message)
-        except CookieParseError as e:
-            return _error_result(400, "invalid_cookie", str(e))
-        try:
-            return await self._sync_normalized(platform, normalized)
-        except Exception as exc:
-            logger.warning(f"cookie sync failed platform={platform} error_type={type(exc).__name__}")
-            return _error_result(503, "validation_unavailable", "Cookie sync is temporarily unavailable.")
+        with ephemeral_redaction_secrets(cookies):
+            try:
+                normalized = normalize_candidate_cookie(platform, cookies)
+            except CookieSyncError as e:
+                return CookieSyncResult(status=e.status, ok=False, error=e.code, message=e.message)
+            except CookieParseError as e:
+                return _error_result(400, "invalid_cookie", str(e))
+            with ephemeral_redaction_secrets(normalized):
+                try:
+                    return await self._sync_normalized(platform, normalized)
+                except Exception as exc:
+                    logger.warning(f"cookie sync failed platform={platform} error_type={type(exc).__name__}")
+                    return _error_result(503, "validation_unavailable", "Cookie sync is temporarily unavailable.")
 
     async def _sync_normalized(self, platform: str, normalized: str) -> CookieSyncResult:
         lock = self._locks.setdefault(platform, asyncio.Lock())
@@ -196,15 +201,20 @@ class CookieSyncService:
             stored_before = self._stored_cookie_values(config.platforms.get(platform))
             selected = self._validation_urls(platform)
             if selected is None:
-                return _error_result(
-                    503,
-                    "validation_not_configured",
-                    "No valid validation URL is configured for this platform.",
-                )
-            primary, fallback = selected
-            outcome = await self._validate(primary, platform, normalized)
-            if outcome == 422 and fallback is not None:
-                outcome = await self._validate(fallback, platform, normalized)
+                outcome: int | None = None
+                if platform == "instagram" and not self._has_invalid_configured_url("instagram"):
+                    outcome = await self._validate_instagram_session(normalized)
+                if outcome is None:
+                    return _error_result(
+                        503,
+                        "validation_not_configured",
+                        "No valid validation URL is configured for this platform.",
+                    )
+            else:
+                primary, fallback = selected
+                outcome = await self._validate(primary, platform, normalized)
+                if outcome == 422 and fallback is not None:
+                    outcome = await self._validate(fallback, platform, normalized)
             if outcome == 422:
                 return _error_result(422, "validation_rejected", "Candidate cookie was rejected during validation.")
             if outcome != 200:
@@ -249,6 +259,32 @@ class CookieSyncService:
             logger.info(f"cookie sync validation failed platform={platform} status={status}")
             return status
 
+    async def _validate_instagram_session(self, normalized: str) -> int | None:
+        parse_service = self._get_parse_service()
+        probe = getattr(parse_service, "probe_instagram_session", None)
+        if probe is None:
+            return None
+        try:
+            result = await asyncio.wait_for(probe(normalized), timeout=VALIDATION_TIMEOUT)
+            return 422 if result is False else 200
+        except Exception as exc:
+            try:
+                status = classify_validation_error(exc)
+            except Exception:
+                status = 503
+            logger.info(f"cookie sync validation failed platform=instagram status={status}")
+            return status
+
+    def _has_invalid_configured_url(self, platform: str) -> bool:
+        settings = self._get_settings()
+        urls_map = getattr(settings, "cookie_sync_test_urls", None)
+        if not isinstance(urls_map, dict) or platform not in urls_map:
+            return False
+        configured_raw = urls_map.get(platform)
+        if configured_raw is None or (isinstance(configured_raw, str) and not configured_raw.strip()):
+            return False
+        return not self._is_platform_url(self._get_parse_service(), configured_raw, platform)
+
     @staticmethod
     def _is_platform_url(parse_service: Any, url: Any, platform: str) -> bool:
         if not isinstance(url, str) or not url:
@@ -270,6 +306,8 @@ class CookieSyncService:
             except Exception:
                 return False
             return True
+        if platform == "instagram":
+            return is_instagram_story_url(url)
         return True
 
     def _validation_urls(self, platform: str) -> tuple[str, str | None] | None:

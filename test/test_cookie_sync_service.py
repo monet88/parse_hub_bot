@@ -160,8 +160,12 @@ def build_service(
     return service, parse, cfg_service, health, config
 
 
-def test_required_session_cookie_table_accepts_facebook_and_threads() -> None:
-    assert REQUIRED_SESSION_COOKIES == {"facebook": ("c_user", "xs"), "threads": ("sessionid",)}
+def test_required_session_cookie_table_accepts_facebook_threads_and_instagram() -> None:
+    assert REQUIRED_SESSION_COOKIES == {
+        "facebook": ("c_user", "xs"),
+        "threads": ("sessionid",),
+        "instagram": ("sessionid",),
+    }
 
 
 @pytest.mark.parametrize(
@@ -232,7 +236,7 @@ def test_missing_required_session_cookies_rejected(
 @pytest.mark.parametrize(
     "payload",
     [
-        {"platform": "instagram", "cookies": "sessionid=abc"},
+        {"platform": "youtube", "cookies": "sessionid=abc"},
         {"platform": "tiktok", "cookies": "sessionid=abc"},
         {"platform": "Facebook", "cookies": CANDIDATE_RAW},
         {"platform": 1, "cookies": CANDIDATE_RAW},

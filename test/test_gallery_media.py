@@ -290,7 +290,10 @@ def test_video_vp9_opus_odd_dimensions_transcodes_to_even_h264_aac(tmp_path: Pat
     info = _ffprobe_json(item.path)
     vstream = next(s for s in info["streams"] if s["codec_type"] == "video")
     astream = next(s for s in info["streams"] if s["codec_type"] == "audio")
-    assert vstream["codec_name"] == "h264"
+    assert (
+        vstream["codec_name"] == "h264"
+        or (vstream["codec_name"] == "hevc" and vstream.get("codec_tag_string") == "hvc1")
+    )
     assert vstream["pix_fmt"] == "yuv420p"
     assert vstream["width"] % 2 == 0
     assert vstream["height"] % 2 == 0
@@ -410,7 +413,10 @@ def test_video_non_420_hevc_falls_back_to_h264_yuv420p(tmp_path: Path) -> None:
 
     out_info = _ffprobe_json(item.path)
     out_v = next(s for s in out_info["streams"] if s["codec_type"] == "video")
-    assert out_v["codec_name"] == "h264"
+    assert (
+        out_v["codec_name"] == "h264"
+        or (out_v["codec_name"] == "hevc" and out_v.get("codec_tag_string") == "hvc1")
+    )
     assert out_v["pix_fmt"] == "yuv420p"
 
 
@@ -575,7 +581,7 @@ def test_hevc_copy_fallback_empty_audio_codec_and_decompression_bomb(
     assert len(calls) == 2
     assert "-c" in calls[0] and "copy" in calls[0]
     assert "-map" in calls[0] and calls[0].count("-map") == 1  # empty audio codec skipped
-    assert "libx264" in calls[1]
+    assert "hevc_nvenc" in calls[1] and "hvc1" in calls[1]
 
     # Missing ffmpeg executable wraps OSError cleanly in GalleryMediaError
     async def missing_exec(*args: Any, **kwargs: Any) -> Any:
@@ -684,3 +690,82 @@ def test_terminate_process_tree_skips_already_exited_process(monkeypatch: pytest
 
     asyncio.run(gm._terminate_process_tree(ExitedProc()))  # type: ignore[arg-type]
     assert called == []
+
+
+def test_video_av1_tries_hevc_nvenc_then_falls_back_to_cpu_libx264(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    normalizer = GalleryMediaNormalizer(tmp_path / "out")
+    src = tmp_path / "reel_av1.mp4"
+    src.write_bytes(b"stub")
+
+    async def probe_av1(_path: Path) -> dict[str, Any]:
+        return {
+            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "av1",
+                    "codec_tag_string": "av01",
+                    "pix_fmt": "yuv420p",
+                },
+                {"index": 1, "codec_type": "audio", "codec_name": "aac"},
+            ],
+        }
+
+    calls: list[tuple[str, ...]] = []
+
+    async def nvenc_fail_then_cpu_ok(*cmd: str, timeout: float, capture_stdout: bool = False) -> bytes:
+        calls.append(cmd)
+        out_path = Path(cmd[-1])
+        if "hevc_nvenc" in cmd:
+            out_path.write_bytes(b"partial")
+            raise GalleryMediaError("ffmpeg failed (code=1)")
+        out_path.write_bytes(b"CPU_MP4")
+        return b""
+
+    monkeypatch.setattr(normalizer, "_probe_media", probe_av1)
+    monkeypatch.setattr(normalizer, "_run_subprocess", nvenc_fail_then_cpu_ok)
+    item = asyncio.run(normalizer.normalize_video(src, index=14))
+    assert item.kind == "video"
+    assert item.path.read_bytes() == b"CPU_MP4"
+    assert len(calls) == 2
+    assert "hevc_nvenc" in calls[0] and "p4" in calls[0] and "26" in calls[0] and "hvc1" in calls[0]
+    assert "-c:a" in calls[0] and "copy" in calls[0]
+    assert "libx264" in calls[1] and "veryfast" in calls[1] and "20" in calls[1]
+    assert "-c:a" in calls[1] and "aac" in calls[1]
+
+    # Timeout and missing-binary errors on NVENC must not trigger CPU fallback.
+    for err_msg in ("ffmpeg timed out after 180.0s", "Failed to execute ffmpeg"):
+        calls.clear()
+
+        async def nvenc_non_fallback(
+            *cmd: str, timeout: float, capture_stdout: bool = False, _msg: str = err_msg
+        ) -> bytes:
+            calls.append(cmd)
+            Path(cmd[-1]).write_bytes(b"partial")
+            raise GalleryMediaError(_msg)
+
+        monkeypatch.setattr(normalizer, "_run_subprocess", nvenc_non_fallback)
+        with pytest.raises(GalleryMediaError, match=err_msg):
+            asyncio.run(normalizer.normalize_video(src, index=15))
+        assert len(calls) == 1
+        assert not list((tmp_path / "out").glob(".tmp_*"))
+
+    # Empty MP4 output from NVENC exit-0 must still fall back to CPU libx264.
+    calls.clear()
+
+    async def nvenc_empty_then_cpu_ok(*cmd: str, timeout: float, capture_stdout: bool = False) -> bytes:
+        calls.append(cmd)
+        out_path = Path(cmd[-1])
+        if "hevc_nvenc" in cmd:
+            out_path.write_bytes(b"")
+            return b""
+        out_path.write_bytes(b"CPU_AFTER_EMPTY")
+        return b""
+
+    monkeypatch.setattr(normalizer, "_run_subprocess", nvenc_empty_then_cpu_ok)
+    item2 = asyncio.run(normalizer.normalize_video(src, index=16))
+    assert item2.path.read_bytes() == b"CPU_AFTER_EMPTY"
+    assert len(calls) == 2

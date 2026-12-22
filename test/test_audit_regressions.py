@@ -925,3 +925,143 @@ def test_platforms_config_save_posix_skips_path_chmod_and_nt_cleans_failed_tmp(
     with pytest.raises(OSError, match="disk full"):
         cfg.save(nt_target)
     assert list(nt_target.parent.glob("*.tmp")) == []
+
+
+def test_process_video_passthrough_retag_and_av1_nvenc_cpu_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mpu = MediaProcessingUnit(output_dir=tmp_path / "out", logger=lambda *_: None)
+    src = tmp_path / "clip.mp4"
+    src.write_bytes(b"0" * 128)
+
+    ffmpeg_cmds: list[tuple[str, ...]] = []
+
+    async def no_ffmpeg(*cmd: str, timeout: float = 600) -> None:
+        ffmpeg_cmds.append(cmd)
+        raise AssertionError(f"ffmpeg should not run: {cmd}")
+
+    # 1. Compatible H.264 8-bit + AAC MP4 passes through untouched.
+    async def probe_h264(_path: Path) -> dict[str, Any]:
+        return {
+            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "pix_fmt": "yuv420p",
+                    "bits_per_raw_sample": "8",
+                },
+                {"index": 1, "codec_type": "audio", "codec_name": "aac"},
+            ],
+        }
+
+    monkeypatch.setattr(MediaProcessingUnit, "probe_video", staticmethod(probe_h264))
+    monkeypatch.setattr(MediaProcessingUnit, "_run_ffmpeg", staticmethod(no_ffmpeg))
+    res_h264 = asyncio.run(mpu.process_video(src))
+    assert res_h264.output_paths == [src]
+
+    # 2. Compatible HEVC hvc1 + AAC MP4 passes through untouched.
+    async def probe_hevc_hvc1(_path: Path) -> dict[str, Any]:
+        return {
+            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "codec_tag_string": "hvc1",
+                    "pix_fmt": "yuv420p",
+                },
+                {"index": 1, "codec_type": "audio", "codec_name": "aac"},
+            ],
+        }
+
+    monkeypatch.setattr(MediaProcessingUnit, "probe_video", staticmethod(probe_hevc_hvc1))
+    res_hevc = asyncio.run(mpu.process_video(src))
+    assert res_hevc.output_paths == [src]
+
+    # 3. HEVC hev1 MP4 stream-copies with -tag:v hvc1 (no re-encode).
+    async def probe_hevc_hev1(_path: Path) -> dict[str, Any]:
+        return {
+            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "codec_tag_string": "hev1",
+                    "pix_fmt": "yuv420p",
+                },
+                {"index": 1, "codec_type": "audio", "codec_name": "aac"},
+            ],
+        }
+
+    async def ok_ffmpeg(*cmd: str, timeout: float = 600) -> None:
+        ffmpeg_cmds.append(cmd)
+        Path(cmd[-1]).write_bytes(b"mp4-out")
+
+    monkeypatch.setattr(MediaProcessingUnit, "probe_video", staticmethod(probe_hevc_hev1))
+    monkeypatch.setattr(MediaProcessingUnit, "_run_ffmpeg", staticmethod(ok_ffmpeg))
+    res_retag = asyncio.run(mpu.process_video(src))
+    assert len(res_retag.output_paths) == 1
+    assert res_retag.output_paths[0].parent == tmp_path / "out"
+    assert res_retag.output_paths[0].name.startswith("clip_") and res_retag.output_paths[0].name.endswith("_compat.mp4")
+    assert "-c:v" in ffmpeg_cmds[-1] and "copy" in ffmpeg_cmds[-1]
+    assert "-tag:v" in ffmpeg_cmds[-1] and "hvc1" in ffmpeg_cmds[-1]
+
+    # Concurrent calls on identical stems must write to distinct output paths.
+    res_retag_2 = asyncio.run(mpu.process_video(src))
+    assert res_retag_2.output_paths[0] != res_retag.output_paths[0]
+
+    # 4. AV1 + AAC MP4 tries hevc_nvenc p4 cq 26 first (with audio copy) and falls back to libx264 CPU on failure.
+    async def probe_av1(_path: Path) -> dict[str, Any]:
+        return {
+            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "av1",
+                    "codec_tag_string": "av01",
+                    "pix_fmt": "yuv420p",
+                },
+                {"index": 1, "codec_type": "audio", "codec_name": "aac"},
+            ],
+        }
+
+    ffmpeg_cmds.clear()
+
+    async def nvenc_fail_then_cpu_ok(*cmd: str, timeout: float = 600) -> None:
+        ffmpeg_cmds.append(cmd)
+        out = Path(cmd[-1])
+        if "hevc_nvenc" in cmd:
+            out.write_bytes(b"partial")
+            raise RuntimeError("ffmpeg 失败 (code=1): Cannot load libcuda.so.1")
+        out.write_bytes(b"cpu-h264-out")
+
+    monkeypatch.setattr(MediaProcessingUnit, "probe_video", staticmethod(probe_av1))
+    monkeypatch.setattr(MediaProcessingUnit, "_run_ffmpeg", staticmethod(nvenc_fail_then_cpu_ok))
+    res_av1 = asyncio.run(mpu.process_video(src))
+    assert len(res_av1.output_paths) == 1
+    assert res_av1.output_paths[0].name.startswith("clip_") and res_av1.output_paths[0].name.endswith("_compat.mp4")
+    assert res_av1.output_paths[0].read_bytes() == b"cpu-h264-out"
+    assert len(ffmpeg_cmds) == 2
+    assert "hevc_nvenc" in ffmpeg_cmds[0] and "p4" in ffmpeg_cmds[0] and "26" in ffmpeg_cmds[0]
+    assert "hvc1" in ffmpeg_cmds[0] and "-c:a" in ffmpeg_cmds[0] and "copy" in ffmpeg_cmds[0]
+    assert "libx264" in ffmpeg_cmds[1] and "veryfast" in ffmpeg_cmds[1] and "20" in ffmpeg_cmds[1]
+    assert "-c:a" in ffmpeg_cmds[1] and "aac" in ffmpeg_cmds[1]
+
+    # 5. TimeoutError on NVENC is not swallowed into CPU fallback and cleans up output.
+    ffmpeg_cmds.clear()
+
+    async def nvenc_timeout(*cmd: str, timeout: float = 600) -> None:
+        ffmpeg_cmds.append(cmd)
+        Path(cmd[-1]).write_bytes(b"partial")
+        raise TimeoutError("ffmpeg 超时 (>600s)")
+
+    monkeypatch.setattr(MediaProcessingUnit, "_run_ffmpeg", staticmethod(nvenc_timeout))
+    with pytest.raises(TimeoutError, match="超时"):
+        asyncio.run(mpu.process_video(src))
+    assert len(ffmpeg_cmds) == 1
+    assert not list((tmp_path / "out").glob(Path(ffmpeg_cmds[0][-1]).name))

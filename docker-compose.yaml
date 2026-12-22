@@ -9,6 +9,15 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=video,compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
     command: ["python", "bot.py", "--cookie-sync-bind-all", "--shortcut-bind-all"]
     ports:
       - "127.0.0.1:8787:8787"

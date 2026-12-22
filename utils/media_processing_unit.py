@@ -7,10 +7,12 @@ import mimetypes
 import os
 import shutil
 import time
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from haishoku.haishoku import Haishoku
 from loguru import logger
@@ -18,6 +20,120 @@ from PIL import Image, ImageOps
 from PIL.Image import Resampling
 
 from utils.helpers import run_cmd
+
+_HEVC_COPY_CONTAINERS = frozenset({"mp4", "mov", "matroska"})
+NVENC_HEVC_VIDEO_ARGS = (
+    "-vf",
+    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+    "-c:v",
+    "hevc_nvenc",
+    "-preset",
+    "p4",
+    "-rc",
+    "vbr",
+    "-cq",
+    "26",
+    "-b:v",
+    "0",
+    "-pix_fmt",
+    "yuv420p",
+    "-tag:v",
+    "hvc1",
+)
+CPU_H264_VIDEO_ARGS = (
+    "-vf",
+    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    "20",
+    "-pix_fmt",
+    "yuv420p",
+)
+
+
+@dataclass(frozen=True)
+class VideoProbeInfo:
+    container: str
+    is_mp4: bool
+    has_video: bool
+    vcodec: str
+    acodec: str | None
+    v_map: str
+    a_map: str | None
+    video_compat: bool
+    audio_compat: bool
+    hevc_copy_ok: bool
+    needs_hevc_retag: bool
+
+
+def _stream_map(stream: dict[str, Any], fallback: str) -> str:
+    idx = stream.get("index")
+    return f"0:{idx}" if isinstance(idx, int) and not isinstance(idx, bool) and idx >= 0 else fallback
+
+
+def inspect_video_probe(probe: dict[str, Any]) -> VideoProbeInfo:
+    """Classify ffprobe format/stream metadata for iOS-compatible MP4 delivery."""
+    container = str((probe.get("format") or {}).get("format_name") or "").lower()
+    fmt_parts = {part.strip() for part in container.split(",") if part.strip()}
+    streams: list[dict[str, Any]] = probe.get("streams") or []
+    vstream = next(
+        (
+            s
+            for s in streams
+            if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")
+        ),
+        None,
+    )
+    astream = next(
+        (
+            s
+            for s in streams
+            if s.get("codec_type") == "audio"
+            and str(s.get("codec_name") or "").strip().lower() not in ("", "none")
+        ),
+        None,
+    )
+    acodec = str(astream.get("codec_name") or "").strip().lower() if astream is not None else None
+    a_map = _stream_map(astream, "0:a:0") if astream is not None else None
+    is_mp4 = "mp4" in fmt_parts
+    if vstream is None:
+        return VideoProbeInfo(
+            container=container,
+            is_mp4=is_mp4,
+            has_video=False,
+            vcodec="",
+            acodec=acodec,
+            v_map="0:v:0",
+            a_map=a_map,
+            video_compat=False,
+            audio_compat=acodec in (None, "aac"),
+            hevc_copy_ok=False,
+            needs_hevc_retag=False,
+        )
+
+    vcodec = str(vstream.get("codec_name") or "").lower()
+    pix_fmt = str(vstream.get("pix_fmt") or "").lower()
+    bits = str(vstream.get("bits_per_raw_sample") or "")
+    vtag = str(vstream.get("codec_tag_string") or "").lower()
+    is_h264_8bit = vcodec == "h264" and pix_fmt == "yuv420p" and bits in ("", "8")
+    is_hevc = vcodec in ("hevc", "h265") and pix_fmt in ("yuv420p", "yuv420p10le", "p010le")
+    hevc_copy_ok = is_hevc and bool(fmt_parts & _HEVC_COPY_CONTAINERS)
+    return VideoProbeInfo(
+        container=container,
+        is_mp4=is_mp4,
+        has_video=True,
+        vcodec=vcodec,
+        acodec=acodec,
+        v_map=_stream_map(vstream, "0:v:0"),
+        a_map=a_map,
+        video_compat=is_h264_8bit or hevc_copy_ok,
+        audio_compat=acodec in (None, "aac"),
+        hevc_copy_ok=hevc_copy_ok,
+        needs_hevc_retag=hevc_copy_ok and vtag != "hvc1",
+    )
 
 
 @dataclass
@@ -284,14 +400,21 @@ class MediaProcessingUnit:
     # ------------------------------------------------------------------ #
 
     async def process_video(self, file_path: Path) -> MediaProcessResult:
-        container = await self.get_container(file_path)
-        self.logger(f"视频容器: container={container}, path={file_path}")
+        info = inspect_video_probe(await self.probe_video(file_path))
+        self.logger(
+            f"视频探针: container={info.container}, vcodec={info.vcodec or 'none'}, "
+            f"acodec={info.acodec or 'none'}, path={file_path}"
+        )
 
         converted: Path | None = None
-        if "mp4" not in container:
-            self.logger("容器非 mp4，开始重新封装")
-            converted = await self.remux_to_mp4(file_path)
-            self.logger(f"封装完成: {converted}")
+        if not info.has_video:
+            if not info.is_mp4:
+                self.logger("容器非 mp4，开始重新封装")
+                converted = await self.remux_to_mp4(file_path)
+                self.logger(f"封装完成: {converted}")
+        elif not info.is_mp4 or not info.video_compat or not info.audio_compat or info.needs_hevc_retag:
+            converted = await self._normalize_video(file_path, info)
+            self.logger(f"视频兼容处理完成: {converted}")
 
         source = converted or file_path
         video_size = source.stat().st_size
@@ -307,14 +430,119 @@ class MediaProcessingUnit:
         return MediaProcessResult(output_paths=[source])
 
     @staticmethod
-    async def get_container(file_path: Path) -> str:
-        result = await run_cmd(
-            "ffprobe", "-v", "error", "-show_entries", "format=format_name", "-of", "json", str(file_path)
+    def _build_video_cmd(
+        src: Path,
+        out: Path,
+        v_map: str,
+        a_map: str | None,
+        *,
+        video_args: Sequence[str],
+        copy_audio: bool,
+    ) -> list[str]:
+        cmd = ["ffmpeg", "-nostdin", "-nostats", "-loglevel", "error", "-i", str(src), "-map", v_map]
+        if a_map is not None:
+            cmd.extend(["-map", a_map])
+        cmd.extend(video_args)
+        if a_map is None:
+            cmd.append("-an")
+        elif copy_audio:
+            cmd.extend(["-c:a", "copy"])
+        else:
+            cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+        cmd.extend(["-movflags", "+faststart", "-y", str(out)])
+        return cmd
+
+    async def _run_video_to_output(self, cmd: list[str], out: Path) -> Path:
+        try:
+            await self._run_ffmpeg(*cmd)
+            if not out.exists() or out.stat().st_size == 0:
+                raise RuntimeError(f"ffmpeg 未生成有效文件: {out.name}")
+            return out
+        except BaseException:
+            out.unlink(missing_ok=True)
+            raise
+
+    async def _transcode_video(
+        self,
+        file_path: Path,
+        out: Path,
+        *,
+        v_map: str,
+        a_map: str | None,
+        copy_audio: bool,
+    ) -> Path:
+        nvenc_cmd = self._build_video_cmd(
+            file_path,
+            out,
+            v_map,
+            a_map,
+            video_args=NVENC_HEVC_VIDEO_ARGS,
+            copy_audio=copy_audio,
         )
-        r: dict[str, dict[str, str]] = json.loads(result)
-        if not (f := r.get("format", {})):
+        try:
+            self.logger("视频 codec 不兼容 iOS，尝试 hevc_nvenc 转码")
+            return await self._run_video_to_output(nvenc_cmd, out)
+        except RuntimeError as exc:
+            self.logger(f"hevc_nvenc 不可用或失败，回退 libx264 CPU 转码: {exc}")
+            cpu_cmd = self._build_video_cmd(
+                file_path,
+                out,
+                v_map,
+                a_map,
+                video_args=CPU_H264_VIDEO_ARGS,
+                copy_audio=False,
+            )
+            return await self._run_video_to_output(cpu_cmd, out)
+
+    async def _normalize_video(self, file_path: Path, info: VideoProbeInfo) -> Path:
+        out = self.output_dir / f"{file_path.stem}_{uuid.uuid4().hex[:8]}_compat.mp4"
+        if info.video_compat:
+            copy_args = ("-c:v", "copy", "-tag:v", "hvc1") if info.hevc_copy_ok else ("-c:v", "copy")
+            copy_cmd = self._build_video_cmd(
+                file_path,
+                out,
+                info.v_map,
+                info.a_map,
+                video_args=copy_args,
+                copy_audio=info.audio_compat,
+            )
+            try:
+                self.logger("视频流兼容，执行无损封装/音频修正")
+                return await self._run_video_to_output(copy_cmd, out)
+            except RuntimeError as exc:
+                self.logger(f"无损封装失败，回退转码: {exc}")
+                return await self._transcode_video(
+                    file_path, out, v_map=info.v_map, a_map=info.a_map, copy_audio=False
+                )
+        return await self._transcode_video(
+            file_path,
+            out,
+            v_map=info.v_map,
+            a_map=info.a_map,
+            copy_audio=info.audio_compat and info.is_mp4,
+        )
+
+    @staticmethod
+    async def probe_video(file_path: Path) -> dict[str, Any]:
+        result = await run_cmd(
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "json",
+            str(file_path),
+        )
+        r: Any = json.loads(result)
+        if not isinstance(r, dict) or not (r.get("format") or {}).get("format_name"):
             raise ValueError(f"ffprobe failed to get container: {result}")
-        return f["format_name"]
+        return r
+
+    @staticmethod
+    async def get_container(file_path: Path) -> str:
+        r = await MediaProcessingUnit.probe_video(file_path)
+        return str(r["format"]["format_name"])
 
     @staticmethod
     async def get_duration(file_path: Path) -> float:

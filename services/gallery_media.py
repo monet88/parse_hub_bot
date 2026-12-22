@@ -18,6 +18,7 @@ from parsehub.types import AnyMediaFile, LivePhotoFile, MusicFile, VideoFile
 from PIL import Image, ImageOps, ImageSequence
 
 from log import logger
+from utils.media_processing_unit import CPU_H264_VIDEO_ARGS, NVENC_HEVC_VIDEO_ARGS, inspect_video_probe
 from utils.redaction import redact_secrets
 
 logger = logger.bind(name="GalleryMedia")
@@ -35,7 +36,6 @@ _VIDEO_CONTAINERS = frozenset(
 )
 _ISOBMFF_IMAGE_BRANDS = frozenset({"mif1", "heic", "heix", "heim", "heis", "avif"})
 _STILL_IMAGE_CODECS = frozenset({"mjpeg", "png", "bmp", "webp", "tiff", "gif"})
-_HEVC_COPY_CONTAINERS = frozenset({"mp4", "mov", "matroska"})
 MAX_ANIMATED_WEBP_FRAMES = 600
 _FFMPEG_JPEG_VF = (
     "format=rgba,split=2[bg][fg];"
@@ -147,16 +147,6 @@ async def _drain_stream(stream: asyncio.StreamReader | None, *, max_bytes: int |
     return bytes(buf)
 
 
-_H264_VIDEO_ARGS = (
-    "-vf",
-    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-    "-c:v",
-    "libx264",
-    "-pix_fmt",
-    "yuv420p",
-)
-
-
 class GalleryMediaNormalizer:
     """Normalize downloaded media into iOS Photos-compatible files."""
 
@@ -191,81 +181,39 @@ class GalleryMediaNormalizer:
         if not src.exists():
             raise GalleryMediaError(f"Video file not found: {src.name}")
 
-        probe = await self._probe_media(src)
-        streams: list[dict[str, Any]] = probe.get("streams", [])
-        vstream = next(
-            (
-                s
-                for s in streams
-                if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")
-            ),
-            None,
-        )
-        if vstream is None:
+        info = inspect_video_probe(await self._probe_media(src))
+        if not info.has_video:
             raise UnsupportedGalleryMediaError(f"No video stream found in {src.name}")
-        astream = next(
-            (
-                s
-                for s in streams
-                if s.get("codec_type") == "audio" and str(s.get("codec_name") or "").strip().lower() not in ("", "none")
-            ),
-            None,
-        )
-
-        fmt_parts = {
-            part.strip()
-            for part in str((probe.get("format") or {}).get("format_name") or "").lower().split(",")
-            if part.strip()
-        }
-        vcodec = str(vstream.get("codec_name") or "").lower()
-        pix_fmt = str(vstream.get("pix_fmt") or "").lower()
-        bits = str(vstream.get("bits_per_raw_sample") or "")
-        acodec = str(astream.get("codec_name") or "").strip().lower() if astream is not None else None
-
-        is_h264_8bit = vcodec == "h264" and pix_fmt == "yuv420p" and bits in ("", "8")
-        is_hevc = vcodec in ("hevc", "h265") and pix_fmt in ("yuv420p", "yuv420p10le", "p010le")
-        hevc_copy_ok = is_hevc and bool(fmt_parts & _HEVC_COPY_CONTAINERS)
-        video_compat = is_h264_8bit or hevc_copy_ok
-        audio_compat = acodec in (None, "aac")
-
-        v_idx = vstream.get("index")
-        v_map = f"0:{v_idx}" if isinstance(v_idx, int) and not isinstance(v_idx, bool) and v_idx >= 0 else "0:v:0"
-        a_map: str | None = None
-        if astream is not None:
-            a_idx = astream.get("index")
-            a_map = f"0:{a_idx}" if isinstance(a_idx, int) and not isinstance(a_idx, bool) and a_idx >= 0 else "0:a:0"
 
         dest = self._output_path(index, ".mp4")
         tmp = self._temp_path(index, ".mp4")
-        cmd = self._build_video_cmd(
-            src,
-            tmp,
-            v_map,
-            a_map,
-            video_compat=video_compat,
-            audio_compat=audio_compat,
-            is_hevc=hevc_copy_ok,
-        )
 
         try:
-            try:
-                await self._run_subprocess(*cmd, timeout=self.ffmpeg_timeout)
-            except GalleryMediaError as exc:
-                if not video_compat or "timed out" in str(exc):
-                    raise
-                _safe_unlink(tmp)
-                fallback_cmd = self._build_video_cmd(
+            if info.video_compat:
+                cmd = self._build_video_cmd(
                     src,
                     tmp,
-                    v_map,
-                    a_map,
-                    video_compat=False,
-                    audio_compat=False,
-                    is_hevc=False,
+                    info.v_map,
+                    info.a_map,
+                    video_compat=True,
+                    audio_compat=info.audio_compat,
+                    is_hevc=info.hevc_copy_ok,
                 )
-                await self._run_subprocess(*fallback_cmd, timeout=self.ffmpeg_timeout)
-            if not tmp.exists() or tmp.stat().st_size == 0:
-                raise GalleryMediaError(f"ffmpeg produced empty MP4 output for {src.name}")
+                try:
+                    await self._run_video_cmd(cmd, tmp, src_name=src.name)
+                except GalleryMediaError as exc:
+                    if self._is_non_fallback_error(exc):
+                        raise
+                    _safe_unlink(tmp)
+                    await self._run_transcode(src, tmp, info.v_map, info.a_map, copy_audio=False)
+            else:
+                await self._run_transcode(
+                    src,
+                    tmp,
+                    info.v_map,
+                    info.a_map,
+                    copy_audio=info.audio_compat and info.is_mp4,
+                )
             os.replace(tmp, dest)
             return self._build_item(dest, kind="video", content_type="video/mp4")
         except OSError as exc:
@@ -277,6 +225,54 @@ class GalleryMediaNormalizer:
             raise
 
     @staticmethod
+    def _is_non_fallback_error(exc: GalleryMediaError) -> bool:
+        msg = str(exc)
+        return "timed out" in msg or "Failed to execute" in msg
+
+    async def _run_video_cmd(self, cmd: list[str], tmp: Path, *, src_name: str) -> None:
+        await self._run_subprocess(*cmd, timeout=self.ffmpeg_timeout)
+        if not tmp.exists() or tmp.stat().st_size == 0:
+            raise GalleryMediaError(f"ffmpeg produced empty MP4 output for {src_name}")
+
+    async def _run_transcode(
+        self,
+        src: Path,
+        tmp: Path,
+        v_map: str,
+        a_map: str | None,
+        *,
+        copy_audio: bool,
+    ) -> None:
+        nvenc_cmd = self._build_video_cmd(
+            src,
+            tmp,
+            v_map,
+            a_map,
+            video_compat=False,
+            audio_compat=copy_audio,
+            is_hevc=False,
+            use_nvenc=True,
+        )
+        try:
+            await self._run_video_cmd(nvenc_cmd, tmp, src_name=src.name)
+        except GalleryMediaError as exc:
+            if self._is_non_fallback_error(exc):
+                raise
+            logger.debug(f"hevc_nvenc failed for {src.name}, falling back to libx264 CPU")
+            _safe_unlink(tmp)
+            cpu_cmd = self._build_video_cmd(
+                src,
+                tmp,
+                v_map,
+                a_map,
+                video_compat=False,
+                audio_compat=False,
+                is_hevc=False,
+                use_nvenc=False,
+            )
+            await self._run_video_cmd(cpu_cmd, tmp, src_name=src.name)
+
+    @staticmethod
     def _build_video_cmd(
         src: Path,
         tmp: Path,
@@ -286,8 +282,9 @@ class GalleryMediaNormalizer:
         video_compat: bool,
         audio_compat: bool,
         is_hevc: bool,
+        use_nvenc: bool = False,
     ) -> list[str]:
-        cmd = ["ffmpeg", "-nostats", "-loglevel", "error", "-i", str(src), "-map", v_map]
+        cmd = ["ffmpeg", "-nostdin", "-nostats", "-loglevel", "error", "-i", str(src), "-map", v_map]
         if a_map is not None:
             cmd.extend(["-map", a_map])
         if video_compat and audio_compat:
@@ -300,11 +297,13 @@ class GalleryMediaNormalizer:
                 cmd.extend(["-tag:v", "hvc1"])
             cmd.extend(["-c:a", "aac", "-b:a", "192k"])
         else:
-            cmd.extend(_H264_VIDEO_ARGS)
-            if a_map is not None:
-                cmd.extend(["-c:a", "aac", "-b:a", "192k"])
-            else:
+            cmd.extend(NVENC_HEVC_VIDEO_ARGS if use_nvenc else CPU_H264_VIDEO_ARGS)
+            if a_map is None:
                 cmd.append("-an")
+            elif use_nvenc and audio_compat:
+                cmd.extend(["-c:a", "copy"])
+            else:
+                cmd.extend(["-c:a", "aac", "-b:a", "192k"])
         cmd.extend(["-movflags", "+faststart", "-y", str(tmp)])
         return cmd
 
@@ -453,7 +452,7 @@ class GalleryMediaNormalizer:
             "-loglevel",
             "error",
             *input_args,
-            *_H264_VIDEO_ARGS,
+            *CPU_H264_VIDEO_ARGS,
             "-an",
             "-movflags",
             "+faststart",

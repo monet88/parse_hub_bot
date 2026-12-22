@@ -25,6 +25,7 @@ from services.gallery_media import (
     _terminate_process_tree,
     _track_cleanup_task,
 )
+from utils.media_processing_unit import CPU_H264_VIDEO_ARGS, NVENC_HEVC_VIDEO_ARGS
 from utils.redaction import redact_secrets
 
 logger = logger.bind(name="StoryMedia")
@@ -433,6 +434,7 @@ def build_ffmpeg_mux_cmd(
     audio_path: Path | None = None,
     video_is_8bit_h264: bool = True,
     audio_is_aac: bool = True,
+    use_nvenc: bool = False,
 ) -> list[str]:
     """Build a hardened local-only ffmpeg mux/transcode command."""
     cmd = [
@@ -459,50 +461,26 @@ def build_ffmpeg_mux_cmd(
         else:
             cmd.extend(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"])
     else:
-        cmd.extend(
-            [
-                "-vf",
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-            ]
-        )
-        if audio_path is not None:
-            cmd.extend(["-c:a", "aac", "-b:a", "192k"])
-        else:
+        cmd.extend(NVENC_HEVC_VIDEO_ARGS if use_nvenc else CPU_H264_VIDEO_ARGS)
+        if audio_path is None:
             cmd.append("-an")
+        elif use_nvenc and audio_is_aac:
+            cmd.extend(["-c:a", "copy"])
+        else:
+            cmd.extend(["-c:a", "aac", "-b:a", "192k"])
 
     cmd.extend(["-movflags", "+faststart", "-y", str(output_path)])
     return cmd
 
 
-async def mux_dash_streams(
-    video_path: Path,
-    output_path: Path,
+async def _run_ffmpeg_mux_once(
+    cmd: list[str],
     *,
-    audio_path: Path | None = None,
-    video_is_8bit_h264: bool = True,
-    audio_is_aac: bool = True,
-    timeout: float = DEFAULT_FFMPEG_TIMEOUT,
-    wait_timeout: float = DEFAULT_FFMPEG_WAIT_TIMEOUT,
-) -> Path:
-    """Mux local video (and optional audio) streams via ffmpeg with process-tree & temp-dir cleanup."""
-    dest = Path(output_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    work_dir = dest.parent / f".tmp_mux_{uuid.uuid4().hex[:8]}"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    tmp_out = work_dir / "muxed.mp4"
-
-    cmd = build_ffmpeg_mux_cmd(
-        Path(video_path),
-        tmp_out,
-        audio_path=Path(audio_path) if audio_path is not None else None,
-        video_is_8bit_h264=video_is_8bit_h264,
-        audio_is_aac=audio_is_aac,
-    )
-
+    output_path: Path,
+    label: str,
+    timeout: float,
+    wait_timeout: float,
+) -> None:
     kwargs: dict[str, Any] = {
         "stdout": asyncio.subprocess.DEVNULL,
         "stderr": asyncio.subprocess.PIPE,
@@ -536,12 +514,8 @@ async def mux_dash_streams(
             if detail:
                 logger.warning(f"ffmpeg mux failed (code={proc.returncode}): {redact_secrets(detail)}")
             raise DownloadError(f"ffmpeg mux failed (code={proc.returncode})")
-
-        if not tmp_out.exists() or tmp_out.stat().st_size == 0:
+        if not output_path.exists() or output_path.stat().st_size == 0:
             raise DownloadError("ffmpeg produced empty MP4 output")
-
-        os.replace(tmp_out, dest)
-        return dest
     finally:
         cancelled_exc: asyncio.CancelledError | None = None
         if stderr_task is not None and not stderr_task.done():
@@ -549,7 +523,7 @@ async def mux_dash_streams(
         if proc is not None and proc.returncode is None:
             term_task = _track_cleanup_task(
                 asyncio.create_task(_terminate_process_tree(proc)),
-                label=f"terminate_ffmpeg({work_dir.name})",
+                label=f"terminate_ffmpeg({label})",
             )
             try:
                 await asyncio.shield(term_task)
@@ -571,13 +545,76 @@ async def mux_dash_streams(
             except asyncio.CancelledError as exc:
                 if cancelled_exc is None:
                     cancelled_exc = exc
-        try:
-            await _rmtree_shielded(work_dir)
-        except asyncio.CancelledError as exc:
-            if cancelled_exc is None:
-                cancelled_exc = exc
         if cancelled_exc is not None:
             raise cancelled_exc
+
+
+async def mux_dash_streams(
+    video_path: Path,
+    output_path: Path,
+    *,
+    audio_path: Path | None = None,
+    video_is_8bit_h264: bool = True,
+    audio_is_aac: bool = True,
+    timeout: float = DEFAULT_FFMPEG_TIMEOUT,
+    wait_timeout: float = DEFAULT_FFMPEG_WAIT_TIMEOUT,
+) -> Path:
+    """Mux local video (and optional audio) streams via ffmpeg with process-tree & temp-dir cleanup."""
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    work_dir = dest.parent / f".tmp_mux_{uuid.uuid4().hex[:8]}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    tmp_out = work_dir / "muxed.mp4"
+    v_path = Path(video_path)
+    a_path = Path(audio_path) if audio_path is not None else None
+
+    try:
+        if video_is_8bit_h264:
+            cmd = build_ffmpeg_mux_cmd(
+                v_path,
+                tmp_out,
+                audio_path=a_path,
+                video_is_8bit_h264=True,
+                audio_is_aac=audio_is_aac,
+            )
+            await _run_ffmpeg_mux_once(
+                cmd, output_path=tmp_out, label=work_dir.name, timeout=timeout, wait_timeout=wait_timeout
+            )
+        else:
+            nvenc_cmd = build_ffmpeg_mux_cmd(
+                v_path,
+                tmp_out,
+                audio_path=a_path,
+                video_is_8bit_h264=False,
+                audio_is_aac=audio_is_aac,
+                use_nvenc=True,
+            )
+            try:
+                await _run_ffmpeg_mux_once(
+                    nvenc_cmd, output_path=tmp_out, label=work_dir.name, timeout=timeout, wait_timeout=wait_timeout
+                )
+            except DownloadError as exc:
+                msg = str(exc)
+                if "timed out" in msg or "Failed to execute" in msg:
+                    raise
+                logger.debug("Story hevc_nvenc mux failed, falling back to libx264 CPU")
+                _safe_unlink(tmp_out)
+                cpu_cmd = build_ffmpeg_mux_cmd(
+                    v_path,
+                    tmp_out,
+                    audio_path=a_path,
+                    video_is_8bit_h264=False,
+                    audio_is_aac=False,
+                    use_nvenc=False,
+                )
+                await _run_ffmpeg_mux_once(
+                    cpu_cmd, output_path=tmp_out, label=work_dir.name, timeout=timeout, wait_timeout=wait_timeout
+                )
+
+        os.replace(tmp_out, dest)
+        return dest
+    finally:
+        await _rmtree_shielded(work_dir)
 
 
 async def download_and_mux_dash(

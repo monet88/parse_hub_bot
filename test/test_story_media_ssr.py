@@ -469,8 +469,114 @@ def test_build_ffmpeg_mux_cmd_modes(tmp_path: Path) -> None:
     assert "-pix_fmt" in cmd_transcode and "yuv420p" in cmd_transcode
     assert "-c:a" in cmd_transcode and "aac" in cmd_transcode
 
+    cmd_nvenc = build_ffmpeg_mux_cmd(
+        v, out, audio_path=a, video_is_8bit_h264=False, audio_is_aac=True, use_nvenc=True
+    )
+    assert "-c:v" in cmd_nvenc and "hevc_nvenc" in cmd_nvenc and "hvc1" in cmd_nvenc
+    assert "-c:a" in cmd_nvenc and "copy" in cmd_nvenc
+
     cmd_silent = build_ffmpeg_mux_cmd(v, out, audio_path=None, video_is_8bit_h264=True)
     assert "-an" in cmd_silent
+
+
+def test_mux_dash_streams_av1_tries_hevc_nvenc_then_falls_back_to_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    class FakeStderr:
+        async def read(self, n: int = 4096) -> bytes:
+            return b""
+
+    class ResultProc:
+        def __init__(self, code: int) -> None:
+            self.pid = 777
+            self.returncode: int | None = code
+            self.stderr = FakeStderr()
+
+        async def wait(self) -> int:
+            return self.returncode or 0
+
+        def kill(self) -> None:
+            pass
+
+    async def fake_exec(*cmd: str, **kwargs: Any) -> Any:
+        calls.append(cmd)
+        out_path = Path(cmd[-1])
+        if "hevc_nvenc" in cmd:
+            out_path.write_bytes(b"partial")
+            return ResultProc(1)
+        out_path.write_bytes(b"CPU_STORY_MP4")
+        return ResultProc(0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    out = asyncio.run(
+        mux_dash_streams(
+            tmp_path / "v.m4v",
+            tmp_path / "out.mp4",
+            audio_path=tmp_path / "a.m4a",
+            video_is_8bit_h264=False,
+            audio_is_aac=True,
+        )
+    )
+    assert out.read_bytes() == b"CPU_STORY_MP4"
+    assert len(calls) == 2
+    assert "hevc_nvenc" in calls[0] and "hvc1" in calls[0] and "-c:a" in calls[0] and "copy" in calls[0]
+    assert "libx264" in calls[1] and "veryfast" in calls[1] and "-c:a" in calls[1] and "aac" in calls[1]
+
+    # Empty MP4 from NVENC exit-0 must fall back to CPU libx264.
+    calls.clear()
+
+    async def fake_exec_empty_nvenc(*cmd: str, **kwargs: Any) -> Any:
+        calls.append(cmd)
+        out_path = Path(cmd[-1])
+        if "hevc_nvenc" in cmd:
+            out_path.write_bytes(b"")
+            return ResultProc(0)
+        out_path.write_bytes(b"CPU_AFTER_EMPTY")
+        return ResultProc(0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec_empty_nvenc)
+    out_empty = asyncio.run(
+        mux_dash_streams(
+            tmp_path / "v.m4v",
+            tmp_path / "out_empty.mp4",
+            audio_path=tmp_path / "a.m4a",
+            video_is_8bit_h264=False,
+            audio_is_aac=True,
+        )
+    )
+    assert out_empty.read_bytes() == b"CPU_AFTER_EMPTY"
+    assert len(calls) == 2
+
+    # Timeout and missing-binary errors during NVENC must not fall back to CPU.
+    for err_msg in ("ffmpeg mux timed out after 1.0s", "Failed to execute ffmpeg"):
+        calls.clear()
+
+        async def non_fallback_once(
+            cmd: list[str],
+            *,
+            output_path: Path,
+            label: str,
+            timeout: float,
+            wait_timeout: float,
+            _msg: str = err_msg,
+        ) -> None:
+            calls.append(tuple(cmd))
+            raise DownloadError(_msg)
+
+        monkeypatch.setattr("services.story_media._run_ffmpeg_mux_once", non_fallback_once)
+        with pytest.raises(DownloadError, match=err_msg):
+            asyncio.run(
+                mux_dash_streams(
+                    tmp_path / "v.m4v",
+                    tmp_path / "out2.mp4",
+                    audio_path=tmp_path / "a.m4a",
+                    video_is_8bit_h264=False,
+                    audio_is_aac=True,
+                )
+            )
+        assert len(calls) == 1
 
 
 def test_mux_dash_streams_waits_for_process_before_rmtree_and_redacts_stderr(

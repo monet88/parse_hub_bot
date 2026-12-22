@@ -31,6 +31,7 @@ function createPopupChrome(responses) {
     'message', 'sync-now',
     'status-facebook', 'facebook-time', 'facebook-result',
     'status-threads', 'threads-time', 'threads-result',
+    'status-instagram', 'instagram-time', 'instagram-result',
   ];
   const elements = Object.fromEntries(ids.map((id) => [id, createElement(id)]));
   const sent = [];
@@ -91,11 +92,12 @@ function deferred() {
 function state({
   facebook = { ok: true, message: 'Synced (updated)', at: NOW },
   threads = { ok: false, message: 'HTTP 503: validation_unavailable', at: NOW + 1000 },
+  instagram = { ok: true, message: 'Synced (unchanged)', at: NOW + 1500 },
   ...rest
 } = {}) {
   return {
     ok: true,
-    statuses: { facebook, threads },
+    statuses: { facebook, threads, instagram },
     ...rest,
   };
 }
@@ -107,7 +109,12 @@ test('popup markup is tokenless and exposes only Sync now plus last-sync status 
   assert.equal(/<form\b|<input\b|<label\b/i.test(html), false);
   assert.equal((html.match(/<button\b/gi) || []).length, 1);
   assert.match(html, /<button id="sync-now" type="button" class="primary">Sync now<\/button>/);
-  for (const id of ['message', 'status-facebook', 'facebook-time', 'facebook-result', 'status-threads', 'threads-time', 'threads-result']) {
+  for (const id of [
+    'message',
+    'status-facebook', 'facebook-time', 'facebook-result',
+    'status-threads', 'threads-time', 'threads-result',
+    'status-instagram', 'instagram-time', 'instagram-result',
+  ]) {
     assert.equal(html.includes(`id="${id}"`), true, `missing #${id}`);
   }
   const lower = html.toLowerCase();
@@ -127,6 +134,7 @@ test('popup refreshes via background, delegates Sync now, and renders only statu
     state({
       facebook: { ok: true, message: 'Synced (unchanged)', at: NOW + 2000 },
       threads: { ok: false, message: 'Network error: could not reach endpoint', at: NOW + 3000 },
+      instagram: { ok: false, message: 'Not logged in to Instagram: missing session cookies', at: NOW + 3500 },
     }),
   ]);
   const originalFetch = globalThis.fetch;
@@ -143,10 +151,13 @@ test('popup refreshes via background, delegates Sync now, and renders only statu
     assert.deepEqual(mock.sent, [{ type: 'getState' }]);
     assert.equal(els['facebook-result'].textContent, 'Synced (updated)');
     assert.equal(els['threads-result'].textContent, 'HTTP 503: validation_unavailable');
+    assert.equal(els['instagram-result'].textContent, 'Synced (unchanged)');
     assert.match(els['facebook-time'].textContent, /\d/);
     assert.notEqual(els['threads-time'].textContent, 'Never');
+    assert.notEqual(els['instagram-time'].textContent, 'Never');
     assert.equal(els['status-facebook'].dataset.ok, 'true');
     assert.equal(els['status-threads'].dataset.ok, 'false');
+    assert.equal(els['status-instagram'].dataset.ok, 'true');
     assert.equal(els.message.textContent, '');
     assert.equal(fetchCalls, 0);
 
@@ -161,19 +172,24 @@ test('popup refreshes via background, delegates Sync now, and renders only statu
     pending.resolve(state({
       facebook: { ok: true, message: 'Synced (unchanged)', at: NOW + 2000 },
       threads: { ok: true, message: 'Synced (updated)', at: NOW + 3000 },
+      instagram: { ok: true, message: 'Synced (updated)', at: NOW + 3200 },
     }));
     await click;
     assert.equal(els['sync-now'].disabled, false);
     assert.equal(els.message.textContent, '');
     assert.equal(els['facebook-result'].textContent, 'Synced (unchanged)');
     assert.equal(els['threads-result'].textContent, 'Synced (updated)');
+    assert.equal(els['instagram-result'].textContent, 'Synced (updated)');
     assert.equal(els['status-threads'].dataset.ok, 'true');
+    assert.equal(els['status-instagram'].dataset.ok, 'true');
     assert.equal(fetchCalls, 0);
 
     mock.chrome.storage.emitChanged({ syncStatus: {} });
     await flushAsync();
     assert.deepEqual(mock.sent[mock.sent.length - 1], { type: 'getState' });
     assert.equal(els['threads-result'].textContent, 'Network error: could not reach endpoint');
+    assert.equal(els['instagram-result'].textContent, 'Not logged in to Instagram: missing session cookies');
+    assert.equal(els['status-instagram'].dataset.ok, 'false');
     assert.match(els['threads-time'].textContent, /\d/);
     assert.equal(fetchCalls, 0);
   } finally {

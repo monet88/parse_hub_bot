@@ -37,7 +37,7 @@ _Avoid_: team account, shared login
 ### Credential synchronization
 
 **Cookie-requiring platform**:
-A **Supported platform** whose downloads need **Shared platform credentials**; currently Facebook and Threads.
+A **Supported platform** whose downloads need **Shared platform credentials**; currently Facebook, Threads, and Instagram.
 _Avoid_: login platform, cookie platform
 
 **Cookie sync**:

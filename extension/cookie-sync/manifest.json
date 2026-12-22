@@ -2,11 +2,13 @@
   "manifest_version": 3,
   "name": "Parse Hub Cookie Sync",
   "version": "1.0.0",
-  "description": "Submits Facebook and Threads session cookies to the local Cookie sync endpoint.",
+  "description": "Submits Facebook, Threads, and Instagram session cookies to the local Cookie sync endpoint.",
   "permissions": ["cookies", "alarms", "storage"],
   "host_permissions": [
     "https://*.facebook.com/*",
     "https://*.threads.com/*",
+    "https://instagram.com/*",
+    "https://www.instagram.com/*",
     "http://127.0.0.1/*"
   ],
   "incognito": "not_allowed",

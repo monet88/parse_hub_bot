@@ -25,11 +25,16 @@ const LEGACY_KEYS = Object.freeze(['token', 'endpointUrl']);
 
 const MESSAGE_TYPES = new Set(['getState', 'syncNow']);
 
-const runners = {
-  facebook: { running: false, pending: null, waiters: [] },
-  threads: { running: false, pending: null, waiters: [] },
-};
-const debounceTimers = { facebook: null, threads: null };
+const PLATFORM_LABELS = Object.freeze({
+  facebook: 'Facebook',
+  threads: 'Threads',
+  instagram: 'Instagram',
+});
+
+const runners = Object.fromEntries(
+  PLATFORMS.map((platform) => [platform, { running: false, pending: null, waiters: [] }]),
+);
+const debounceTimers = Object.fromEntries(PLATFORMS.map((platform) => [platform, null]));
 let writeChain = Promise.resolve();
 let alarmSetup = null;
 
@@ -89,10 +94,7 @@ async function readState() {
   const stored = await api.storage.local.get([KEYS.status]);
   const statusMap = stored[KEYS.status] && typeof stored[KEYS.status] === 'object' ? stored[KEYS.status] : {};
   return {
-    statuses: {
-      facebook: statusMap.facebook || null,
-      threads: statusMap.threads || null,
-    },
+    statuses: Object.fromEntries(PLATFORMS.map((platform) => [platform, statusMap[platform] || null])),
   };
 }
 
@@ -115,7 +117,8 @@ async function runOne(platform, force) {
 
   const { header, loggedIn } = collectPlatformCookies(platform, cookies, Date.now());
   if (!loggedIn) {
-    await safeStatus(platform, false, `Not logged in to ${platform === 'facebook' ? 'Facebook' : 'Threads'}: missing session cookies`);
+    const label = PLATFORM_LABELS[platform] || platform;
+    await safeStatus(platform, false, `Not logged in to ${label}: missing session cookies`);
     return;
   }
   if (!force && isSameAcceptedPayload(platform, header, stored[KEYS.accepted])) return;
@@ -219,15 +222,13 @@ api.runtime.onInstalled.addListener(() => {
 api.runtime.onStartup.addListener(() => {
   void cleanupLegacyConfig();
   ensureAlarm();
-  void requestSync('facebook', false);
-  void requestSync('threads', false);
+  for (const platform of PLATFORMS) void requestSync(platform, false);
 });
 
 api.alarms.onAlarm.addListener((alarm) => {
   if (!alarm || alarm.name !== ALARM_NAME) return;
   ensureAlarm();
-  void requestSync('facebook', false);
-  void requestSync('threads', false);
+  for (const platform of PLATFORMS) void requestSync(platform, false);
 });
 
 api.cookies.onChanged.addListener((info) => {

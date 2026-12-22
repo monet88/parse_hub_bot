@@ -142,6 +142,20 @@ test('loggedIn requires the platform session cookies with non-empty values', () 
   assert.equal(collectPlatformCookies('threads', [cookie({ name: 'csrftoken', value: 'c', domain: '.threads.com' })], NOW).loggedIn, false);
   assert.equal(collectPlatformCookies('threads', [cookie({ name: 'sessionid', value: 's', domain: '.threads.com' })], NOW).loggedIn, true);
   assert.equal(collectPlatformCookies('threads', [cookie({ name: 'sessionid', value: 's', domain: '.threads.com' }), cookie({ name: 'c_user', value: '42', domain: '.facebook.com' })], NOW).header, 'sessionid=s');
+
+  assert.equal(collectPlatformCookies('instagram', [cookie({ name: 'sessionid', value: '', domain: '.instagram.com' })], NOW).loggedIn, false);
+  assert.equal(collectPlatformCookies('instagram', [cookie({ name: 'ds_user_id', value: '123456', domain: '.instagram.com' })], NOW).loggedIn, false);
+  assert.equal(collectPlatformCookies('instagram', [cookie({ name: 'sessionid', value: 'ig-sid', domain: '.instagram.com' })], NOW).loggedIn, true);
+  assert.equal(collectPlatformCookies('instagram', [cookie({ name: 'sessionid', value: 'ig-sid', domain: 'www.instagram.com' })], NOW).loggedIn, true);
+  assert.equal(collectPlatformCookies('instagram', [cookie({ name: 'sessionid', value: 'ig-sid', domain: 'i.instagram.com' })], NOW).loggedIn, false);
+  assert.equal(
+    collectPlatformCookies('instagram', [
+      cookie({ name: 'sessionid', value: 'ig-sid', domain: '.instagram.com' }),
+      cookie({ name: 'ds_user_id', value: '123456', domain: 'www.instagram.com' }),
+      cookie({ name: 'c_user', value: '42', domain: '.facebook.com' }),
+    ], NOW).header,
+    'ds_user_id=123456; sessionid=ig-sid',
+  );
 });
 
 test('header order is deterministic code-unit order, not locale order', () => {
@@ -155,7 +169,7 @@ test('header order is deterministic code-unit order, not locale order', () => {
   assert.equal(header, 'A=2; Z=1; a=3; fr=5; xs=4');
 });
 
-test('UI-only cookies never contribute to the payload or logged-in state', () => {
+test('UI-only and Instagram volatile non-session cookies never contribute to payload or logged-in state', () => {
   const uiOnly = [
     cookie({ name: 'wd', value: 'window-size' }),
     cookie({ name: 'presence', value: 'active' }),
@@ -163,6 +177,32 @@ test('UI-only cookies never contribute to the payload or logged-in state', () =>
   ];
   assert.deepEqual(collectPlatformCookies('facebook', uiOnly, NOW), { header: '', loggedIn: false });
   assert.deepEqual(collectPlatformCookies('threads', uiOnly.map((c) => ({ ...c, domain: '.threads.com' })), NOW), { header: '', loggedIn: false });
+
+  const igVolatile = ['rur', 'csrftoken', 'wd', 'dpr', 'ig_nrcb', 'ps_l', 'ps_n'].map((name) => (
+    cookie({ name, value: `${name}-val`, domain: '.instagram.com' })
+  ));
+  assert.deepEqual(collectPlatformCookies('instagram', igVolatile, NOW), { header: '', loggedIn: false });
+
+  const igWithSession = collectPlatformCookies('instagram', [
+    ...igVolatile,
+    cookie({ name: 'sessionid', value: '123%3Asecret%3A1', domain: '.instagram.com', httpOnly: true }),
+    cookie({ name: 'ds_user_id', value: '123', domain: '.instagram.com' }),
+  ], NOW);
+  assert.deepEqual(igWithSession, {
+    header: 'ds_user_id=123; sessionid=123%3Asecret%3A1',
+    loggedIn: true,
+  });
+
+  // Threads still keeps csrftoken intact.
+  const threadsWithCsrf = collectPlatformCookies('threads', [
+    cookie({ name: 'sessionid', value: 't-sid', domain: '.threads.com' }),
+    cookie({ name: 'csrftoken', value: 't-csrf', domain: '.threads.com' }),
+    cookie({ name: 'wd', value: 't-wd', domain: '.threads.com' }),
+  ], NOW);
+  assert.deepEqual(threadsWithCsrf, {
+    header: 'csrftoken=t-csrf; sessionid=t-sid',
+    loggedIn: true,
+  });
 });
 
 test('platformForDomain and cookieChangePlatform match only root/www root-path default-store non-UI cookies', () => {
@@ -172,6 +212,14 @@ test('platformForDomain and cookieChangePlatform match only root/www root-path d
   assert.equal(platformForDomain('.www.facebook.com'), 'facebook');
   assert.equal(platformForDomain('.threads.com'), 'threads');
   assert.equal(platformForDomain('www.threads.com'), 'threads');
+  assert.equal(platformForDomain('.instagram.com'), 'instagram');
+  assert.equal(platformForDomain('instagram.com'), 'instagram');
+  assert.equal(platformForDomain('www.instagram.com'), 'instagram');
+  assert.equal(platformForDomain('.www.instagram.com'), 'instagram');
+  assert.equal(platformForDomain('.i.instagram.com'), null);
+  assert.equal(platformForDomain('m.instagram.com'), null);
+  assert.equal(platformForDomain('instagram.com.evil.test'), null);
+  assert.equal(platformForDomain('notinstagram.com'), null);
   assert.equal(platformForDomain('.m.facebook.com'), null);
   assert.equal(platformForDomain('m.facebook.com'), null);
   assert.equal(platformForDomain('facebook.com.evil.test'), null);
@@ -181,8 +229,24 @@ test('platformForDomain and cookieChangePlatform match only root/www root-path d
   for (const name of ['wd', 'presence', 'dpr']) {
     assert.equal(cookieChangePlatform(cookie({ name })), null, `${name} change must be ignored`);
   }
+  for (const name of ['rur', 'csrftoken', 'wd', 'dpr', 'ig_nrcb', 'ps_l', 'ps_n']) {
+    assert.equal(
+      cookieChangePlatform(cookie({ name, domain: '.instagram.com' })),
+      null,
+      `instagram ${name} change must be ignored`,
+    );
+    assert.equal(
+      cookieChangePlatform(cookie({ name, domain: 'www.instagram.com' })),
+      null,
+      `www.instagram.com ${name} change must be ignored`,
+    );
+  }
   assert.equal(cookieChangePlatform(cookie({ name: 'xs' })), 'facebook');
   assert.equal(cookieChangePlatform(cookie({ name: 'sessionid', domain: 'www.threads.com' })), 'threads');
+  assert.equal(cookieChangePlatform(cookie({ name: 'csrftoken', domain: '.threads.com' })), 'threads');
+  assert.equal(cookieChangePlatform(cookie({ name: 'sessionid', domain: '.instagram.com' })), 'instagram');
+  assert.equal(cookieChangePlatform(cookie({ name: 'sessionid', domain: 'www.instagram.com' })), 'instagram');
+  assert.equal(cookieChangePlatform(cookie({ name: 'sessionid', domain: '.i.instagram.com' })), null);
   assert.equal(cookieChangePlatform(cookie({ name: 'xs', domain: '.m.facebook.com' })), null);
   assert.equal(cookieChangePlatform(cookie({ name: 'xs', path: '/login' })), null);
   assert.equal(cookieChangePlatform(cookie({ name: 'xs', storeId: '1' })), null);
@@ -227,5 +291,41 @@ test('error sanitization strips control characters, redacts bearer values, and b
       'ds_user_id=123456; sessionid=123456%3Asupersecret%3Ashard',
     ),
     'HTTP 500: echo [redacted]',
+  );
+  // Percent-decoded (:) form of a raw (%3A) sessionid is redacted.
+  assert.equal(
+    describeHttpError(
+      422,
+      { message: 'rejected 123456:supersecret:shard and sessionid=123456:supersecret:shard' },
+      'ds_user_id=123456; sessionid=123456%3Asupersecret%3Ashard',
+    ),
+    'HTTP 422: rejected [redacted] and [redacted]',
+  );
+  // Percent-encoded (%3A) form of a raw (:) sessionid is redacted when raw value length >= 4.
+  assert.equal(
+    describeHttpError(
+      422,
+      { message: 'rejected 123456%3Asupersecret%3Ashard and sessionid=123456%3Asupersecret%3Ashard' },
+      'ds_user_id=123456; sessionid=123456:supersecret:shard',
+    ),
+    'HTTP 422: rejected [redacted] and [redacted]',
+  );
+  // Short raw values (< 4 chars) do not trigger standalone encodeURIComponent over-redaction.
+  assert.equal(
+    describeHttpError(
+      422,
+      { message: 'code %3A%3A failed' },
+      'short=::; sessionid=123456%3Asupersecret%3Ashard',
+    ),
+    'HTTP 422: code %3A%3A failed',
+  );
+  // Malformed percent sequences in cookie values never throw and still redact raw value.
+  assert.equal(
+    describeHttpError(
+      500,
+      { message: 'bad 100%ZZsecret value' },
+      'sessionid=100%ZZsecret',
+    ),
+    'HTTP 500: bad [redacted] value',
   );
 });

@@ -9,6 +9,7 @@ const ENDPOINT = 'http://127.0.0.1:8787/cookie-sync';
 const LEGACY_SECRET = 'legacy-secret-token';
 const FB_HEADER = 'c_user=42; datr=d-1; fr=fr-1; xs=xs-1';
 const THREADS_HEADER = 'csrftoken=csrf-1; sessionid=sid-1';
+const IG_HEADER = 'ds_user_id=99; sessionid=99%3Aigsecret%3A1';
 
 function makeCookie(overrides = {}) {
   return {
@@ -43,6 +44,20 @@ function threadsCookies(overrides = {}) {
   ];
 }
 
+function igCookies(overrides = {}) {
+  return [
+    makeCookie({ name: 'sessionid', value: overrides.sessionid ?? '99%3Aigsecret%3A1', domain: '.instagram.com', httpOnly: true }),
+    makeCookie({ name: 'ds_user_id', value: overrides.ds_user_id ?? '99', domain: '.instagram.com' }),
+    makeCookie({ name: 'rur', value: overrides.rur ?? 'rur-1', domain: '.instagram.com' }),
+    makeCookie({ name: 'csrftoken', value: overrides.csrftoken ?? 'ig-csrf-1', domain: '.instagram.com' }),
+    makeCookie({ name: 'wd', value: overrides.wd ?? 'ig-wd-1', domain: '.instagram.com' }),
+    makeCookie({ name: 'dpr', value: overrides.dpr ?? 'ig-dpr-1', domain: 'www.instagram.com' }),
+    makeCookie({ name: 'ig_nrcb', value: overrides.ig_nrcb ?? 'ig-nrcb-1', domain: '.instagram.com' }),
+    makeCookie({ name: 'ps_l', value: overrides.ps_l ?? 'ig-psl-1', domain: '.instagram.com' }),
+    makeCookie({ name: 'ps_n', value: overrides.ps_n ?? 'ig-psn-1', domain: '.instagram.com' }),
+  ];
+}
+
 function createEvent() {
   const listeners = [];
   return {
@@ -65,6 +80,7 @@ function createShared({ storage = {} } = {}) {
     cookies: {
       facebook: fbCookies(),
       threads: threadsCookies(),
+      instagram: igCookies(),
     },
     getAllCalls: [],
   };
@@ -158,6 +174,7 @@ function createChrome(shared = createShared()) {
         shared.getAllCalls.push(filter);
         if (filter && filter.domain === 'facebook.com') return structuredClone(shared.cookies.facebook);
         if (filter && filter.domain === 'threads.com') return structuredClone(shared.cookies.threads);
+        if (filter && filter.domain === 'instagram.com') return structuredClone(shared.cookies.instagram);
         return [];
       },
     },
@@ -228,8 +245,11 @@ test('manifest declares the exact MV3 permissions, hosts, incognito rule, and en
   assert.deepEqual(manifest.host_permissions, [
     'https://*.facebook.com/*',
     'https://*.threads.com/*',
+    'https://instagram.com/*',
+    'https://www.instagram.com/*',
     'http://127.0.0.1/*',
   ]);
+  assert.match(manifest.description, /Instagram/);
   assert.equal(manifest.incognito, 'not_allowed');
   assert.equal(manifest.background.service_worker, 'background.js');
   assert.equal(manifest.background.type, 'module');
@@ -266,7 +286,7 @@ test('registers all chrome listeners synchronously and creates the five-minute a
 
   events.onStartup.emit();
   await flushAsync();
-  assert.equal(fetchImpl.calls.length, 2, 'zero-config startup syncs both platforms');
+  assert.equal(fetchImpl.calls.length, 3, 'zero-config startup syncs all three platforms');
   assert.equal(shared.alarmCreates.length, 1);
 
   events.onInstalled.emit();
@@ -274,7 +294,7 @@ test('registers all chrome listeners synchronously and creates the five-minute a
   events.onAlarm.emit({ name: alarmName });
   await flushAsync();
   assert.equal(shared.alarmCreates.length, 1, 'existing alarm must not be recreated');
-  assert.equal(fetchImpl.calls.length, 2, 'automatic triggers skip already accepted payloads');
+  assert.equal(fetchImpl.calls.length, 3, 'automatic triggers skip already accepted payloads');
 
   const secondChrome = createChrome(shared);
   const secondFetch = createFetch();
@@ -311,7 +331,7 @@ test('cleans legacy token and endpoint keys on install and startup, preserving o
   assert.equal('token' in shared.storage, false);
   assert.equal('endpointUrl' in shared.storage, false);
   assert.equal(shared.storage.unrelated, 'keep-me');
-  assert.equal(fetchImpl.calls.length, 2);
+  assert.equal(fetchImpl.calls.length, 3);
   for (const call of fetchImpl.calls) {
     assert.equal(call.url, ENDPOINT);
     assert.deepEqual(call.options.headers, { 'Content-Type': 'application/json' });
@@ -338,10 +358,15 @@ test('startup posts each platform to the fixed loopback URL with JSON-only heade
   chrome.__events.onStartup.emit();
   await flushAsync();
 
-  assert.equal(fetchImpl.calls.length, 2);
-  assert.deepEqual(shared.getAllCalls, [{ domain: 'facebook.com' }, { domain: 'threads.com' }]);
+  assert.equal(fetchImpl.calls.length, 3);
+  assert.deepEqual(shared.getAllCalls, [
+    { domain: 'facebook.com' },
+    { domain: 'threads.com' },
+    { domain: 'instagram.com' },
+  ]);
   assert.equal(callsByPlatform(fetchImpl, 'facebook').length, 1);
   assert.equal(callsByPlatform(fetchImpl, 'threads').length, 1);
+  assert.equal(callsByPlatform(fetchImpl, 'instagram').length, 1);
 
   for (const call of fetchImpl.calls) {
     assert.equal(call.url, ENDPOINT);
@@ -359,8 +384,15 @@ test('startup posts each platform to the fixed loopback URL with JSON-only heade
     platform: 'threads',
     cookies: THREADS_HEADER,
   });
+  assert.deepEqual(callsByPlatform(fetchImpl, 'instagram')[0].body, {
+    platform: 'instagram',
+    cookies: IG_HEADER,
+  });
   const serializedBodies = JSON.stringify(fetchImpl.calls.map((call) => call.body));
-  for (const excluded of ['wd-1', 'presence-1', 'dpr-1', 'threads-ui']) {
+  for (const excluded of [
+    'wd-1', 'presence-1', 'dpr-1', 'threads-ui',
+    'rur-1', 'ig-csrf-1', 'ig-wd-1', 'ig-dpr-1', 'ig-nrcb-1', 'ig-psl-1', 'ig-psn-1',
+  ]) {
     assert.equal(serializedBodies.includes(excluded), false);
   }
 
@@ -368,8 +400,9 @@ test('startup posts each platform to the fixed loopback URL with JSON-only heade
   assert.deepEqual(shared.storage.lastAcceptedPayload, {
     facebook: FB_HEADER,
     threads: THREADS_HEADER,
+    instagram: IG_HEADER,
   });
-  for (const platform of ['facebook', 'threads']) {
+  for (const platform of ['facebook', 'threads', 'instagram']) {
     const status = shared.storage.syncStatus[platform];
     assert.deepEqual(Object.keys(status).sort(), ['at', 'message', 'ok']);
     assert.equal(status.ok, true);
@@ -395,8 +428,8 @@ test('request timeout leaves margin above the backend worst case of two sequenti
   } finally {
     AbortSignal.timeout = originalTimeout;
   }
-  assert.equal(fetchImpl.calls.length, 2);
-  assert.deepEqual(timeouts, [135000, 135000]);
+  assert.equal(fetchImpl.calls.length, 3);
+  assert.deepEqual(timeouts, [135000, 135000, 135000]);
 });
 
 test('automatic dedup survives restart and UI churn while manual Sync now always POSTs', async () => {
@@ -406,7 +439,7 @@ test('automatic dedup survives restart and UI churn while manual Sync now always
   await loadWorker({ chrome, fetchImpl });
   chrome.__events.onStartup.emit();
   await flushAsync();
-  assert.equal(fetchImpl.calls.length, 2);
+  assert.equal(fetchImpl.calls.length, 3);
   const alarmName = shared.alarmCreates[0].name;
 
   const restartedChrome = createChrome(shared);
@@ -436,20 +469,22 @@ test('automatic dedup survives restart and UI churn while manual Sync now always
   const manual = await restartedChrome.runtime.sendMessage({ type: 'syncNow' });
   assert.equal(manual.ok, true);
   assert.deepEqual(Object.keys(manual).sort(), ['ok', 'statuses']);
-  assert.equal(restartedFetch.calls.length, 2, 'Sync now must POST both platforms despite the cache');
+  assert.equal(restartedFetch.calls.length, 3, 'Sync now must POST all three platforms despite the cache');
   for (const call of restartedFetch.calls) {
     assert.equal(call.url, ENDPOINT);
     assert.deepEqual(call.options.headers, { 'Content-Type': 'application/json' });
   }
   assert.equal(callsByPlatform(restartedFetch, 'facebook')[0].body.cookies, FB_HEADER);
   assert.equal(callsByPlatform(restartedFetch, 'threads')[0].body.cookies, THREADS_HEADER);
+  assert.equal(callsByPlatform(restartedFetch, 'instagram')[0].body.cookies, IG_HEADER);
 
   restartedFetch.calls.length = 0;
   const manualAgain = await restartedChrome.runtime.sendMessage({ type: 'syncNow' });
   assert.equal(manualAgain.ok, true);
-  assert.equal(restartedFetch.calls.length, 2, 'every Sync now forces a fresh POST');
+  assert.equal(restartedFetch.calls.length, 3, 'every Sync now forces a fresh POST');
   assert.equal(JSON.stringify(manualAgain).includes('c_user=42'), false);
   assert.equal(JSON.stringify(manualAgain).includes('sessionid=sid-1'), false);
+  assert.equal(JSON.stringify(manualAgain).includes('igsecret'), false);
 });
 
 test('removed settings messages are ignored and legacy endpoint/token values cannot redirect or authenticate sync', async () => {
@@ -475,7 +510,7 @@ test('removed settings messages are ignored and legacy endpoint/token values can
 
   const response = await chrome.runtime.sendMessage({ type: 'syncNow' });
   assert.equal(response.ok, true);
-  assert.equal(fetchImpl.calls.length, 2);
+  assert.equal(fetchImpl.calls.length, 3);
   for (const call of fetchImpl.calls) {
     assert.equal(call.url, ENDPOINT);
     assert.deepEqual(call.options.headers, { 'Content-Type': 'application/json' });
@@ -565,9 +600,9 @@ test('runs platforms independently with one in-flight request each and coalesces
   const shared = createShared();
   const chrome = createChrome(shared);
   const fetchImpl = createFetch();
-  const pending = { facebook: [], threads: [] };
-  const active = { facebook: 0, threads: 0 };
-  const maxActive = { facebook: 0, threads: 0 };
+  const pending = { facebook: [], threads: [], instagram: [] };
+  const active = { facebook: 0, threads: 0, instagram: 0 };
+  const maxActive = { facebook: 0, threads: 0, instagram: 0 };
   fetchImpl.setHandler(async (url, options) => {
     const body = JSON.parse(options.body);
     const slot = deferred();
@@ -589,10 +624,13 @@ test('runs platforms independently with one in-flight request each and coalesces
     await flushAsync();
     assert.equal(pending.facebook.length, 1);
     assert.equal(pending.threads.length, 1);
+    assert.equal(pending.instagram.length, 1);
     assert.equal(maxActive.facebook, 1);
     assert.equal(maxActive.threads, 1);
+    assert.equal(maxActive.instagram, 1);
     assert.equal(pending.facebook[0].body.cookies, FB_HEADER);
     assert.equal(pending.threads[0].body.cookies, THREADS_HEADER);
+    assert.equal(pending.instagram[0].body.cookies, IG_HEADER);
 
     const xsCookie = shared.cookies.facebook.find((c) => c.name === 'xs');
     xsCookie.value = 'xs-2';
@@ -614,7 +652,7 @@ test('runs platforms independently with one in-flight request each and coalesces
     assert.equal(shared.storage.lastAcceptedPayload, undefined, 'failed response must not cache accepted payload');
     assert.equal(shared.storage.syncStatus.facebook, undefined, 'threads failure must not mark facebook failed');
     assert.equal(pending.facebook.length, 1);
-    assert.equal(fetchImpl.calls.length, 2);
+    assert.equal(fetchImpl.calls.length, 3);
 
     pending.facebook[0].slot.resolve(jsonResponse(200, { ok: true, platform: 'facebook', changed: true }));
     await flushAsync();
@@ -622,19 +660,23 @@ test('runs platforms independently with one in-flight request each and coalesces
     assert.equal(maxActive.facebook, 1, 'never more than one in-flight request per platform');
     assert.equal(pending.facebook[1].body.cookies.includes('xs=xs-3'), true);
     assert.equal(pending.facebook[1].body.cookies.includes('xs=xs-2'), false);
-    assert.equal(fetchImpl.calls.length, 3);
+    assert.equal(fetchImpl.calls.length, 4);
     assert.equal(shared.storage.lastAcceptedPayload.facebook, FB_HEADER);
     assert.equal(shared.storage.lastAcceptedPayload.threads, undefined);
 
     pending.facebook[1].slot.resolve(jsonResponse(200, { ok: true, platform: 'facebook', changed: true }));
+    pending.instagram[0].slot.resolve(jsonResponse(200, { ok: true, platform: 'instagram', changed: true }));
     await flushAsync();
     assert.equal(shared.storage.lastAcceptedPayload.facebook.includes('xs=xs-3'), true);
+    assert.equal(shared.storage.lastAcceptedPayload.instagram, IG_HEADER);
     assert.equal(shared.storage.syncStatus.facebook.ok, true);
     assert.equal(shared.storage.syncStatus.facebook.message, 'Synced (updated)');
     assert.equal(shared.storage.syncStatus.threads.ok, false);
+    assert.equal(shared.storage.syncStatus.instagram.ok, true);
     assert.equal(maxActive.facebook, 1);
     assert.equal(maxActive.threads, 1);
-    assert.equal(fetchImpl.calls.length, 3);
+    assert.equal(maxActive.instagram, 1);
+    assert.equal(fetchImpl.calls.length, 4);
   } finally {
     t.mock.timers.reset();
   }
@@ -650,6 +692,13 @@ test('sanitizes network, timeout, and non-2xx errors without caching or leaking 
     if (mode === 'network') {
       if (body.platform === 'facebook') {
         throw new TypeError(`Failed to fetch ${ENDPOINT} ${body.cookies}`);
+      }
+      if (body.platform === 'instagram') {
+        return jsonResponse(422, {
+          ok: false,
+          error: 'invalid_session',
+          message: 'rejected 99:igsecret:1 and 99%3Aigsecret%3A1',
+        });
       }
       return jsonResponse(401, {
         ok: false,
@@ -674,13 +723,15 @@ test('sanitizes network, timeout, and non-2xx errors without caching or leaking 
   await loadWorker({ chrome, fetchImpl });
   chrome.__events.onStartup.emit();
   await flushAsync();
-  assert.equal(fetchImpl.calls.length, 2);
+  assert.equal(fetchImpl.calls.length, 3);
   assert.equal(shared.storage.syncStatus.facebook.ok, false);
   assert.equal(shared.storage.syncStatus.facebook.message, 'Network error: could not reach endpoint');
   assert.equal(shared.storage.syncStatus.threads.ok, false);
   assert.equal(shared.storage.syncStatus.threads.message, 'HTTP 401: rejected Bearer [redacted] cookie [redacted]');
+  assert.equal(shared.storage.syncStatus.instagram.ok, false);
+  assert.equal(shared.storage.syncStatus.instagram.message, 'HTTP 422: rejected [redacted] and [redacted]');
   const serializedStatus = JSON.stringify(shared.storage.syncStatus);
-  for (const secret of ['SECRET', 'csrf-1', 'sid-1', 'xs-1']) {
+  for (const secret of ['SECRET', 'csrf-1', 'sid-1', 'xs-1', 'igsecret']) {
     assert.equal(serializedStatus.includes(secret), false, `status leaked ${secret}`);
   }
   assert.equal(shared.storage.lastAcceptedPayload, undefined);
@@ -694,8 +745,8 @@ test('sanitizes network, timeout, and non-2xx errors without caching or leaking 
   fetchImpl.calls.length = 0;
   mode = 'html';
   await chrome.runtime.sendMessage({ type: 'syncNow' });
-  assert.equal(fetchImpl.calls.length, 2);
-  for (const platform of ['facebook', 'threads']) {
+  assert.equal(fetchImpl.calls.length, 3);
+  for (const platform of ['facebook', 'threads', 'instagram']) {
     assert.equal(shared.storage.syncStatus[platform].ok, false);
     assert.equal(shared.storage.syncStatus[platform].message, 'HTTP 500');
   }
@@ -725,9 +776,11 @@ test('sanitizes network, timeout, and non-2xx errors without caching or leaking 
   assert.equal(good.statuses.facebook.ok, true);
   assert.equal(good.statuses.facebook.message, 'Synced (unchanged)');
   assert.equal(good.statuses.threads.ok, true);
+  assert.equal(good.statuses.instagram.ok, true);
   assert.deepEqual(shared.storage.lastAcceptedPayload, {
     facebook: FB_HEADER,
     threads: THREADS_HEADER,
+    instagram: IG_HEADER,
   });
 });
 
@@ -735,6 +788,7 @@ test('logged out skips POST and never caches accepted payloads', async () => {
   const shared = createShared();
   shared.cookies.facebook = fbCookies().filter((c) => c.name !== 'c_user');
   shared.cookies.threads = threadsCookies().filter((c) => c.name !== 'sessionid');
+  shared.cookies.instagram = igCookies().filter((c) => c.name !== 'sessionid');
   const chrome = createChrome(shared);
   const fetchImpl = createFetch();
   await loadWorker({ chrome, fetchImpl });
@@ -743,35 +797,43 @@ test('logged out skips POST and never caches accepted payloads', async () => {
   await flushAsync();
   assert.equal(fetchImpl.calls.length, 0, 'logged-out snapshots must not be posted');
   assert.equal(shared.storage.lastAcceptedPayload, undefined);
-  for (const platform of ['facebook', 'threads']) {
+  for (const platform of ['facebook', 'threads', 'instagram']) {
     assert.equal(shared.storage.syncStatus[platform].ok, false);
     assert.match(shared.storage.syncStatus[platform].message, /Not logged in/);
     assert.equal(shared.storage.syncStatus[platform].message.includes('xs-1'), false);
     assert.equal(shared.storage.syncStatus[platform].message.includes('sid-1'), false);
+    assert.equal(shared.storage.syncStatus[platform].message.includes('igsecret'), false);
   }
+  assert.match(shared.storage.syncStatus.instagram.message, /Not logged in to Instagram/);
 
   shared.cookies.facebook = fbCookies();
   shared.cookies.threads = threadsCookies();
+  shared.cookies.instagram = igCookies();
   const first = await chrome.runtime.sendMessage({ type: 'syncNow' });
   assert.equal(first.statuses.facebook.ok, true);
   assert.equal(first.statuses.threads.ok, true);
-  assert.equal(fetchImpl.calls.length, 2);
+  assert.equal(first.statuses.instagram.ok, true);
+  assert.equal(fetchImpl.calls.length, 3);
   assert.deepEqual(shared.storage.lastAcceptedPayload, {
     facebook: FB_HEADER,
     threads: THREADS_HEADER,
+    instagram: IG_HEADER,
   });
 
   fetchImpl.calls.length = 0;
   shared.cookies.facebook = fbCookies().filter((c) => c.name !== 'xs');
   const loggedOutFb = await chrome.runtime.sendMessage({ type: 'syncNow' });
-  assert.equal(fetchImpl.calls.length, 1, 'manual sync posts only the still-logged-in platform');
+  assert.equal(fetchImpl.calls.length, 2, 'manual sync posts only the still-logged-in platforms');
   assert.equal(callsByPlatform(fetchImpl, 'threads').length, 1);
+  assert.equal(callsByPlatform(fetchImpl, 'instagram').length, 1);
   assert.equal(callsByPlatform(fetchImpl, 'facebook').length, 0);
   assert.equal(loggedOutFb.statuses.facebook.ok, false);
   assert.match(loggedOutFb.statuses.facebook.message, /Not logged in/);
   assert.equal(loggedOutFb.statuses.threads.ok, true);
+  assert.equal(loggedOutFb.statuses.instagram.ok, true);
   assert.equal(shared.storage.lastAcceptedPayload.facebook, FB_HEADER, 'logged-out snapshot must not replace the last accepted payload');
   assert.equal(shared.storage.lastAcceptedPayload.threads, THREADS_HEADER);
+  assert.equal(shared.storage.lastAcceptedPayload.instagram, IG_HEADER);
   const serialized = JSON.stringify(loggedOutFb);
   for (const secret of ['c_user=42', 'xs-1', 'sessionid=sid-1', 'csrf-1', LEGACY_SECRET]) {
     assert.equal(serialized.includes(secret), false, `response leaked ${secret}`);
@@ -791,16 +853,70 @@ test('getState and syncNow responses expose only sanitized per-platform statuses
   for (const response of [state, synced]) {
     assert.deepEqual(Object.keys(response).sort(), ['ok', 'statuses']);
     assert.equal(response.ok, true);
-    assert.deepEqual(Object.keys(response.statuses).sort(), ['facebook', 'threads']);
-    for (const platform of ['facebook', 'threads']) {
+    assert.deepEqual(Object.keys(response.statuses).sort(), ['facebook', 'instagram', 'threads']);
+    for (const platform of ['facebook', 'threads', 'instagram']) {
       assert.deepEqual(Object.keys(response.statuses[platform]).sort(), ['at', 'message', 'ok']);
       assert.equal(response.statuses[platform].ok, true);
       assert.equal(response.statuses[platform].message, 'Synced (updated)');
       assert.equal(typeof response.statuses[platform].at, 'number');
     }
     const serialized = JSON.stringify(response);
-    for (const excluded of ['xs-1', 'sid-1', 'c_user=42', 'sessionid=sid-1', 'lastAcceptedPayload', 'endpointUrl', 'hasToken']) {
+    for (const excluded of ['xs-1', 'sid-1', 'igsecret', 'c_user=42', 'sessionid=sid-1', 'lastAcceptedPayload', 'endpointUrl', 'hasToken']) {
       assert.equal(serialized.includes(excluded), false, `response exposed ${excluded}`);
     }
+  }
+});
+
+test('instagram rapid volatile cookie churn, alarms, and worker restarts emit zero POSTs when sessionid is unchanged', async (t) => {
+  const shared = createShared();
+  const chrome = createChrome(shared);
+  const fetchImpl = createFetch();
+  fetchImpl.setHandler(async (url, options, call) => (
+    jsonResponse(200, { ok: true, platform: call.body.platform, changed: true })
+  ));
+  await loadWorker({ chrome, fetchImpl });
+  chrome.__events.onStartup.emit();
+  await flushAsync();
+  assert.equal(callsByPlatform(fetchImpl, 'instagram').length, 1);
+  assert.equal(callsByPlatform(fetchImpl, 'instagram')[0].body.cookies, IG_HEADER);
+  const alarmName = shared.alarmCreates[0].name;
+
+  const restartedChrome = createChrome(shared);
+  const restartedFetch = createFetch();
+  restartedFetch.setHandler(async (url, options, call) => (
+    jsonResponse(200, { ok: true, platform: call.body.platform, changed: true })
+  ));
+  await loadWorker({ chrome: restartedChrome, fetchImpl: restartedFetch });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const events = restartedChrome.__events;
+    const volatileNames = ['rur', 'csrftoken', 'wd', 'dpr', 'ig_nrcb', 'ps_l', 'ps_n'];
+    for (let round = 0; round < 3; round += 1) {
+      for (const name of volatileNames) {
+        const target = shared.cookies.instagram.find((c) => c.name === name);
+        target.value = `${name}-churn-${round}`;
+        events.onChanged.emit(changeEvent({ ...target }));
+      }
+    }
+    t.mock.timers.tick(15000);
+    await flushAsync();
+    assert.equal(restartedFetch.calls.length, 0, 'rapid Instagram volatile churn must emit zero POSTs');
+
+    events.onAlarm.emit({ name: alarmName });
+    events.onStartup.emit();
+    await flushAsync();
+    assert.equal(restartedFetch.calls.length, 0, 'alarm and restart must stay no-op after Instagram volatile churn');
+
+    // A real sessionid change on Instagram still debounces and POSTs without volatile cookies.
+    const igSession = shared.cookies.instagram.find((c) => c.name === 'sessionid');
+    igSession.value = '99%3Anewsecret%3A2';
+    events.onChanged.emit(changeEvent({ ...igSession }));
+    t.mock.timers.tick(4000);
+    await flushAsync();
+    assert.equal(restartedFetch.calls.length, 1);
+    assert.equal(restartedFetch.calls[0].body.platform, 'instagram');
+    assert.equal(restartedFetch.calls[0].body.cookies, 'ds_user_id=99; sessionid=99%3Anewsecret%3A2');
+  } finally {
+    t.mock.timers.reset();
   }
 });

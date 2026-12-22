@@ -1,17 +1,35 @@
 // Pure helpers shared by the service worker and its zero-dependency checks.
 
-export const PLATFORMS = Object.freeze(['facebook', 'threads']);
+export const PLATFORMS = Object.freeze(['facebook', 'threads', 'instagram']);
 
 export const UI_ONLY_COOKIES = new Set(['wd', 'presence', 'dpr']);
+
+export const INSTAGRAM_VOLATILE_COOKIES = new Set([
+  'rur',
+  'csrftoken',
+  'wd',
+  'dpr',
+  'ig_nrcb',
+  'ps_l',
+  'ps_n',
+]);
+
+export const PLATFORM_VOLATILE_COOKIES = Object.freeze({
+  facebook: UI_ONLY_COOKIES,
+  threads: UI_ONLY_COOKIES,
+  instagram: INSTAGRAM_VOLATILE_COOKIES,
+});
 
 export const REQUIRED_SESSION_COOKIES = Object.freeze({
   facebook: Object.freeze(['c_user', 'xs']),
   threads: Object.freeze(['sessionid']),
+  instagram: Object.freeze(['sessionid']),
 });
 
 export const PLATFORM_DOMAINS = Object.freeze({
   facebook: Object.freeze({ root: 'facebook.com', www: 'www.facebook.com' }),
   threads: Object.freeze({ root: 'threads.com', www: 'www.threads.com' }),
+  instagram: Object.freeze({ root: 'instagram.com', www: 'www.instagram.com' }),
 });
 
 export const COOKIE_SYNC_ENDPOINT = 'http://127.0.0.1:8787/cookie-sync';
@@ -26,11 +44,18 @@ export function platformForDomain(domain) {
   return null;
 }
 
+function isVolatileCookie(platform, name) {
+  const excluded = PLATFORM_VOLATILE_COOKIES[platform];
+  return Boolean(excluded && excluded.has(name));
+}
+
 export function cookieChangePlatform(cookie) {
   if (!cookie || typeof cookie !== 'object') return null;
-  if (typeof cookie.name !== 'string' || UI_ONLY_COOKIES.has(cookie.name)) return null;
+  if (typeof cookie.name !== 'string' || !cookie.name) return null;
   if (cookie.path !== '/' || cookie.storeId !== '0') return null;
-  return platformForDomain(cookie.domain);
+  const platform = platformForDomain(cookie.domain);
+  if (!platform || isVolatileCookie(platform, cookie.name)) return null;
+  return platform;
 }
 
 // Lower rank wins: root domain before www, then host-only before leading-dot.
@@ -48,7 +73,7 @@ export function collectPlatformCookies(platform, cookies, nowMs = Date.now()) {
 
   for (const cookie of Array.isArray(cookies) ? cookies : []) {
     if (!cookie || typeof cookie.name !== 'string' || cookie.name === '') continue;
-    if (UI_ONLY_COOKIES.has(cookie.name)) continue;
+    if (isVolatileCookie(platform, cookie.name)) continue;
     if (cookie.path !== '/' || cookie.storeId !== '0') continue;
     if (cookie.expirationDate != null && !(cookie.expirationDate > nowSeconds)) continue;
     if (typeof cookie.domain !== 'string') continue;
@@ -94,15 +119,42 @@ export function sanitizeErrorDetail(text, maxLength = 160) {
   return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength - 3)}...` : cleaned;
 }
 
+function safeDecodeURIComponent(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
 function redactCookieHeader(text, cookieHeader) {
   if (typeof text !== 'string' || typeof cookieHeader !== 'string' || !cookieHeader) return text;
   const tokens = new Set([cookieHeader]);
+  const decodedHeader = safeDecodeURIComponent(cookieHeader);
+  if (decodedHeader) tokens.add(decodedHeader);
   for (const pair of cookieHeader.split('; ')) {
     if (!pair) continue;
     tokens.add(pair);
     const separator = pair.indexOf('=');
+    const name = separator >= 0 ? pair.slice(0, separator) : '';
     const value = separator >= 0 ? pair.slice(separator + 1) : '';
-    if (value.length >= 4) tokens.add(value);
+    const decodedValue = value ? safeDecodeURIComponent(value) : null;
+    if (name && decodedValue && decodedValue !== value) {
+      tokens.add(`${name}=${decodedValue}`);
+    }
+    if (value.length >= 4) {
+      tokens.add(value);
+      if (decodedValue && decodedValue.length >= 4) {
+        tokens.add(decodedValue);
+      }
+      const encodedValue = encodeURIComponent(value);
+      if (encodedValue && encodedValue.length >= 4) {
+        tokens.add(encodedValue);
+      }
+      if (name && encodedValue && encodedValue !== value) {
+        tokens.add(`${name}=${encodedValue}`);
+      }
+    }
   }
   let cleaned = text;
   for (const token of [...tokens].filter(Boolean).sort((a, b) => b.length - a.length)) {

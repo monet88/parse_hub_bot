@@ -1,7 +1,7 @@
 // Popup only renders state and forwards actions; validation, storage writes,
 // cookie reads, and all network work stay in the background service worker.
 
-const PLATFORM_IDS = ['facebook', 'threads'];
+const PLATFORM_IDS = ['facebook', 'threads', 'instagram'];
 
 const els = {
   message: document.getElementById('message'),

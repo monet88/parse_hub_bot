@@ -1004,3 +1004,103 @@ def test_shortcut_job_manager_e2e_instagram_share_to_story_and_413(
             await manager.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_validate_instagram_story_cookie_rejects_anonymous_highlight_shell() -> None:
+    # Degraded anonymous Highlight HTML containing an empty connection shell without viewer markers
+    anon_html = _make_ssr_html(
+        {
+            "xdt_api__v1__feed__reels_media__connection": {
+                "edges": [{"node": {"id": "highlight:17895", "items": []}}]
+            }
+        },
+        viewer_id=None,
+    )
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, text=anon_html, request=req))
+    with pytest.raises(LoginRequiredError) as exc_info:
+        asyncio.run(
+            validate_instagram_story_cookie(
+                "https://www.instagram.com/stories/highlights/17895/",
+                cookie=COOKIE,
+                transport=transport,
+            )
+        )
+    assert exc_info.value.cookie is not None
+
+
+def test_select_target_reel_does_not_return_wrong_highlight_or_other_user_tray() -> None:
+    wrong_hl_html = _make_ssr_html(
+        {
+            "xdt_api__v1__feed__reels_media__connection": {
+                "edges": [{"node": {"id": "highlight:11111", "items": [_photo_item("1")]}}]
+            }
+        },
+        viewer_id="123456789",
+    )
+    with pytest.raises(ContentUnavailableError):
+        asyncio.run(
+            parse_instagram_story(
+                "https://www.instagram.com/stories/highlights/99999/",
+                cookie=COOKIE,
+                ssr_transport=httpx.MockTransport(lambda req: httpx.Response(200, text=wrong_hl_html, request=req)),
+            )
+        )
+
+    other_user_html = _make_ssr_html(
+        {
+            "xdt_api__v1__feed__reels_media": {
+                "reels_media": [{"user": {"username": "bob"}, "items": [_photo_item("2")]}]
+            }
+        },
+        viewer_id="123456789",
+    )
+    with pytest.raises(ContentUnavailableError):
+        asyncio.run(
+            parse_instagram_story(
+                "https://www.instagram.com/stories/alice/",
+                cookie=COOKIE,
+                ssr_transport=httpx.MockTransport(lambda req: httpx.Response(200, text=other_user_html, request=req)),
+            )
+        )
+
+
+def test_parse_instagram_story_does_not_record_success_before_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic import SecretStr
+
+    from services.cookie_health import CookieHealth
+
+    story_url = "https://www.instagram.com/stories/alice/101"
+    html = _make_ssr_html(
+        {
+            "xdt_api__v1__feed__reels_media": {
+                "reels_media": [{"user": {"username": "alice"}, "items": [_photo_item("101")]}]
+            }
+        },
+        viewer_id="123456789",
+    )
+
+    class FakeCfg:
+        def roll_cookie(self, platform_id: str) -> SecretStr | None:
+            return SecretStr(COOKIE) if platform_id == "instagram" else None
+
+        def roll_parser_proxy(self, platform_id: str) -> None:
+            return None
+
+    async def fake_parse_ig(url: str, *, cookie: Any = None, proxy: str | None = None) -> Any:
+        return await parse_instagram_story(
+            url,
+            cookie=cookie,
+            proxy=proxy,
+            ssr_transport=httpx.MockTransport(lambda req: httpx.Response(200, text=html, request=req)),
+        )
+
+    health = CookieHealth()
+    svc = ParseService()
+    monkeypatch.setattr("services.parser.pl_cfg", FakeCfg())
+    monkeypatch.setattr("services.parser.cookie_health", health)
+    monkeypatch.setattr("services.parser.parse_instagram_story", fake_parse_ig)
+
+    asyncio.run(svc.parse(story_url))
+    # Success must only be recorded by ParsePipeline after download completes.
+    assert health.get(COOKIE) is None
+

@@ -450,6 +450,10 @@ def _select_target_reel(reels: list[dict[str, Any]], target: InstagramStoryTarge
             reel_id = str(reel.get("id") or "").strip()
             if reel_id in expected_ids:
                 return reel
+        # Fall back only if a single unlabeled reel was returned without an id.
+        if len(reels) == 1 and not str(reels[0].get("id") or "").strip():
+            return reels[0]
+        return None
     if target.story_pk:
         for reel in reels:
             items = reel.get("items")
@@ -457,6 +461,7 @@ def _select_target_reel(reels: list[dict[str, Any]], target: InstagramStoryTarge
                 isinstance(it, dict) and _extract_item_pk(it) == target.story_pk for it in items
             ):
                 return reel
+        return None
     if target.username:
         for reel in reels:
             user = reel.get("user")
@@ -464,6 +469,12 @@ def _select_target_reel(reels: list[dict[str, Any]], target: InstagramStoryTarge
                 uname = str(user.get("username") or "").strip().lower()
                 if uname == target.username:
                     return reel
+        if len(reels) == 1:
+            user = reels[0].get("user")
+            has_uname = isinstance(user, dict) and bool(str(user.get("username") or "").strip())
+            if not has_uname:
+                return reels[0]
+        return None
     return reels[0]
 
 
@@ -572,9 +583,14 @@ async def validate_instagram_story_cookie(
     if not cookie_text:
         raise LoginRequiredError("Instagram Story 需要登录", cookie=None)
     try:
-        await _fetch_story_reel(target, cookie=cookie_text, proxy=proxy, transport=transport)
+        _reel, ssr = await _fetch_story_reel(target, cookie=cookie_text, proxy=proxy, transport=transport)
     except ContentUnavailableError:
         return
+    if not has_authenticated_instagram_viewer(ssr.html):
+        raise LoginRequiredError(
+            "Instagram Story 需要登录",
+            cookie=SecretCookie(cookie_text) if ssr.cookie_sent else None,
+        )
 
 
 def _select_story_items(

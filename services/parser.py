@@ -290,8 +290,6 @@ class ParseService:
                 result = await parse_instagram_story(canonical, cookie=cookie_value, proxy=proxy)
                 result.platform = Platform.INSTAGRAM
                 result.raw_url = canonical
-                if cookie_value:
-                    cookie_health.record_success(cookie_value, platform_id="instagram")
                 return result
             except Exception as e:
                 logger.warning(

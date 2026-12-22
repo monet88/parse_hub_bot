@@ -367,3 +367,30 @@ def test_redaction_module_has_no_core_imports_and_secret_models_hide_input() -> 
 
     for model in (BotSettings, Platform, PlatformsConfig, ShortcutTokensConfig):
         assert model.model_config.get("hide_input_in_errors") is True
+
+
+def test_short_cookie_value_encoded_does_not_corrupt_unrelated_urls() -> None:
+    # A 3-char cookie value like "1:2" encodes to 5-char "1%3A2" and must not scrub unrelated URLs.
+    out = redact_secrets("next=https://example.com/?t=1%3A2", extra_secrets=["wd=1:2"])
+    assert "1%3A2" in out
+
+
+def test_enqueued_loguru_sink_redacts_ephemeral_secret_synchronously() -> None:
+    import loguru
+
+    from log import formatter
+    from utils.redaction import ephemeral_redaction_secrets
+
+    captured: list[str] = []
+    sink_id = loguru.logger.add(captured.append, format=formatter, enqueue=True)
+    secret = "ig_ephemeral_998877%3Atoken"
+    try:
+        with ephemeral_redaction_secrets(f"sessionid={secret}"):
+            loguru.logger.warning(f"validation error for {secret} and ig_ephemeral_998877:token")
+        loguru.logger.complete()
+    finally:
+        loguru.logger.remove(sink_id)
+
+    joined = "\n".join(captured)
+    assert "ig_ephemeral_998877" not in joined
+    assert "[REDACTED]" in joined

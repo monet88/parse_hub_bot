@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 logger: "Logger" = loguru.logger.bind(name="Main")
 
 
-def formatter(record: Any) -> str:
+def _redact_record(record: Any) -> None:
     record["extra"].setdefault("name", "UNNAMED")
     exception = record.get("exception")
     exc_obj = exception[1] if exception and len(exception) > 1 else None
@@ -24,6 +24,10 @@ def formatter(record: Any) -> str:
         rendered = "".join(traceback.format_exception(*exception))
         record["message"] += "\n" + redact_secrets(rendered, extra_secrets).rstrip()
         record["exception"] = None
+
+
+def formatter(record: Any) -> str:
+    _redact_record(record)
 
     rid = record["extra"].get("req_id")
     if rid:
@@ -45,6 +49,7 @@ def formatter(record: Any) -> str:
 
 
 def setup_logging(debug: bool = False) -> None:
+    loguru.logger.configure(patcher=_redact_record)
     logger.remove()
 
     level = "DEBUG" if debug else "INFO"

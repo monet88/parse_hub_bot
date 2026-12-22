@@ -136,7 +136,7 @@ def _cookie_tokens(cookie: str) -> set[str]:
             encoded = quote(value, safe="")
             if encoded and encoded != value:
                 tokens.add(f"{name}={encoded}")
-                if len(encoded) >= 4:
+                if len(value) >= 4 and len(encoded) >= 4:
                     tokens.add(encoded)
     return tokens
 

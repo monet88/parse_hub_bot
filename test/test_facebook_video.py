@@ -699,7 +699,7 @@ def test_pipeline_retries_generic_download_failure_then_records_one_failure(
     async def fake_download(path: Any = None, **kwargs: Any) -> DownloadResult:
         nonlocal calls
         calls += 1
-        raise DownloadError("boom")
+        raise DownloadError("boom", cookie=SecretCookie(COOKIE))
 
     result.download = fake_download
     out, reporter = run_pipeline(monkeypatch, result, health)
@@ -965,7 +965,7 @@ def test_pipeline_retries_transient_content_unavailable_error(monkeypatch: pytes
     async def fake_download(path: Any = None, **kwargs: Any) -> DownloadResult:
         nonlocal calls
         calls += 1
-        raise ContentUnavailableError("Service Unavailable")
+        raise ContentUnavailableError("Service Unavailable", cookie=SecretCookie(COOKIE))
 
     result.download = fake_download
     out, _ = run_pipeline(monkeypatch, result, health)

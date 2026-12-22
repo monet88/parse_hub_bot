@@ -76,7 +76,7 @@ def _configured_cookie_strings() -> list[str]:
 def _cookie_tokens(cookie: str) -> set[str]:
     tokens = {cookie}
     decoded_cookie = unquote(cookie)
-    if decoded_cookie and decoded_cookie != cookie:
+    if decoded_cookie and decoded_cookie != cookie and len(decoded_cookie) >= 4:
         tokens.add(decoded_cookie)
     try:
         normalized = SecretCookie.normalize_cookie(cookie) or {}

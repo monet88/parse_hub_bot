@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +25,10 @@ from services.parser import ParseService
 from services.pipeline import ParsePipeline
 from services.story_media import (
     MAX_MPD_BYTES,
+    DashRepresentation,
+    DashSelection,
     build_ffmpeg_mux_cmd,
+    download_and_mux_dash,
     download_cdn_file,
     is_allowed_cdn_url,
     mux_dash_streams,
@@ -163,6 +168,20 @@ def test_parse_dash_mpd_skips_segment_template_and_list_but_allows_segment_base_
     assert sel.video.is_8bit_h264 is True
     assert sel.audio is None
 
+    # Period-level SegmentTemplate is skipped cleanly
+    mpd_period_template = """<MPD>
+      <Period>
+        <SegmentTemplate media="seg-$Number$.m4s"/>
+        <AdaptationSet mimeType="video/mp4">
+          <Representation bandwidth="5000000" width="1080" height="1920" codecs="avc1.640028">
+            <BaseURL>https://video.xx.fbcdn.net/period_template.mp4</BaseURL>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"""
+    with pytest.raises(ParseError, match="No valid video representation"):
+        parse_dash_mpd(mpd_period_template)
+
 
 def test_parse_dash_mpd_prefers_8bit_h264_over_10bit_or_vp9_and_falls_back_when_absent() -> None:
     mpd_mixed = """<MPD><Period><AdaptationSet mimeType="video/mp4">
@@ -207,6 +226,11 @@ def test_parse_dash_mpd_prefers_8bit_h264_over_10bit_or_vp9_and_falls_back_when_
         "https://evil.example/v.mp4",
         "https://evilfbcdn.net/v.mp4",
         "https://fbcdn.net.evil.com/v.mp4",
+        "https://fbcdn.net/v.mp4",
+        "https://fbsbx.com/v.mp4",
+        "https://cdninstagram.com/v.mp4",
+        "https://video.xx.fbcdn.net:8443/v.mp4",
+        "https://video.xx.fbcdn.net:99999/v.mp4",
         "https://video.xx.fbcdn.net/v.mp4?bytestart=0&byteend=999",
         "https://video.xx.fbcdn.net/v.mp4?ByteEnd=999",
         "https://user:pass@video.xx.fbcdn.net/v.mp4",
@@ -296,6 +320,129 @@ def test_download_cdn_file_enforces_max_bytes_and_cleans_partial(tmp_path: Path)
             )
         )
     assert list(tmp_path.iterdir()) == []
+
+
+def test_download_cdn_file_forwards_proxy_strips_set_cookie_and_shields_write_on_cancel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured_proxies: list[str | None] = []
+    seen_headers: list[dict[str, str]] = []
+    real_async_client = httpx.AsyncClient
+
+    def spy_async_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        captured_proxies.append(kwargs.get("proxy"))
+        kwargs["proxy"] = None
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", spy_async_client)
+
+    def redirect_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append({k.lower(): v for k, v in request.headers.items()})
+        if request.url.host == "video.xx.fbcdn.net":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://scontent.cdninstagram.com/final.mp4",
+                    "Set-Cookie": "tracker=leak123; Domain=.cdninstagram.com; Path=/",
+                },
+            )
+        return httpx.Response(200, content=b"clean-payload")
+
+    dest = tmp_path / "proxied.mp4"
+    asyncio.run(
+        download_cdn_file(
+            "https://video.xx.fbcdn.net/start.mp4",
+            dest,
+            proxy="http://127.0.0.1:8080",
+            transport=httpx.MockTransport(redirect_handler),
+        )
+    )
+    assert captured_proxies == ["http://127.0.0.1:8080"]
+    assert len(seen_headers) == 2
+    assert "cookie" not in seen_headers[1]
+    assert dest.read_bytes() == b"clean-payload"
+
+    # Cancellation during in-flight write waits for write thread before closing/unlinking
+    write_started = threading.Event()
+    write_finished = threading.Event()
+
+    def slow_write(file_obj: Any, chunk: bytes) -> None:
+        write_started.set()
+        time.sleep(0.05)
+        file_obj.write(chunk)
+        write_finished.set()
+
+    monkeypatch.setattr("services.story_media._write_chunk_sync", slow_write)
+
+    cancel_dir = tmp_path / "cancel_case"
+    cancel_dir.mkdir()
+
+    async def run_cancel() -> None:
+        task = asyncio.create_task(
+            download_cdn_file(
+                "https://video.xx.fbcdn.net/slow.mp4",
+                cancel_dir / "out.mp4",
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=b"chunk-data")),
+            )
+        )
+        while not write_started.is_set():
+            await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run_cancel())
+    assert write_finished.is_set()
+    assert list(cancel_dir.iterdir()) == []
+
+
+def test_download_and_mux_dash_rejects_video_size_at_or_above_max_bytes(tmp_path: Path) -> None:
+    audio_requested = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal audio_requested
+        if "audio.m4a" in str(request.url):
+            audio_requested = True
+            return httpx.Response(200, content=b"a")
+        return httpx.Response(200, content=b"v" * 16)
+
+    selection = DashSelection(
+        video=DashRepresentation(
+            url="https://video.xx.fbcdn.net/video.mp4",
+            mime_type="video/mp4",
+            codecs="avc1.640028",
+            width=720,
+            height=1280,
+            bandwidth=1000,
+            is_video=True,
+            is_audio=False,
+            is_8bit_h264=True,
+            is_aac=False,
+        ),
+        audio=DashRepresentation(
+            url="https://scontent.cdninstagram.com/audio.m4a",
+            mime_type="audio/mp4",
+            codecs="mp4a.40.2",
+            width=0,
+            height=0,
+            bandwidth=128,
+            is_video=False,
+            is_audio=True,
+            is_8bit_h264=False,
+            is_aac=True,
+        ),
+    )
+
+    with pytest.raises(DownloadError, match="maximum allowed size"):
+        asyncio.run(
+            download_and_mux_dash(
+                selection,
+                tmp_path / "muxed.mp4",
+                max_bytes=16,
+                transport=httpx.MockTransport(handler),
+            )
+        )
+    assert audio_requested is False
 
 
 # ── 3. ffmpeg muxer ────────────────────────────────────────────────────────────
@@ -411,6 +558,76 @@ def test_mux_dash_streams_waits_for_process_before_rmtree_and_redacts_stderr(
     assert "Bearer [REDACTED]" in logged
 
 
+def test_mux_dash_streams_cancellation_drains_stderr_and_removes_work_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    stderr_finished = False
+    removed_dirs: list[Path] = []
+    term_started = asyncio.Event()
+
+    class HangingStderr:
+        async def read(self, n: int = 4096) -> bytes:
+            nonlocal stderr_finished
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                stderr_finished = True
+                events.append("stderr_drained")
+                raise
+            return b""
+
+    class HangingProc:
+        def __init__(self) -> None:
+            self.pid = 51515
+            self.returncode: int | None = None
+            self.stderr = HangingStderr()
+
+        async def wait(self) -> int:
+            if self.returncode is None:
+                await asyncio.sleep(10)
+            events.append("proc.wait")
+            return self.returncode or 0
+
+        def kill(self) -> None:
+            events.append("proc.kill")
+            self.returncode = -9
+
+    async def fake_terminate(proc: Any) -> None:
+        term_started.set()
+        events.append("terminate_started")
+        await asyncio.sleep(10)
+
+    async def fake_rmtree(path: Path) -> None:
+        removed_dirs.append(path)
+        events.append("rmtree")
+
+    proc = HangingProc()
+
+    async def fake_exec(*cmd: str, **kwargs: Any) -> Any:
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("services.story_media._terminate_process_tree", fake_terminate)
+    monkeypatch.setattr("services.story_media._rmtree_shielded", fake_rmtree)
+
+    async def run_cancel() -> None:
+        task = asyncio.create_task(
+            mux_dash_streams(tmp_path / "v.mp4", tmp_path / "out.mp4", timeout=0.02, wait_timeout=1.0)
+        )
+        await term_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run_cancel())
+    assert stderr_finished is True
+    assert "proc.kill" in events
+    assert "stderr_drained" in events
+    assert "rmtree" in events
+    assert len(removed_dirs) == 1
+
+
 # ── 4. Hardened SSR fetch & JSON extraction ────────────────────────────────────
 
 
@@ -423,6 +640,8 @@ def test_ssr_allowlist_cookie_jar_charset_fallback_and_size_cap() -> None:
 
     for bad in (
         "http://www.instagram.com/stories/u/1/",
+        "https://www.instagram.com:8443/stories/u/1/",
+        "https://www.instagram.com:99999/stories/u/1/",
         "https://127.0.0.1/stories/u/1/",
         "https://10.0.0.1/stories/u/1/",
         "https://evilinstagram.com/stories/u/1/",
@@ -528,6 +747,40 @@ def test_ssr_script_prefilter_xssi_and_bounded_json_walk(monkeypatch: pytest.Mon
     assert len(nodes) == 10
 
 
+def test_ssr_rejects_disallowed_redirects_empty_cookie_sent_false_and_handles_deep_json() -> None:
+    ig_allowlist = HostAllowlist(domain_suffixes=frozenset({"*.instagram.com"}))
+
+    # Disallowed redirect target is rejected
+    def bad_redirect_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://evil.example/steal"})
+
+    with pytest.raises(InvalidUrlError):
+        asyncio.run(
+            fetch_ssr_html(
+                "https://www.instagram.com/stories/u/1/",
+                allowlist=ig_allowlist,
+                transport=httpx.MockTransport(bad_redirect_handler),
+            )
+        )
+
+    # Empty-normalizing cookie keeps cookie_sent=False
+    res_empty = asyncio.run(
+        fetch_ssr_html(
+            "https://www.instagram.com/stories/u/1/",
+            allowlist=ig_allowlist,
+            cookie="   ",
+            cookie_domain=".instagram.com",
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=b"<html>ok</html>")),
+        )
+    )
+    assert res_empty.cookie_sent is False
+
+    # Deeply nested JSON script does not crash with RecursionError
+    deep_html = f'<script>{"[" * 5000}{"]" * 5000}</script><script>{{"ok": 1}}</script>'
+    payloads = extract_script_json_payloads(deep_html)
+    assert {"ok": 1} in payloads
+
+
 # ── 5. Generalized pipeline cookie health, empty-pool seeding, get_raw_url ─────
 
 
@@ -614,7 +867,7 @@ def test_pipeline_generalized_selected_cookie_health_for_instagram(
     assert stat2 is not None and stat2.fail_streak == 1
     assert health2.last_failed_url("instagram") == story_url
 
-    # 3. Expired/non-auth ContentUnavailableError records 1 failure without updating last_failed_url
+    # 3. Expired/non-auth ContentUnavailableError and cookie-less CDN errors do NOT penalize cookie
     health3 = CookieHealth()
     calls3 = 0
     res_exp = _FakeInstagramStoryResult(story_url, ig_cookie)
@@ -628,9 +881,31 @@ def test_pipeline_generalized_selected_cookie_health_for_instagram(
     out3, _ = _run_custom_pipeline(monkeypatch, res_exp, health3, tmp_path)
     assert out3 is None
     assert calls3 == 3
-    stat3 = health3.get(ig_cookie)
-    assert stat3 is not None and stat3.fail_streak == 1
+    assert health3.get(ig_cookie) is None
     assert health3.last_failed_url("instagram") is None
+
+    res_cdn = _FakeInstagramStoryResult(story_url, ig_cookie)
+
+    async def cdn_dl(path: Any = None, **kwargs: Any) -> DownloadResult:
+        raise DownloadError("CDN download failed (HTTP 503)")
+
+    res_cdn.download = cdn_dl
+    out_cdn, _ = _run_custom_pipeline(monkeypatch, res_cdn, health3, tmp_path)
+    assert out_cdn is None
+    assert health3.get(ig_cookie) is None
+    assert health3.last_failed_url("instagram") is None
+
+    # 4. Empty-pool LoginRequiredError in pipeline seeds last_failed_url
+    health4 = CookieHealth()
+    res_empty_pool = _FakeInstagramStoryResult(story_url, None)
+
+    async def empty_pool_login(path: Any = None, **kwargs: Any) -> DownloadResult:
+        raise LoginRequiredError("login required")
+
+    res_empty_pool.download = empty_pool_login
+    out4, _ = _run_custom_pipeline(monkeypatch, res_empty_pool, health4, tmp_path)
+    assert out4 is None
+    assert health4.last_failed_url("instagram") == story_url
 
 
 def test_empty_cookie_pool_seeds_last_failed_url_in_parse_service(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -734,3 +1009,6 @@ def test_redact_secrets_scrubs_both_percent_encoded_and_decoded_cookie_values() 
     assert "123456:abcdef:99" not in out
     assert "sessionid=" not in out
     assert "keep_colon=http://example.com:8080/path" in out
+
+    # Short encoded extra secret like "%3A" must not redact ":" in URLs/logs
+    assert redact_secrets("https://example.com:8080/path", ["%3A"]) == "https://example.com:8080/path"

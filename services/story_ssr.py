@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from parsehub.utils.helpers import UA, SecretCookie
 from services.story_media import host_matches_suffixes, is_ip_or_private_host
 
 MAX_SSR_HTML_BYTES = 15 * 1024 * 1024
+MAX_SCRIPT_JSON_BYTES = 4 * 1024 * 1024
 SSR_CHUNK_SIZE = 65536
 MAX_SSR_REDIRECT_HOPS = 5
 DEFAULT_SSR_TIMEOUT = 30.0
@@ -67,10 +69,13 @@ def validate_ssr_url(url: str, allowlist: HostAllowlist) -> str:
         raise InvalidUrlError("SSR URL 无效")
     try:
         parts = urlsplit(url)
+        port = parts.port
     except ValueError as exc:
         raise InvalidUrlError("SSR URL 无效") from exc
     if parts.scheme.lower() != "https":
         raise InvalidUrlError("SSR URL 必须使用 HTTPS")
+    if port not in (None, 443):
+        raise InvalidUrlError("SSR URL 仅允许默认 443 端口")
     if parts.username is not None or parts.password is not None:
         raise InvalidUrlError("SSR URL 不允许包含凭据")
     host = (parts.hostname or "").lower().rstrip(".")
@@ -115,6 +120,13 @@ def build_domain_cookie_jar(cookie: str | None, *, domain: str) -> httpx.Cookies
     return jar
 
 
+def _clone_cookie_jar(source: httpx.Cookies) -> httpx.Cookies:
+    cloned = httpx.Cookies()
+    for jar_cookie in source.jar:
+        cloned.jar.set_cookie(copy.copy(jar_cookie))
+    return cloned
+
+
 async def read_capped_html(response: httpx.Response, max_bytes: int = MAX_SSR_HTML_BYTES) -> str:
     """Stream-read an HTTP response body up to max_bytes with LookupError UTF-8 charset fallback."""
     content_length = response.headers.get("content-length")
@@ -156,7 +168,10 @@ async def fetch_ssr_html(
     if cookie and not cookie_domain:
         raise ValueError("cookie_domain is required when cookie is provided")
 
-    jar = build_domain_cookie_jar(cookie, domain=cookie_domain) if (cookie and cookie_domain) else httpx.Cookies()
+    base_jar = (
+        build_domain_cookie_jar(cookie, domain=cookie_domain) if (cookie and cookie_domain) else httpx.Cookies()
+    )
+    has_cookies = bool(base_jar)
     req_headers = dict(_DEFAULT_SSR_HEADERS)
     if headers:
         for key, value in headers.items():
@@ -169,7 +184,6 @@ async def fetch_ssr_html(
     cookie_sent = False
 
     async with httpx.AsyncClient(
-        cookies=jar,
         proxy=proxy,
         follow_redirects=False,
         timeout=timeout,
@@ -182,9 +196,10 @@ async def fetch_ssr_html(
                 raise InvalidUrlError("SSR 重定向循环")
             visited.add(visit_key)
             chain.append(current)
+            client.cookies = _clone_cookie_jar(base_jar)
 
             current_host = (urlsplit(current).hostname or "").lower().rstrip(".")
-            if cookie and cookie_domain and host_eligible_for_cookie_domain(current_host, cookie_domain):
+            if has_cookies and cookie_domain and host_eligible_for_cookie_domain(current_host, cookie_domain):
                 cookie_sent = True
 
             try:
@@ -212,8 +227,6 @@ async def fetch_ssr_html(
                             f"需要登录 (HTTP {status_code})",
                             cookie=SecretCookie(cookie) if (cookie and cookie_sent) else None,
                         )
-                    if status_code == 429 or status_code >= 500:
-                        raise ParseError(f"SSR 请求失败 (HTTP {status_code})")
                     if status_code >= 400:
                         raise ParseError(f"SSR 请求失败 (HTTP {status_code})")
 
@@ -282,6 +295,8 @@ def extract_script_json_payloads(
 
     payloads: list[Any] = []
     for raw_body in parser.scripts:
+        if len(raw_body) > MAX_SCRIPT_JSON_BYTES:
+            continue
         if keys and not any(key in raw_body for key in keys):
             continue
         cleaned = strip_xssi_prefix(raw_body)
@@ -289,7 +304,7 @@ def extract_script_json_payloads(
             continue
         try:
             payloads.append(json.loads(cleaned))
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             continue
         if len(payloads) >= max_payloads:
             break

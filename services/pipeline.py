@@ -18,6 +18,7 @@ from services import ParseService
 from services.cookie_health import cookie_health
 from services.media import ProcessedMedia, process_media_files
 from services.media import progress as fmt_progress
+from services.parser import _used_cookie
 from utils.helpers import to_list
 from utils.redaction import redact_error, redact_secrets
 
@@ -273,7 +274,7 @@ class ParsePipeline:
             selected_cookie = secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret)
 
         def record_download_failure(error: Exception) -> None:
-            if selected_cookie:
+            if selected_cookie and (isinstance(error, LoginRequiredError) or _used_cookie(error)):
                 cookie_health.record_failure(
                     p.id,
                     selected_cookie,
@@ -281,7 +282,7 @@ class ParsePipeline:
                     self._raw_url or self._url,
                     update_last_failed_url=isinstance(error, LoginRequiredError),
                 )
-            elif isinstance(error, LoginRequiredError):
+            elif not selected_cookie and isinstance(error, LoginRequiredError):
                 cookie_health.record_failed_url(p.id, self._raw_url or self._url)
 
         t_download = time.perf_counter()

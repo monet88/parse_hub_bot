@@ -23,6 +23,7 @@ from services.gallery_media import (
     _rmtree_shielded,
     _safe_unlink,
     _terminate_process_tree,
+    _track_cleanup_task,
 )
 from utils.redaction import redact_secrets
 
@@ -81,14 +82,14 @@ def is_ip_or_private_host(host: str) -> bool:
         return True
     candidate = clean[1:-1] if clean.startswith("[") and clean.endswith("]") else clean
     try:
-        ip = ipaddress.ip_address(candidate)
+        ipaddress.ip_address(candidate)
     except ValueError:
         return False
     # Reject all IP literals (including loopback, RFC1918/private, link-local, reserved, and public IPs).
-    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or True
+    return True
 
 
-def host_matches_suffixes(host: str, suffixes: frozenset[str]) -> bool:
+def host_matches_suffixes(host: str, suffixes: frozenset[str], *, require_subdomain: bool = False) -> bool:
     clean = (host or "").strip().lower().rstrip(".")
     if not clean or clean.startswith(".") or ".." in clean:
         return False
@@ -96,7 +97,10 @@ def host_matches_suffixes(host: str, suffixes: frozenset[str]) -> bool:
         suffix = raw_suffix.strip().lower().lstrip("*").lstrip(".").rstrip(".")
         if not suffix:
             continue
-        if clean == suffix or clean.endswith(f".{suffix}"):
+        if require_subdomain:
+            if clean.endswith(f".{suffix}"):
+                return True
+        elif clean == suffix or clean.endswith(f".{suffix}"):
             return True
     return False
 
@@ -112,16 +116,19 @@ def is_allowed_cdn_url(
         return False
     try:
         parts = urlsplit(url)
+        port = parts.port
     except ValueError:
         return False
     if parts.scheme.lower() != "https":
+        return False
+    if port not in (None, 443):
         return False
     if parts.username is not None or parts.password is not None:
         return False
     host = (parts.hostname or "").lower().rstrip(".")
     if is_ip_or_private_host(host):
         return False
-    if not host_matches_suffixes(host, allowed_suffixes):
+    if not host_matches_suffixes(host, allowed_suffixes, require_subdomain=True):
         return False
     if not allow_byte_range and parts.query:
         query_keys = {k.lower() for k, _ in parse_qsl(parts.query, keep_blank_values=True)}
@@ -244,6 +251,8 @@ def parse_dash_mpd(
     audios: list[DashRepresentation] = []
 
     for container, container_base in containers:
+        if _has_disallowed_segment_container(container):
+            continue
         for adaptation_set in _direct_children(container, "AdaptationSet"):
             if _has_disallowed_segment_container(adaptation_set):
                 continue
@@ -358,6 +367,7 @@ async def download_cdn_file(
                 if visit_key in visited:
                     raise DownloadError("CDN redirect loop detected")
                 visited.add(visit_key)
+                client.cookies.clear()
 
                 try:
                     async with client.stream("GET", current) as response:
@@ -395,7 +405,13 @@ async def download_cdn_file(
                                 total_bytes += len(chunk)
                                 if total_bytes > max_bytes:
                                     raise DownloadError("CDN file exceeds maximum allowed size")
-                                await asyncio.to_thread(_write_chunk_sync, out_file, chunk)
+                                write_task = asyncio.create_task(asyncio.to_thread(_write_chunk_sync, out_file, chunk))
+                                try:
+                                    await asyncio.shield(write_task)
+                                except asyncio.CancelledError:
+                                    with suppress(Exception):
+                                        await write_task
+                                    raise
 
                         if total_bytes == 0:
                             raise DownloadError("CDN returned empty response")
@@ -527,26 +543,41 @@ async def mux_dash_streams(
         os.replace(tmp_out, dest)
         return dest
     finally:
+        cancelled_exc: asyncio.CancelledError | None = None
         if stderr_task is not None and not stderr_task.done():
             stderr_task.cancel()
-        if proc is not None:
-            term_task = asyncio.create_task(_terminate_process_tree(proc))
-            term_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        if proc is not None and proc.returncode is None:
+            term_task = _track_cleanup_task(
+                asyncio.create_task(_terminate_process_tree(proc)),
+                label=f"terminate_ffmpeg({work_dir.name})",
+            )
             try:
                 await asyncio.shield(term_task)
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as exc:
+                cancelled_exc = exc
                 with suppress(ProcessLookupError, OSError):
                     proc.kill()
-                with suppress(Exception):
+            if proc.returncode is None:
+                try:
                     await asyncio.wait_for(proc.wait(), timeout=wait_timeout)
-                raise
-            finally:
-                if proc.returncode is None:
-                    with suppress(Exception):
-                        await asyncio.wait_for(proc.wait(), timeout=wait_timeout)
+                except asyncio.CancelledError as exc:
+                    if cancelled_exc is None:
+                        cancelled_exc = exc
+                except Exception:
+                    pass
         if stderr_task is not None:
-            await asyncio.gather(stderr_task, return_exceptions=True)
-        await _rmtree_shielded(work_dir)
+            try:
+                await asyncio.gather(stderr_task, return_exceptions=True)
+            except asyncio.CancelledError as exc:
+                if cancelled_exc is None:
+                    cancelled_exc = exc
+        try:
+            await _rmtree_shielded(work_dir)
+        except asyncio.CancelledError as exc:
+            if cancelled_exc is None:
+                cancelled_exc = exc
+        if cancelled_exc is not None:
+            raise cancelled_exc
 
 
 async def download_and_mux_dash(
@@ -575,7 +606,10 @@ async def download_and_mux_dash(
         )
         audio_file: Path | None = None
         if selection.audio is not None:
-            remaining = max(1, max_bytes - video_file.stat().st_size)
+            video_size = video_file.stat().st_size
+            if video_size >= max_bytes:
+                raise DownloadError("CDN file exceeds maximum allowed size")
+            remaining = max_bytes - video_size
             audio_file = await download_cdn_file(
                 selection.audio.url,
                 stage_dir / "audio.m4a",

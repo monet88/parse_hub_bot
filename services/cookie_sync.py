@@ -202,8 +202,8 @@ class CookieSyncService:
             selected = self._validation_urls(platform)
             if selected is None:
                 outcome: int | None = None
-                if platform == "instagram" and not self._has_invalid_configured_url("instagram"):
-                    outcome = await self._validate_instagram_session(normalized)
+                if platform in ("instagram", "facebook") and not self._has_invalid_configured_url(platform):
+                    outcome = await self._validate_session(platform, normalized)
                 if outcome is None:
                     return _error_result(
                         503,
@@ -259,9 +259,9 @@ class CookieSyncService:
             logger.info(f"cookie sync validation failed platform={platform} status={status}")
             return status
 
-    async def _validate_instagram_session(self, normalized: str) -> int | None:
+    async def _validate_session(self, platform: str, normalized: str) -> int | None:
         parse_service = self._get_parse_service()
-        probe = getattr(parse_service, "probe_instagram_session", None)
+        probe = getattr(parse_service, f"probe_{platform}_session", None)
         if probe is None:
             return None
         try:
@@ -272,7 +272,7 @@ class CookieSyncService:
                 status = classify_validation_error(exc)
             except Exception:
                 status = 503
-            logger.info(f"cookie sync validation failed platform=instagram status={status}")
+            logger.info(f"cookie sync validation failed platform={platform} status={status}")
             return status
 
     def _has_invalid_configured_url(self, platform: str) -> bool:

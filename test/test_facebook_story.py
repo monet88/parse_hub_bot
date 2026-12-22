@@ -31,7 +31,9 @@ from services.cookie_health import CookieHealth
 from services.facebook_story import (
     FacebookStoryPhotoParseResult,
     FacebookStoryVideoParseResult,
+    has_authenticated_facebook_viewer,
     parse_facebook_story,
+    probe_facebook_session,
 )
 from services.facebook_video import FacebookVideoParseResult
 from services.gallery_media import NormalizedGalleryItem
@@ -973,4 +975,52 @@ def test_relative_meta_refresh_login_raises_login_required_and_duration_fallback
     from parsehub.types import VideoRef
 
     assert isinstance(res.media, VideoRef) and res.media.duration == 15
+
+
+def test_has_authenticated_facebook_viewer_checks_positive_and_zero_markers() -> None:
+    assert has_authenticated_facebook_viewer('{"USER_ID":"123456","ACCOUNT_ID":"123456"}') is True
+    assert has_authenticated_facebook_viewer('{"USER_ID":"0","ACCOUNT_ID":"0"}') is False
+    assert has_authenticated_facebook_viewer('{"USER_ID":"123456","ACCOUNT_ID":"0"}') is False
+    assert has_authenticated_facebook_viewer('{"USER_ID":"123456","is_logged_in":false}') is False
+    assert has_authenticated_facebook_viewer("<html>anonymous shell</html>") is False
+    assert has_authenticated_facebook_viewer("") is False
+
+
+def test_probe_facebook_session_authed_and_redirects() -> None:
+    authed_html = '<html><script>{"USER_ID":"123456","ACCOUNT_ID":"123456"}</script></html>'
+    authed_transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, headers={"content-type": "text/html"}, text=authed_html)
+    )
+    assert asyncio.run(probe_facebook_session("c_user=123456; xs=tok", transport=authed_transport)) is True
+
+    anon_html = '<html><script>{"USER_ID":"0","ACCOUNT_ID":"0"}</script></html>'
+    anon_transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, headers={"content-type": "text/html"}, text=anon_html)
+    )
+    assert asyncio.run(probe_facebook_session("c_user=123456; xs=tok", transport=anon_transport)) is False
+
+    login_redirect = httpx.MockTransport(
+        lambda req: httpx.Response(302, headers={"location": "https://www.facebook.com/login.php"})
+    )
+    with pytest.raises(LoginRequiredError):
+        asyncio.run(probe_facebook_session("c_user=123456; xs=tok", transport=login_redirect))
+
+    root_redirect = httpx.MockTransport(
+        lambda req: httpx.Response(302, headers={"location": "https://www.facebook.com/"})
+    )
+    with pytest.raises(LoginRequiredError):
+        asyncio.run(probe_facebook_session("c_user=123456; xs=tok", transport=root_redirect))
+
+    meta_login = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            text='<meta http-equiv="refresh" content="0;url=/login.php">',
+        )
+    )
+    with pytest.raises(LoginRequiredError):
+        asyncio.run(probe_facebook_session("c_user=123456; xs=tok", transport=meta_login))
+
+    with pytest.raises(LoginRequiredError):
+        asyncio.run(probe_facebook_session("", transport=authed_transport))
 

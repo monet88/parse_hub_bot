@@ -2,6 +2,7 @@ name: parse_hub_bot
 
 services:
   bot:
+    container_name: parse_bot
     build: .
     image: parse_hub_bot:local
     restart: unless-stopped

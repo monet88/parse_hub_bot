@@ -894,3 +894,51 @@ def test_non_content_facebook_validation_url_is_treated_as_not_configured(
     assert result.status == 503 and result.error == "validation_not_configured"
     assert parse.calls == []
     assert cfg_service.edits == 0
+
+
+def test_facebook_zero_config_probe_replaces_and_rejects(tmp_path: Path) -> None:
+    from parsehub.errors import LoginRequiredError
+
+    class ProbingParseService(FakeParseService):
+        def __init__(self, *, authed: bool) -> None:
+            super().__init__()
+            self.authed = authed
+            self.probed: list[str] = []
+
+        async def probe_facebook_session(self, cookie: str) -> None:
+            self.probed.append(cookie)
+            if not self.authed:
+                raise LoginRequiredError("Facebook 需要登录")
+
+    config = make_config()
+    health = CookieHealth()
+    cfg_service = StubConfigService(config, health)
+    parse_ok = ProbingParseService(authed=True)
+    svc_ok = CookieSyncService(
+        parse_service=parse_ok,
+        config_service=cfg_service,
+        health=health,
+        settings=make_settings(tmp_path, {}),
+        config=config,
+    )
+    ok_res = asyncio.run(svc_ok.handle_payload({"platform": "facebook", "cookies": CANDIDATE_RAW}))
+    assert ok_res.status == 200 and ok_res.ok and ok_res.changed is True
+    assert parse_ok.probed == [CANDIDATE]
+    assert parse_ok.calls == []
+    assert cfg_service.edits == 1
+
+    config2 = make_config()
+    health2 = CookieHealth()
+    cfg_service2 = StubConfigService(config2, health2)
+    parse_bad = ProbingParseService(authed=False)
+    svc_bad = CookieSyncService(
+        parse_service=parse_bad,
+        config_service=cfg_service2,
+        health=health2,
+        settings=make_settings(tmp_path, {}),
+        config=config2,
+    )
+    bad_res = asyncio.run(svc_bad.handle_payload({"platform": "facebook", "cookies": CANDIDATE_RAW}))
+    assert bad_res.status == 422 and bad_res.error == "validation_rejected"
+    assert parse_bad.probed == [CANDIDATE]
+    assert cfg_service2.edits == 0

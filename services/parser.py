@@ -19,6 +19,7 @@ from utils.redaction import redact_error, redact_secrets
 
 from .cookie_health import cookie_health
 from .facebook_story import parse_facebook_story
+from .facebook_story import probe_facebook_session as _probe_facebook_session
 from .facebook_url import (
     canonicalize_facebook_url,
     is_facebook_story_url,
@@ -360,6 +361,13 @@ class ParseService:
             raise failed.error
         if record_health:
             cookie_health.record_success(cookie, platform_id=p.id)
+
+    async def probe_facebook_session(self, cookie: str) -> None:
+        """Metadata-only authenticated viewer check for zero-config Facebook Cookie Sync."""
+        proxy = pl_cfg.roll_parser_proxy("facebook")
+        is_authed = await _probe_facebook_session(cookie, proxy=proxy)
+        if not is_authed:
+            raise LoginRequiredError("Facebook 需要登录", cookie=SecretCookie(cookie))
 
     async def probe_instagram_session(self, cookie: str) -> None:
         """Metadata-only authenticated viewer check for zero-config Instagram Cookie Sync."""

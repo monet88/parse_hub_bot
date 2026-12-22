@@ -607,6 +607,65 @@ async def _fetch_story_node(
     return story_node
 
 
+_FB_ZERO_USER_ID_RE = re.compile(r'"(?:USER_ID|ACCOUNT_ID)"\s*:\s*"0"')
+_FB_LOGGED_OUT_RE = re.compile(r'"is_logged_in"\s*:\s*false\b', re.IGNORECASE)
+_FB_NONZERO_USER_ID_RE = re.compile(r'"(?:USER_ID|ACCOUNT_ID)"\s*:\s*"[1-9]\d*"')
+
+
+def _is_root_path_url(url: str) -> bool:
+    return (urlsplit(url).path or "/") in ("", "/")
+
+
+def has_authenticated_facebook_viewer(html: str) -> bool:
+    """Positively verify authenticated Facebook viewer markers in SSR HTML/JSON."""
+    if not html:
+        return False
+    if _FB_LOGGED_OUT_RE.search(html) or _FB_ZERO_USER_ID_RE.search(html):
+        return False
+    return bool(_FB_NONZERO_USER_ID_RE.search(html))
+
+
+async def probe_facebook_session(
+    cookie: CookieInput,
+    *,
+    url: str = "https://www.facebook.com/settings",
+    proxy: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> bool:
+    """Metadata-only authenticated session probe for zero-config Facebook Cookie Sync."""
+    cookie_text = _cookie_text(cookie)
+    if not cookie_text:
+        raise LoginRequiredError("Facebook 需要登录", cookie=None)
+
+    treat_root_as_login = not _is_root_path_url(url)
+
+    def _is_login_redirect(next_url: str) -> bool:
+        return _is_login_or_checkpoint_url(next_url) or (treat_root_as_login and _is_root_path_url(next_url))
+
+    ssr = await fetch_ssr_html(
+        url,
+        allowlist=HostAllowlist(exact_hosts=_CANONICAL_HOSTS),
+        cookie=cookie_text,
+        cookie_domain=".facebook.com",
+        proxy=proxy,
+        max_bytes=MAX_SSR_HTML_BYTES,
+        is_login_url=_is_login_redirect,
+        transport=transport,
+    )
+    if _is_login_redirect(ssr.url):
+        raise LoginRequiredError(
+            "Facebook 需要登录",
+            cookie=SecretCookie(cookie_text) if ssr.cookie_sent else None,
+        )
+    html_target = extract_html_facebook_target(ssr.html)
+    if html_target and _is_login_redirect(urljoin(ssr.url, html_target)):
+        raise LoginRequiredError(
+            "Facebook 需要登录",
+            cookie=SecretCookie(cookie_text) if ssr.cookie_sent else None,
+        )
+    return has_authenticated_facebook_viewer(ssr.html)
+
+
 def _photo_extension(url: str) -> str:
     path = urlsplit(url).path
     suffix = Path(path).suffix.lower().lstrip(".")

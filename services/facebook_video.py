@@ -25,7 +25,6 @@ from pydantic import SecretStr
 from yt_dlp.utils import DownloadError as YtDlpDownloadError
 
 from log import logger
-from services.gallery_media import _rmtree_shielded
 from utils.parsehub_speed import (
     YdlCancelled as _YdlCancelled,
 )
@@ -60,7 +59,9 @@ _LOGIN_RE = re.compile(
     r"(?i)(?:log[ -]?in|sign[ -]?in|not logged in|logged out|requires? (?:a )?cookies?|"
     r"cookies? (?:are |is )?required|registered users|login_required|checkpoint)"
 )
-_PROXY_AUTH_RE = re.compile(r"(?i)(?:proxy authentication required|\b407\b.*proxy|proxy.*\b407\b)")
+_PROXY_AUTH_RE = re.compile(
+    r"(?i)(?:proxy authentication required|\b407\b.*proxy|proxy.*\b407\b|socks5?\s+authentication)"
+)
 _YTDLP_COOKIE_HINT_RE = re.compile(
     r"(?is)use --cookies(?:-from-browser)?\b[^\n]*(?:\n|$)"
 )
@@ -600,7 +601,7 @@ class FacebookVideoParseResult(VideoParseResult):
             return DownloadResult(video, output_dir)
         except BaseException:
             if output_dir not in _ACTIVE_DOWNLOAD_DIRS:
-                await _rmtree_shielded(output_dir)
+                shutil.rmtree(output_dir, ignore_errors=True)
             raise
 
 

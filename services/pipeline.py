@@ -9,7 +9,7 @@ from typing import Any, Protocol
 
 from easy_ai18n import PreLocaleSelector
 from parsehub import DownloadResult
-from parsehub.errors import LoginRequiredError
+from parsehub.errors import InvalidUrlError, LoginRequiredError, UnsupportedError
 from parsehub.types import AniRef, AnyParseResult, PostType, ProgressUnit
 
 from core import bs, pl_cfg
@@ -291,7 +291,7 @@ class ParsePipeline:
             lambda: fn(),
             timeout=60 * 30,  # 30分钟
             retries=2,
-            stop_on=lambda e: isinstance(e, LoginRequiredError),
+            stop_on=lambda e: isinstance(e, (LoginRequiredError, UnsupportedError, InvalidUrlError)),
             on_failure=record_download_failure,
         )
         download_s = time.perf_counter() - t_download
@@ -373,8 +373,8 @@ class ParsePipeline:
                 is_stage_timeout = cm is not None and cm.expired()
                 error = TimeoutError(f"[{stage}] 超时 (>{timeout}s)") if is_stage_timeout else e
                 logger.error(redact_error(error))
-                if not is_stage_timeout and stop_on is not None and stop_on(e):
-                    await fail(e)
+                if is_stage_timeout or (stop_on is not None and stop_on(e)):
+                    await fail(error if is_stage_timeout else e)
                     return None
                 if attempt < max_attempts:
                     logger.warning(f"[{stage}] 将在 {retry_delay}s 后重试 ({attempt}/{retries})")

@@ -241,9 +241,11 @@ class ParseService:
                     cookie_health.record_failure(p.id, cookie_value, e, candidate_url)
                 elif not cookie_value and isinstance(e, LoginRequiredError):
                     cookie_health.record_failed_url(p.id, candidate_url)
-                if isinstance(e, ContentUnavailableError):
-                    raise
-                if attempt >= max_retries:
+                if (
+                    isinstance(e, (ContentUnavailableError, UnsupportedError, InvalidUrlError))
+                    or (not cookie_value and isinstance(e, LoginRequiredError))
+                    or attempt >= max_retries
+                ):
                     raise
         raise
 

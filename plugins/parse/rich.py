@@ -136,6 +136,9 @@ async def build_rich_media_blocks(
                         )
                     )
                 case LivePhotoFile():
+                    vid_w, vid_h, vid_dur = await asyncio.to_thread(
+                        resolve_media_info, processed, processed.source.video_path
+                    )
                     thumb = None
                     if video_cover and pr.output_dir is not None:
                         thumb_path = pr.output_dir / f"_thumb_{thumb_index}.jpg"
@@ -146,9 +149,9 @@ async def build_rich_media_blocks(
                             InputMediaVideo(
                                 media=processed.source.video_path,
                                 thumb=thumb,
-                                duration=duration,
-                                width=width,
-                                height=height,
+                                duration=vid_dur,
+                                width=vid_w,
+                                height=vid_h,
                                 supports_streaming=True,
                             )
                         )

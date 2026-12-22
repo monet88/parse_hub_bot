@@ -291,6 +291,7 @@ def build_cached_inline_results(
         hide_source=config.hide_source,
         hide_title=config.hide_title,
         hide_desc=config.hide_desc,
+        rich=entry.rich,
     )
     title = entry.parse_result.title or "-"
 
@@ -311,6 +312,15 @@ def build_cached_inline_results(
         )
 
     # 富文本
+    if entry.rich:
+        results.append(
+            InlineQueryResultArticle(
+                title=title,
+                input_message_content=InputRichMessageContent(InputRichMessage(markdown=caption)),
+            )
+        )
+        return results
+
     if entry.telegraph_url:
         results.append(
             InlineQueryResultArticle(

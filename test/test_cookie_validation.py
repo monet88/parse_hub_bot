@@ -508,8 +508,8 @@ def test_facebook_validation_resolver_explicit_4xx_is_422(monkeypatch: pytest.Mo
         ("ERROR: Unable to download webpage: <urlopen error timed out>", ParseError, 503),
         ("ERROR: Unable to download webpage: socket timeout", ParseError, 503),
         ("ERROR: Unable to download webpage: HTTP Error 503: Service Unavailable", ContentUnavailableError, 503),
-        ("ERROR: Unable to download webpage: HTTP Error 407: Proxy Authentication Required", LoginRequiredError, 503),
-        ("ERROR: Unable to download webpage: SOCKS5 authentication failed", LoginRequiredError, 503),
+        ("ERROR: Unable to download webpage: HTTP Error 407: Proxy Authentication Required", ParseError, 503),
+        ("ERROR: Unable to download webpage: SOCKS5 authentication failed", ParseError, 503),
         (
             "ERROR: Unable to download webpage: HTTP Error 403: Forbidden\n"
             '<html><head><link rel="dns-prefetch"></head><body><script>setTimeout(function(){}, 1)</script>'

@@ -711,7 +711,7 @@ async def _retry(cq: CallbackQuery, _t: PreLocaleSelector, pid: str) -> None:
         err = redact_error(e)
         await cq.message.reply(f"❌ {_t(f'重试仍然失败: {err}')}", parse_mode=ParseMode.DISABLED)
         return
-    if result.platform == ParsePlatform.FACEBOOK:
+    if result.platform in (ParsePlatform.FACEBOOK, ParsePlatform.INSTAGRAM):
         secret = getattr(result, "selected_cookie", None)
         if secret is not None:
             cookie = secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret)

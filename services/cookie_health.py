@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from log import logger
 from utils.redaction import redact_error
@@ -105,7 +105,7 @@ class CookieHealth:
         if not alert or stat.fail_streak < ALERT_FAIL_STREAK or stat.alerted or not self._notifier:
             return
         stat.alerted = True
-        task = asyncio.ensure_future(self._notifier(CookieAlert(platform_id, cookie, stat, url)))
+        task = asyncio.ensure_future(self._notifier(CookieAlert(platform_id, cookie, replace(stat), url)))
         self._tasks.add(task)
         task.add_done_callback(self._on_done)
 

@@ -477,12 +477,16 @@ async def send_zip(
 ) -> bool:
     logger.debug("Zip 模式, 开始打包")
     await reporter.report(_t("打 包 中..."))
+    pack_path: Path | None = None
     try:
         caption = build_caption(result.parse_result, config=sender.config, custom_content=custom_content)
         if result.output_dir is None:
             raise ValueError("缺少打包目录")
+        pack_path = result.output_dir.with_suffix(".tar.gz")
         pack_path = await asyncio.to_thread(pack_dir_to_tar_gz, result.output_dir)
     except Exception as e:
+        if pack_path is not None:
+            pack_path.unlink(missing_ok=True)
         logger.error(f"打包失败: {redact_error(e)}")
         await reporter.report_error(_t("打包"), Exception("..."))
         return False
@@ -695,13 +699,14 @@ def build_input_media(
                         )
                     )
                 case LivePhotoFile():
+                    vid_w, vid_h, vid_dur = resolve_media_info(processed, processed.source.video_path)
                     photos_videos.append(
                         InputMediaVideo(
                             media=processed.source.video_path,
                             video_cover=file_path_str if video_cover else None,
-                            duration=duration,
-                            width=width,
-                            height=height,
+                            duration=vid_dur,
+                            width=vid_w,
+                            height=vid_h,
                             supports_streaming=True,
                         )
                     )
@@ -883,23 +888,28 @@ async def send_multi(
                 elif sent and sent.animation:
                     media_list.append(CacheMedia(type=CacheMediaType.ANIMATION, file_id=sent.animation.file_id))
 
+    pv_batches = list(batched(photos_videos, 10))
+    sent_count = 0
     try:
-        for batch in batched(photos_videos, 10):
-            if batch[-1] == photos_videos[-1]:
+        for batch_idx, batch in enumerate(pv_batches):
+            if batch_idx == len(pv_batches) - 1:
                 batch[0].caption = caption
 
             await sender.upload_photo()
             sent_msgs = await sender.media_group(list(batch))
+            sent_count += len(batch)
             for m in sent_msgs:
                 if cm := cache_media_from_message(m):
                     media_list.append(cm)
     except Exception as e:
         logger.warning(f"上传失败 {redact_error(e)}, 使用兼容模式上传")
+        remaining = photos_videos[sent_count:]
         input_documents: list[InputMediaDocument] = [
-            InputMediaDocument(media=media_input(item.media)) for item in photos_videos
+            InputMediaDocument(media=media_input(item.media)) for item in remaining
         ]
-        for document_batch in batched(input_documents, 10):
-            if document_batch[-1] == input_documents[-1]:
+        doc_batches = list(batched(input_documents, 10))
+        for doc_idx, document_batch in enumerate(doc_batches):
+            if doc_idx == len(doc_batches) - 1:
                 document_batch[-1].caption = caption
 
             await sender.upload_document()
@@ -944,15 +954,23 @@ async def send_cached_single(
 async def send_cached_multi(sender: MessageSender, media: list[CacheMedia], caption: str, *, video_cover: bool) -> None:
     """从缓存发送多个媒体。"""
     animations = [m for m in media if m.type == CacheMediaType.ANIMATION]
-    others = [m for m in media if m.type != CacheMediaType.ANIMATION]
+    audios = [m for m in media if m.type == CacheMediaType.AUDIO]
+    others = [m for m in media if m.type not in (CacheMediaType.ANIMATION, CacheMediaType.AUDIO)]
 
-    for ani in animations:
+    for ani_idx, ani in enumerate(animations):
         await sender.upload_photo()
-        await sender.animation(ani.file_id, caption=caption if ani == animations[-1] and not others else "")
+        is_last = ani_idx == len(animations) - 1 and not audios and not others
+        await sender.animation(ani.file_id, caption=caption if is_last else "")
+
+    for audio_idx, aud in enumerate(audios):
+        await sender.upload_audio()
+        is_last = audio_idx == len(audios) - 1 and not others
+        await sender.audio(aud.file_id, caption=caption if is_last else "")
 
     media_group = build_cached_media_group(others, video_cover=video_cover)
-    for batch in batched(media_group, 10):
-        if batch[-1] == media_group[-1]:
+    batches = list(batched(media_group, 10))
+    for batch_idx, batch in enumerate(batches):
+        if batch_idx == len(batches) - 1:
             batch[0].caption = caption
 
         await sender.upload_photo()

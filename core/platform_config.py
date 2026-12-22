@@ -6,6 +6,7 @@ from typing import Any
 from parsehub.types import Platform as PPlatform
 from pydantic import AnyUrl, BaseModel, ConfigDict, SecretStr, ValidationError, field_serializer
 from yaml import YAMLError, safe_dump, safe_load
+from yaml.error import MarkedYAMLError
 
 from log import logger
 from utils.atomic_io import atomic_write_secret
@@ -151,6 +152,21 @@ def _cookie_candidates_from_text(text: str) -> list[str]:
     return candidates
 
 
+def _format_yaml_error(err: YAMLError) -> str:
+    if isinstance(err, MarkedYAMLError):
+        lines = []
+        if err.context:
+            lines.append(str(err.context))
+        if err.context_mark is not None:
+            lines.append(f"  line {err.context_mark.line + 1}, column {err.context_mark.column + 1}: [REDACTED]")
+        if err.problem:
+            lines.append(str(err.problem))
+        if err.problem_mark is not None:
+            lines.append(f"  line {err.problem_mark.line + 1}, column {err.problem_mark.column + 1}: [REDACTED]")
+        return "\n".join(lines) or "YAML parse error: [REDACTED]"
+    return "YAML parse error: [REDACTED]"
+
+
 class PlatformsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -185,7 +201,10 @@ class PlatformsConfig(BaseModel):
         try:
             data = safe_load(text)
         except YAMLError as e:
-            syntax_error = redact_secrets(f"platform_config.yaml 格式错误:\n{e}", _cookie_candidates_from_text(text))
+            syntax_error = redact_secrets(
+                f"platform_config.yaml 格式错误:\n{_format_yaml_error(e)}",
+                _cookie_candidates_from_text(text),
+            )
         if syntax_error is not None:
             raise PlatformConfigError(syntax_error)
 
@@ -205,7 +224,10 @@ class PlatformsConfig(BaseModel):
         try:
             data = safe_load(text)
         except YAMLError as e:
-            syntax_error = redact_secrets(f"platform_config.yaml 格式错误:\n{e}", _cookie_candidates_from_text(text))
+            syntax_error = redact_secrets(
+                f"platform_config.yaml 格式错误:\n{_format_yaml_error(e)}",
+                _cookie_candidates_from_text(text),
+            )
         if syntax_error is not None:
             raise PlatformConfigError(syntax_error)
         return cls.from_data(data) if data else cls()

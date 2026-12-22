@@ -866,6 +866,21 @@ def test_platforms_config_rejects_non_mapping_platforms_and_invalid_utf8(tmp_pat
         assert yaml_exc.value.__context__ is None
         assert "secret-yaml-cookie" not in str(yaml_exc.value)
 
+    for snippet_yaml, secret in (
+        ('platforms:\n  facebook:\n    cookies:\n- "sessionid=SUPERSECRET111111" junk\n', "SUPERSECRET111111"),
+        ('platforms:\n  facebook:\n    cookies: "sessionid=SUPERSECRET444444; ds=1" junk\n', "SUPERSECRET444444"),
+    ):
+        bad_file.write_text(snippet_yaml, encoding="utf-8")
+        calls = (
+            lambda y=snippet_yaml: PlatformsConfig.read_file(bad_file),
+            lambda y=snippet_yaml: PlatformsConfig.parse_text(y),
+        )
+        for call in calls:
+            with pytest.raises(PlatformConfigError) as snippet_exc:
+                call()
+            assert secret not in str(snippet_exc.value)
+            assert snippet_exc.value.__cause__ is None
+
     with pytest.raises(PlatformConfigError) as val_exc:
         PlatformsConfig.from_data({"platforms": {"facebook": {"cookies": ["xs=val-secret"], "unknown_key": 1}}})
     assert val_exc.value.__cause__ is None

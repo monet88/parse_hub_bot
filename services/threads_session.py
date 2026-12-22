@@ -37,7 +37,12 @@ ThreadsFetcher = Callable[[str, str, str | None], Awaitable[ThreadsProbeResponse
 def _is_threads_host(url: str) -> bool:
     try:
         parts = urlsplit(url)
+        port = parts.port
     except ValueError:
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if port not in (None, 443):
         return False
     host = (parts.hostname or "").lower().rstrip(".")
     return parts.scheme.lower() == "https" and host in _THREADS_HOSTS
@@ -61,23 +66,39 @@ def has_authenticated_threads_viewer(html: str) -> bool:
 
 def _default_fetch_sync(url: str, cookie: str, proxy: str | None) -> ThreadsProbeResponse:
     proxies: Any = {"http": proxy, "https": proxy} if proxy else None
-    resp = cffi_requests.get(
-        url,
-        headers={"Cookie": cookie},
-        proxies=proxies,
-        impersonate="chrome",
-        allow_redirects=False,
-        timeout=15.0,
-    )
-    if len(resp.content) > _MAX_HTML_BYTES:
-        raise ParseError("Threads 响应过大")
-    location = resp.headers.get("location")
-    return ThreadsProbeResponse(
-        status_code=int(resp.status_code),
-        url=str(resp.url),
-        location=location,
-        text=resp.text,
-    )
+    with cffi_requests.Session(impersonate="chrome") as session:
+        resp = session.get(
+            url,
+            headers={"Cookie": cookie},
+            proxies=proxies,
+            allow_redirects=False,
+            timeout=15.0,
+            stream=True,
+        )
+        content_length = resp.headers.get("content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > _MAX_HTML_BYTES:
+                    raise ParseError("Threads 响应过大")
+            except ValueError:
+                pass
+        buf = bytearray()
+        for chunk in resp.iter_content(chunk_size=65536):
+            if len(buf) + len(chunk) > _MAX_HTML_BYTES:
+                raise ParseError("Threads 响应过大")
+            buf.extend(chunk)
+        location = resp.headers.get("location")
+        encoding = resp.encoding or "utf-8"
+        try:
+            text = buf.decode(encoding, errors="replace")
+        except LookupError:
+            text = buf.decode("utf-8", errors="replace")
+        return ThreadsProbeResponse(
+            status_code=int(resp.status_code),
+            url=str(resp.url),
+            location=location,
+            text=text,
+        )
 
 
 async def _default_fetch(url: str, cookie: str, proxy: str | None) -> ThreadsProbeResponse:
@@ -105,7 +126,7 @@ async def probe_threads_session(
 
     for _ in range(_MAX_HOPS + 1):
         if current in visited:
-            raise LoginRequiredError("Threads 需要登录", cookie=SecretCookie(cookie_text))
+            raise ParseError("Threads 重定向循环")
         visited.add(current)
         try:
             resp = await fetch(current, cookie_text, proxy)
@@ -126,12 +147,10 @@ async def probe_threads_session(
                 raise LoginRequiredError("Threads 需要登录", cookie=SecretCookie(cookie_text))
             current = next_url
             continue
-        if resp.status_code == 429 or resp.status_code >= 500:
-            raise ParseError(f"Threads 验证失败 (HTTP {resp.status_code})")
         if resp.status_code >= 400:
             raise ParseError(f"Threads 验证失败 (HTTP {resp.status_code})")
         if _is_login_or_root_url(resp.url, treat_root_as_login=treat_root_as_login):
             raise LoginRequiredError("Threads 需要登录", cookie=SecretCookie(cookie_text))
         return has_authenticated_threads_viewer(resp.text)
 
-    raise LoginRequiredError("Threads 需要登录", cookie=SecretCookie(cookie_text))
+    raise ParseError("Threads 重定向次数过多")

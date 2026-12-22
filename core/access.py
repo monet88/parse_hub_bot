@@ -1,6 +1,4 @@
 import asyncio
-import errno
-import os
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -10,6 +8,7 @@ from yaml import YAMLError, safe_dump, safe_load
 
 from core import bs
 from log import logger
+from utils.atomic_io import atomic_write_secret
 
 ACCESS_CONFIG_FILE = bs.config_path / "access.yaml"
 _access_lock = asyncio.Lock()
@@ -66,17 +65,8 @@ class AccessConfig(BaseModel):
             raise AccessConfigError(f"Invalid access.yaml config:\n{e}") from e
 
     def save(self, file: Path) -> None:
-        file.parent.mkdir(parents=True, exist_ok=True)
         text = safe_dump({"allowed_user_ids": self.allowed_user_ids}, allow_unicode=True, sort_keys=False)
-        tmp = file.with_name(f"{file.name}.tmp")
-        tmp.write_text(text, encoding="utf-8")
-        try:
-            os.replace(tmp, file)
-        except OSError as e:
-            tmp.unlink(missing_ok=True)
-            if e.errno != errno.EBUSY:
-                raise
-            file.write_text(text, encoding="utf-8")
+        atomic_write_secret(file, text)
 
     def update_from(self, other: "AccessConfig") -> None:
         self.allowed_user_ids = list(other.allowed_user_ids)

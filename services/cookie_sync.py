@@ -215,6 +215,15 @@ class CookieSyncService:
                 outcome = await self._validate(primary, platform, normalized)
                 if outcome == 422 and fallback is not None:
                     outcome = await self._validate(fallback, platform, normalized)
+                elif (
+                    outcome == 422
+                    and primary != self._configured_validation_url(platform)
+                    and platform in ("instagram", "facebook", "threads")
+                    and not self._has_invalid_configured_url(platform)
+                ):
+                    probed = await self._validate_session(platform, normalized)
+                    if probed is not None:
+                        outcome = probed
             if outcome == 422:
                 return _error_result(422, "validation_rejected", "Candidate cookie was rejected during validation.")
             if outcome != 200:
@@ -274,6 +283,13 @@ class CookieSyncService:
                 status = 503
             logger.info(f"cookie sync validation failed platform={platform} status={status}")
             return status
+
+    def _configured_validation_url(self, platform: str) -> str | None:
+        urls_map = getattr(self._get_settings(), "cookie_sync_test_urls", None)
+        if not isinstance(urls_map, dict):
+            return None
+        raw = urls_map.get(platform)
+        return raw if self._is_platform_url(self._get_parse_service(), raw, platform) else None
 
     def _has_invalid_configured_url(self, platform: str) -> bool:
         settings = self._get_settings()

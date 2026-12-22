@@ -15,7 +15,11 @@ logger: "Logger" = loguru.logger.bind(name="Main")
 
 
 def _redact_record(record: Any) -> None:
-    record["extra"].setdefault("name", "UNNAMED")
+    extra = record.setdefault("extra", {})
+    extra.setdefault("name", "UNNAMED")
+    if extra.get("_redacted"):
+        return
+    extra["_redacted"] = True
     exception = record.get("exception")
     exc_obj = exception[1] if exception and len(exception) > 1 else None
     extra_secrets = _error_cookie_secrets(exc_obj) if isinstance(exc_obj, BaseException) else ()
@@ -28,7 +32,6 @@ def _redact_record(record: Any) -> None:
 
 def formatter(record: Any) -> str:
     _redact_record(record)
-
     rid = record["extra"].get("req_id")
     if rid:
         return (

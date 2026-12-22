@@ -2,8 +2,6 @@
 
 export const PLATFORMS = Object.freeze(['facebook', 'threads', 'instagram']);
 
-export const UI_ONLY_COOKIES = new Set(['wd', 'presence', 'dpr']);
-
 export const FACEBOOK_VOLATILE_COOKIES = new Set([
   'wd',
   'presence',

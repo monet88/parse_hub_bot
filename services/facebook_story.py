@@ -3,12 +3,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
-import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 import httpx
 from parsehub import DownloadResult, Platform
@@ -42,6 +41,7 @@ from services.facebook_url import (
     is_facebook_story_url,
 )
 from services.facebook_video import CookieInput, _cookie_text, parse_facebook_video
+from services.gallery_media import _rmtree_shielded
 from services.story_media import (
     DashSelection,
     download_and_mux_dash,
@@ -72,7 +72,7 @@ _UNIFIED_STORY_LIST_KEYS = frozenset(
         "unified_stories_with_seen_state",
     }
 )
-_RELAY_STORY_ID_RE = re.compile(r"^S:_I[^:]+:([^:]+)(?::.*)?$")
+_RELAY_STORY_ID_RE = re.compile(r"^S:_I([^:]+):(.+)$")
 _BASE64_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/_-]+={0,2}$")
 _CROPPED_THUMB_RE = re.compile(
     r"(?i)(?:^|[_/&-])(?:c\d+\.\d+\.\d+\.\d+|"
@@ -109,6 +109,7 @@ _RESHARED_STICKER_TYPENAMES = frozenset(
         "StoryOverlayResharedReelSticker",
     }
 )
+_RESHARED_VIDEO_TYPENAMES = frozenset({"Video", "FbShortsVideo", "Reel"})
 _NUMERIC_ID_RE = re.compile(r"^\d+$")
 _IMAGE_EXTS = frozenset({"jpg", "jpeg", "png", "webp"})
 
@@ -184,13 +185,20 @@ def _expand_story_id_forms(raw_id: str, *, bucket: str | None = None) -> set[str
     for candidate in to_inspect:
         relay_match = _RELAY_STORY_ID_RE.match(candidate)
         if relay_match:
-            story_part = relay_match.group(1).strip()
-            if story_part:
+            relay_parts = [p.strip() for p in relay_match.group(2).split(":") if p.strip()]
+            # Skip short Relay type tags (e.g. "VK" in S:_I<bucket>:VK:<story_id>).
+            if relay_parts and relay_parts[0].isalpha() and len(relay_parts[0]) <= 3 and len(relay_parts) > 1:
+                story_part = relay_parts[1]
+            elif relay_parts:
+                story_part = relay_parts[0]
+            else:
+                story_part = ""
+            if story_part and not (story_part.isalpha() and len(story_part) <= 3):
                 forms.add(story_part)
             continue
         if ":" in candidate:
             tail = candidate.rsplit(":", 1)[-1].strip()
-            if tail and tail != bucket:
+            if tail and tail != bucket and not (tail.isalpha() and len(tail) <= 3):
                 forms.add(tail)
     return forms
 
@@ -251,12 +259,12 @@ def _node_story_ids(node: dict[str, Any], *, bucket: str) -> set[str]:
     ids: set[str] = set()
     for key in ("id", "story_id", "legacy_story_id", "post_id"):
         val = node.get(key)
-        if isinstance(val, (str, int)) and str(val).strip():
+        if isinstance(val, (str, int)) and not isinstance(val, bool) and str(val).strip():
             ids.update(_expand_story_id_forms(str(val), bucket=bucket))
     feedback = node.get("feedback")
     if isinstance(feedback, dict):
         fb_sid = feedback.get("story_id")
-        if isinstance(fb_sid, (str, int)) and str(fb_sid).strip():
+        if isinstance(fb_sid, (str, int)) and not isinstance(fb_sid, bool) and str(fb_sid).strip():
             ids.update(_expand_story_id_forms(str(fb_sid), bucket=bucket))
     return ids
 
@@ -317,18 +325,31 @@ def _extract_reshared_reel_url(story_node: dict[str, Any]) -> str | None:
                 if reel is not None:
                     return reel
         if is_reshared_sticker:
-            for sub in iter_json_nodes(node, max_depth=12, max_nodes=2_000):
-                if not isinstance(sub, dict):
-                    continue
-                for key in ("url", "target_url", "permalink_url"):
+            sticker_subs = [
+                sub for sub in iter_json_nodes(node, max_depth=12, max_nodes=2_000) if isinstance(sub, dict)
+            ]
+            # Pass 1: explicit Reel URLs anywhere in the sticker subtree.
+            for sub in sticker_subs:
+                for key in ("url", "target_url", "permalink_url", "reshared_url", "story_overlay_link"):
                     val = sub.get(key)
                     if isinstance(val, str):
                         reel = _try_canonical_reel_url(val)
                         if reel is not None:
                             return reel
-                for id_key in ("reel_id", "video_id", "fb_shorts_id", "id"):
+            # Pass 2: explicit Reel ID keys, or generic "id" only on video/reel typed sub-objects.
+            for sub in sticker_subs:
+                id_keys: tuple[str, ...] = (
+                    ("reel_id", "video_id", "fb_shorts_id", "id")
+                    if str(sub.get("__typename") or "") in _RESHARED_VIDEO_TYPENAMES
+                    else ("reel_id", "video_id", "fb_shorts_id")
+                )
+                for id_key in id_keys:
                     raw_id = sub.get(id_key)
-                    if isinstance(raw_id, (str, int)) and _NUMERIC_ID_RE.fullmatch(str(raw_id).strip()):
+                    if (
+                        isinstance(raw_id, (str, int))
+                        and not isinstance(raw_id, bool)
+                        and _NUMERIC_ID_RE.fullmatch(str(raw_id).strip())
+                    ):
                         reel = _try_canonical_reel_url(f"https://www.facebook.com/reel/{str(raw_id).strip()}")
                         if reel is not None:
                             return reel
@@ -444,13 +465,12 @@ def _extract_video_plan(story_node: dict[str, Any]) -> _VideoMediaPlan | None:
         if w * h > node_width * node_height:
             node_width, node_height = w, h
 
-        dur_ms = _int_value(node.get("playable_duration_in_ms") or node.get("length_in_second"))
-        if "playable_duration_in_ms" in node and dur_ms > 0:
+        if (dur_ms := _int_value(node.get("playable_duration_in_ms"))) > 0:
             duration_s = max(duration_s, max(1, round(dur_ms / 1000)))
-        elif "length_in_second" in node and dur_ms > 0:
-            duration_s = max(duration_s, dur_ms)
-        elif "duration" in node:
-            duration_s = max(duration_s, _int_value(node.get("duration")))
+        elif (dur_sec := _int_value(node.get("length_in_second"))) > 0:
+            duration_s = max(duration_s, dur_sec)
+        elif (dur_raw := _int_value(node.get("duration"))) > 0:
+            duration_s = max(duration_s, dur_raw)
 
         legacy = node.get("videoDeliveryLegacyFields")
         if isinstance(legacy, dict):
@@ -574,7 +594,7 @@ async def _fetch_story_node(
             cookie=SecretCookie(cookie) if ssr.cookie_sent else None,
         )
     html_target = extract_html_facebook_target(ssr.html)
-    if html_target and _is_login_or_checkpoint_url(html_target):
+    if html_target and _is_login_or_checkpoint_url(urljoin(ssr.url, html_target)):
         raise LoginRequiredError(
             "Facebook 需要登录",
             cookie=SecretCookie(cookie) if ssr.cookie_sent else None,
@@ -693,7 +713,7 @@ class FacebookStoryVideoParseResult(VideoParseResult):
 
             return DownloadResult(VideoFile(path=dest, width=width, height=height, duration=duration), output_dir)
         except BaseException:
-            shutil.rmtree(output_dir, ignore_errors=True)
+            await _rmtree_shielded(output_dir)
             raise
 
 
@@ -767,7 +787,7 @@ class FacebookStoryPhotoParseResult(ImageParseResult):
             )
             return DownloadResult([ImageFile(path=dest, width=photo.width, height=photo.height)], output_dir)
         except BaseException:
-            shutil.rmtree(output_dir, ignore_errors=True)
+            await _rmtree_shielded(output_dir)
             raise
 
 
@@ -801,6 +821,8 @@ async def parse_facebook_story(
         try:
             reel_result = await parse_facebook_video(reshared_reel, cookie=cookie_text, proxy=proxy)
             reel_result.platform = Platform.FACEBOOK
+            if not getattr(reel_result, "download_url", None):
+                reel_result.download_url = reshared_reel
             reel_result.raw_url = canonical
             reel_result.selected_cookie = SecretStr(cookie_text)
             return reel_result

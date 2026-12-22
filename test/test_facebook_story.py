@@ -867,3 +867,110 @@ def test_shortcut_job_manager_e2e_facebook_story_to_gallery_media(
             await manager.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_relay_vk_prefix_does_not_collide_between_sibling_stories() -> None:
+    import base64
+
+    wrong_b64 = base64.urlsafe_b64encode(b"S:_I10001:VK:111111111").decode().rstrip("=")
+    target_b64 = base64.urlsafe_b64encode(b"S:_I10001:VK:222222222").decode().rstrip("=")
+    html = _make_ssr_html(
+        {
+            "unified_stories_with_notes": {
+                "edges": [
+                    {
+                        "node": {
+                            "id": wrong_b64,
+                            "attachments": [
+                                {"media": {"viewer_image": {"uri": "https://scontent.xx.fbcdn.net/v/wrong.jpg"}}}
+                            ],
+                        }
+                    },
+                    {
+                        "node": {
+                            "id": target_b64,
+                            "attachments": [
+                                {"media": {"viewer_image": {"uri": "https://scontent.xx.fbcdn.net/v/target.jpg"}}}
+                            ],
+                        }
+                    },
+                ]
+            }
+        }
+    )
+    res = asyncio.run(
+        parse_facebook_story(
+            f"https://www.facebook.com/stories/10001/{target_b64}",
+            cookie=COOKIE,
+            ssr_transport=_mock_html_transport(html),
+        )
+    )
+    assert isinstance(res, FacebookStoryPhotoParseResult)
+    assert isinstance(res.media, list) and res.media[0].url == "https://scontent.xx.fbcdn.net/v/target.jpg"
+
+
+def test_reshared_sticker_prefers_reel_url_over_sticker_own_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_urls: list[str] = []
+
+    async def fake_video(url: str, *, cookie: Any = None, proxy: str | None = None) -> FacebookVideoParseResult:
+        captured_urls.append(url)
+        return FacebookVideoParseResult(url=url, title="Reel", download_url=url, selected_cookie=COOKIE)
+
+    monkeypatch.setattr("services.facebook_story.parse_facebook_video", fake_video)
+    node = {
+        "id": "StorySticker1",
+        "story_overlays": [
+            {
+                "__typename": "StoryOverlayResharedFbShortsSticker",
+                "id": "99999999",
+                "owner": {"id": "88888888"},
+                "target": {"permalink_url": "https://www.facebook.com/reel/123456789?mibextid=abc"},
+            }
+        ],
+    }
+    html = _make_ssr_html(_wrap_story("unified_stories", node))
+    res = asyncio.run(
+        parse_facebook_story(
+            "https://www.facebook.com/stories/10001/StorySticker1",
+            cookie=COOKIE,
+            ssr_transport=_mock_html_transport(html),
+        )
+    )
+    assert captured_urls == ["https://www.facebook.com/reel/123456789"]
+    assert res.raw_url == "https://www.facebook.com/stories/10001/StorySticker1"
+
+
+def test_relative_meta_refresh_login_raises_login_required_and_duration_fallback() -> None:
+    login_html = '<html><head><meta http-equiv="refresh" content="0;url=/login.php?next=%2Fstories"></head></html>'
+    with pytest.raises(LoginRequiredError) as exc_info:
+        asyncio.run(
+            parse_facebook_story(
+                "https://www.facebook.com/stories/10001/RelLogin",
+                cookie=COOKIE,
+                ssr_transport=_mock_html_transport(login_html),
+            )
+        )
+    assert exc_info.value.cookie is not None
+
+    node = {
+        "id": "StoryDur1",
+        "playable_duration_in_ms": 0,
+        "length_in_second": 15,
+        "videoDeliveryLegacyFields": {
+            "browser_native_hd_url": "https://video.xx.fbcdn.net/v/story_dur.mp4",
+            "width": 720,
+            "height": 1280,
+        },
+    }
+    res = asyncio.run(
+        parse_facebook_story(
+            "https://www.facebook.com/stories/10001/StoryDur1",
+            cookie=COOKIE,
+            ssr_transport=_mock_html_transport(_make_ssr_html(_wrap_story("unified_stories", node))),
+        )
+    )
+    assert isinstance(res, FacebookStoryVideoParseResult)
+    from parsehub.types import VideoRef
+
+    assert isinstance(res.media, VideoRef) and res.media.duration == 15
+

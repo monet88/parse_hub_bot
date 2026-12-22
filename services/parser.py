@@ -18,6 +18,7 @@ from utils.parsehub_speed import configure_parsehub_speed
 from utils.redaction import redact_error, redact_secrets
 
 from .cookie_health import cookie_health
+from .facebook_photo_post import is_facebook_post_url, parse_facebook_photo_post
 from .facebook_story import parse_facebook_story
 from .facebook_story import probe_facebook_session as _probe_facebook_session
 from .facebook_url import (
@@ -261,7 +262,15 @@ class ParseService:
                 if is_facebook_story_url(canonical):
                     result = await parse_facebook_story(canonical, cookie=cookie_value, proxy=proxy)
                 else:
-                    result = await parse_facebook_video(canonical, cookie=cookie_value, proxy=proxy)
+                    try:
+                        result = await parse_facebook_video(canonical, cookie=cookie_value, proxy=proxy)
+                    except UnsupportedError as video_err:
+                        if (
+                            not is_facebook_post_url(canonical)
+                            or "no video formats found" not in str(video_err).lower()
+                        ):
+                            raise
+                        result = await parse_facebook_photo_post(canonical, cookie=cookie_value, proxy=proxy)
                 result.platform = Platform.FACEBOOK
                 result.raw_url = canonical
                 return result

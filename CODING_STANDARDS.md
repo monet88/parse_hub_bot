@@ -17,6 +17,7 @@ Review-time invariants for `parse_hub_bot` (used by `code-review`; automated lin
 - **Bounded external buckets:** Cap every in-memory map keyed by external input (client IPs, pending prompts, jobs) and prune expired empty entries.
 
 ## Secrets & Test Isolation
-- **Atomic secret files:** On POSIX, create secret temp files with `os.open(..., 0o600)` before writing; strip raw values from YAML/Pydantic errors (`include_input=False`) and keep secrets out of panel notices and exports.
+- **Atomic secret files:** On POSIX, create secret temp files with `os.open(..., 0o600)` + `O_NOFOLLOW` + `fchmod` before writing (skip trailing path-based `os.chmod`, which follows symlinks); on Windows, unlink `.tmp` on write failure. Strip raw values from YAML/Pydantic errors (`include_input=False`) and keep secrets out of panel notices and exports.
+- **Client-safe error boundary:** Return static or path/stderr-scrubbed messages in HTTP JSON errors and keep full redacted diagnostics in server logs; attach `SecretCookie(cookie)` to `LoginRequiredError` only after a request was actually sent to a cookie-eligible host (`cookie_sent`).
 - **Fail-closed headers & error sealing:** Inspect only the single rightmost non-empty proxy header token (failing closed to peer IP), check `.isascii()` before `hmac.compare_digest(str, str)`, and raise sanitized YAML/config errors outside `except` blocks to clear `__cause__` and `__context__`.
 - **Global test isolation:** Every new live-managed config store must register an `autouse` isolation fixture in `test/conftest.py` so host `.env` or `data/config/*.yaml` never leak into `pytest`.

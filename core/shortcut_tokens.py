@@ -1,13 +1,10 @@
 import asyncio
 import builtins
-import errno
 import hashlib
 import hmac
-import os
 import re
 import secrets
 from collections.abc import Iterable
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -22,6 +19,7 @@ from core.config import (
     validate_shortcut_token_secret,
 )
 from log import logger
+from utils.atomic_io import atomic_write_secret
 from utils.redaction import redact_secrets
 
 SHORTCUT_TOKENS_FILE = bs.config_path / "shortcut_tokens.yaml"
@@ -110,25 +108,6 @@ def _redact_yaml_error(err: object, raw_text: str) -> str:
     return redact_secrets(err, extra)
 
 
-def _write_posix_0600(path: Path, text: str, *, exclusive: bool) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
-    try:
-        fchmod = getattr(os, "fchmod", None)
-        if fchmod is not None:
-            with suppress(OSError):
-                fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fd = -1
-            fh.write(text)
-    except BaseException:
-        if fd != -1:
-            os.close(fd)
-        if exclusive:
-            path.unlink(missing_ok=True)
-        raise
-
-
 class ShortcutTokensConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -188,32 +167,7 @@ class ShortcutTokensConfig(BaseModel):
         raise ShortcutTokenError(config_error or "Invalid shortcut_tokens.yaml config")
 
     def save(self, file: Path) -> None:
-        file.parent.mkdir(parents=True, exist_ok=True)
-        text = safe_dump({"tokens": self.tokens}, allow_unicode=True, sort_keys=False)
-        tmp = file.with_name(f".{file.name}.{secrets.token_hex(6)}.tmp")
-        if os.name != "nt":
-            _write_posix_0600(tmp, text, exclusive=True)
-        else:
-            try:
-                tmp.write_text(text, encoding="utf-8")
-                with suppress(OSError):
-                    os.chmod(tmp, 0o600)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
-        try:
-            os.replace(tmp, file)
-        except OSError as e:
-            tmp.unlink(missing_ok=True)
-            if e.errno != errno.EBUSY:
-                raise
-            if os.name != "nt":
-                _write_posix_0600(file, text, exclusive=False)
-            else:
-                file.write_text(text, encoding="utf-8")
-        if os.name == "nt":
-            with suppress(OSError):
-                os.chmod(file, 0o600)
+        atomic_write_secret(file, safe_dump({"tokens": self.tokens}, allow_unicode=True, sort_keys=False))
 
 
 class ShortcutTokenStore:

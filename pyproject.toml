@@ -39,6 +39,12 @@ select = [
     "C4", # flake8-comprehensions 列表/字典推导式检查
     "UP", # pyupgrade 自动升级语法
     "RUF006", # asyncio.create_task 未保存引用检查
+    "ASYNC210", # 异步函数中禁止阻塞 HTTP 调用
+    "ASYNC220", # 异步函数中禁止阻塞子进程创建
+    "ASYNC221", # 异步函数中禁止阻塞子进程运行
+    "ASYNC222", # 异步函数中禁止阻塞子进程等待
+    "ASYNC250", # 异步函数中禁止阻塞 input()
+    "ASYNC251", # 异步函数中禁止阻塞 time.sleep()
 ]
 ignore = [
     "B008", # 不在参数默认值中执行函数调用

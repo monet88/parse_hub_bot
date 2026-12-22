@@ -17,7 +17,7 @@ This repository is a standalone private fork (`monet88/parse_hub_bot`) that trac
 Resolve conflicts by preserving these fork contracts:
 
 - **Access control & cache isolation (`ADR-0001`, `ADR-0002`):** Keep the **Parse allowlist** (`core/access.py`, `plugins/filters.py`) and per-user **User cache scope** across message, inline, and guest flows.
-- **Facebook routing & adapter (`ADR-0003`–`ADR-0005`):** Keep the Facebook URL resolver/canonicalizer, dedicated `yt-dlp` adapter, and video-first scope.
+- **Facebook routing & adapters (`ADR-0003`–`ADR-0005`):** Keep the Facebook URL resolver/canonicalizer, dedicated `yt-dlp` video/Reel adapter, Facebook Stories SSR adapter, and amended video-first + Stories scope.
 - **Single-container pinned stack (`ADR-0006`):** Review every diff in `pyproject.toml`, `uv.lock`, `Dockerfile`, and `docker-compose.yaml`; keep local builds and named `data`/`logs` volumes rather than upstream `ghcr.io/z-mio/...` images.
 - **Loopback cookie sync & Shortcut API (`ADR-0007`, `ADR-0008`):** Keep `127.0.0.1:8787` strictly isolated and tokenless for **Cookie sync**, and keep `127.0.0.1:8788` isolated and token-authenticated for the **Shortcut endpoint**.
 - **Fork branding & i18n:** Keep `monet88/parse_hub_bot` URLs, Vietnamese `README.md` / `README.en.md`, and complete `i18n/vi-vn.yaml` coverage; never reintroduce `@ParseHubot`, `@MisakaSisters`, or `z-mio/parse_hub_bot` links into `plugins/` or `i18n/`.

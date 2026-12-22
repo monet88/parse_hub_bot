@@ -13,6 +13,7 @@ from services.cookie_health import CookieHealth
 from services.facebook_url import (
     MAX_RESOLVE_HTML_BYTES,
     canonicalize_facebook_url,
+    is_facebook_story_url,
     is_facebook_url,
     is_short_share_url,
     resolve_facebook_url,
@@ -937,3 +938,92 @@ def test_resolver_checkpoint_prefix_boundary_not_login_wall() -> None:
             resolve_facebook_url("https://www.facebook.com/share/v/abc/", transport=httpx.MockTransport(root_handler))
         )
     assert not isinstance(exc_info.value, LoginRequiredError)
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "https://www.facebook.com/stories/100012345678901/UzpfST123AbC==/?view_single=1&mibextid=x&v=1&story_fbid=2",
+            "https://www.facebook.com/stories/100012345678901/UzpfST123AbC==",
+        ),
+        (
+            "https://m.facebook.com/stories/my.page_slug-1/S:_I100012345678901:987654321?bucket_count=5",
+            "https://www.facebook.com/stories/my.page_slug-1/S:_I100012345678901:987654321",
+        ),
+        (
+            "https://touch.facebook.com/stories/100012345678901/AbCdEfGh_123-456/",
+            "https://www.facebook.com/stories/100012345678901/AbCdEfGh_123-456",
+        ),
+        (
+            "https://vi-vn.facebook.com/stories/Meta/UzpfSV8xMjM0NTY3ODk6OTg3NjU0MzIx?foo=bar",
+            "https://www.facebook.com/stories/Meta/UzpfSV8xMjM0NTY3ODk6OTg3NjU0MzIx",
+        ),
+        (
+            "https://en-gb.facebook.com/stories/10001/UzpfST123%3D%3D#frag",
+            "https://www.facebook.com/stories/10001/UzpfST123%3D%3D",
+        ),
+    ],
+)
+def test_canonicalize_facebook_story_url(raw: str, expected: str) -> None:
+    assert is_facebook_url(raw) is True
+    assert is_facebook_story_url(raw) is True
+    assert canonicalize_facebook_url(raw) == expected
+    assert is_facebook_story_url(expected) is True
+
+
+def test_canonicalize_story_preserves_exact_token_case() -> None:
+    upper = canonicalize_facebook_url("https://www.facebook.com/stories/10001/AbCdEf")
+    lower = canonicalize_facebook_url("https://www.facebook.com/stories/10001/abcdef")
+    assert upper == "https://www.facebook.com/stories/10001/AbCdEf"
+    assert lower == "https://www.facebook.com/stories/10001/abcdef"
+    assert upper != lower
+
+
+@pytest.mark.parametrize(
+    "bad_story_url",
+    [
+        "https://www.facebook.com/stories/",
+        "https://www.facebook.com/stories/100012345678901",
+        "https://www.facebook.com/stories/100012345678901/",
+        "https://www.facebook.com/stories/my.page_slug/",
+        "https://www.facebook.com/stories/100012345678901/token/extra",
+        "https://www.facebook.com/stories/../12345",
+        "https://www.facebook.com/stories/10001/..",
+        "https://l.facebook.com/stories/10001/UzpfST123==",
+        "https://lm.facebook.com/stories/10001/UzpfST123==",
+        "https://developers.facebook.com/stories/10001/UzpfST123==",
+        "https://xx-yy.facebook.com/stories/10001/UzpfST123==",
+    ],
+)
+def test_canonicalize_rejects_invalid_story_urls(bad_story_url: str) -> None:
+    assert is_facebook_story_url(bad_story_url) is False
+    with pytest.raises(InvalidUrlError):
+        canonicalize_facebook_url(bad_story_url)
+
+
+def test_story_php_remains_excluded_from_stories() -> None:
+    url = "https://www.facebook.com/story.php?story_fbid=111&id=222"
+    assert is_facebook_story_url(url) is False
+    assert canonicalize_facebook_url(url) == "https://www.facebook.com/story.php?id=222&story_fbid=111"
+
+
+def test_resolver_resolves_share_link_to_canonical_story() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers={
+                "location": "https://m.facebook.com/stories/100012345678901/UzpfST123AbC==/?view_single=1&mibextid=z"
+            },
+            request=request,
+        )
+
+    out = asyncio.run(
+        resolve_facebook_url(
+            "https://www.facebook.com/share/s/abc123/",
+            cookie="c_user=111111; xs=secretvalue123",
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    assert out == "https://www.facebook.com/stories/100012345678901/UzpfST123AbC=="
+    assert is_facebook_story_url(out) is True
+

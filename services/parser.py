@@ -17,8 +17,10 @@ from utils.parsehub_speed import configure_parsehub_speed
 from utils.redaction import redact_error, redact_secrets
 
 from .cookie_health import cookie_health
+from .facebook_story import parse_facebook_story
 from .facebook_url import (
     canonicalize_facebook_url,
+    is_facebook_story_url,
     is_facebook_url,
     is_short_share_url,
     resolve_facebook_url,
@@ -240,7 +242,11 @@ class ParseService:
                     canonical = await resolve_facebook_url(url, cookie=cookie_value, proxy=proxy)
                 else:
                     canonical = canonicalize_facebook_url(url)
-                result = await parse_facebook_video(canonical, cookie=cookie_value, proxy=proxy)
+                result: AnyParseResult
+                if is_facebook_story_url(canonical):
+                    result = await parse_facebook_story(canonical, cookie=cookie_value, proxy=proxy)
+                else:
+                    result = await parse_facebook_video(canonical, cookie=cookie_value, proxy=proxy)
                 result.platform = Platform.FACEBOOK
                 result.raw_url = canonical
                 return result
@@ -255,7 +261,11 @@ class ParseService:
                     cookie_health.record_failure("facebook", cookie_value, e, url)
                 elif not cookie_value and isinstance(e, LoginRequiredError):
                     cookie_health.record_failed_url("facebook", url)
-                if isinstance(e, ContentUnavailableError) or attempt >= max_retries:
+                if (
+                    isinstance(e, ContentUnavailableError)
+                    or (not cookie_value and isinstance(e, LoginRequiredError))
+                    or attempt >= max_retries
+                ):
                     raise
         raise
 
@@ -269,7 +279,10 @@ class ParseService:
             proxy = pl_cfg.roll_parser_proxy("facebook")
             try:
                 canonical = await resolve_facebook_url(candidate_url, cookie=cookie, proxy=proxy)
-                await parse_facebook_video(canonical, cookie=cookie, proxy=proxy)
+                if is_facebook_story_url(canonical):
+                    await parse_facebook_story(canonical, cookie=cookie, proxy=proxy)
+                else:
+                    await parse_facebook_video(canonical, cookie=cookie, proxy=proxy)
             except Exception as e:
                 if record_health:
                     cookie_health.record_failure("facebook", cookie, e, candidate_url, alert=False)

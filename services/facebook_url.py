@@ -13,6 +13,8 @@ MAX_RESOLVE_HTML_BYTES = 2 * 1024 * 1024
 _FB_ID_RE = re.compile(r"(?:pfbid[A-Za-z0-9]+|\d+)")
 _REEL_ID_RE = re.compile(r"\d+")
 _GROUP_SUBPATH_RE = re.compile(r"[\da-f]+")
+_STORY_BUCKET_RE = re.compile(r"[A-Za-z0-9._-]+")
+_STORY_TOKEN_RE = re.compile(r"[A-Za-z0-9._~:+%=-]+")
 _LOCALE_SUBDOMAINS = frozenset(
     {
         "ar-ar",
@@ -158,6 +160,20 @@ def is_facebook_url(url: str | None) -> bool:
     return parts.scheme.lower() in ("http", "https") and _host_is_facebook(host)
 
 
+def is_facebook_story_url(url: str | None) -> bool:
+    """Return True if url is a valid Facebook Story permalink (/stories/<bucket>/<token>)."""
+    if not url:
+        return False
+    text = url.strip()
+    if not text or any(ch.isspace() for ch in text):
+        return False
+    try:
+        canonical = canonicalize_facebook_url(text)
+    except (InvalidUrlError, UnsupportedError):
+        return False
+    return urlsplit(canonical).path.startswith("/stories/")
+
+
 def is_short_share_url(url: str) -> bool:
     try:
         parts = urlsplit(_with_scheme(url))
@@ -279,6 +295,17 @@ def canonicalize_facebook_url(url: str) -> str:
             return f"{FACEBOOK_ORIGIN}/reel/{segments[1]}"
         raise _invalid()
 
+    if segments and segments[0].lower() == "stories":
+        if (
+            len(segments) == 3
+            and segments[1] not in (".", "..")
+            and segments[2] not in (".", "..")
+            and _STORY_BUCKET_RE.fullmatch(segments[1])
+            and _STORY_TOKEN_RE.fullmatch(segments[2])
+        ):
+            return f"{FACEBOOK_ORIGIN}/stories/{segments[1]}/{segments[2]}"
+        raise _invalid()
+
     if lower_path in ("/story.php", "/permalink.php"):
         story_fbid = _single_fb_id_param(query_params, "story_fbid")
         owner_id = _single_fb_id_param(query_params, "id")
@@ -287,7 +314,7 @@ def canonicalize_facebook_url(url: str) -> str:
         query = urlencode([("id", owner_id), ("story_fbid", story_fbid)])
         return f"{FACEBOOK_ORIGIN}{lower_path}?{query}"
 
-    reserved = ("watch", "reel", "reels", "videos", "share")
+    reserved = ("watch", "reel", "reels", "videos", "share", "stories")
     if (
         len(segments) in (3, 4)
         and segments[1].lower() == "videos"

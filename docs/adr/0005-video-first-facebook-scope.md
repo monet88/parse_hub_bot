@@ -1,3 +1,11 @@
-# Video-first Facebook scope
+# Video-first Facebook scope (amended for Facebook Stories)
 
-The Facebook milestone is video-first: Facebook videos and Reels are supported, with a Reel playlist response allowed to select its first usable video entry. Mixed photo/video posts and multi-video posts on non-Reel URLs are rejected as unsupported instead of returning one video from a mixed post. Photo-only posts, photo albums, profile-photo browsing, stories, live broadcasts, private groups, and Marketplace are excluded. Photo support can be added later behind the Facebook adapter seam without disturbing the video path, and `gallery-dl` is deliberately left out for now.
+The Facebook milestone is video-first for feed content and amended to support authenticated Facebook Stories (`/stories/<bucket>/<token>`):
+
+- **Supported Facebook content:**
+  - **Videos and Reels** via the dedicated `yt-dlp` adapter (`services/facebook_video.py`), with a Reel playlist response allowed to select its first usable video entry.
+  - **Facebook Stories** (`/stories/<bucket>/<token>`) via the lightweight SSR HTML adapter (`services/facebook_story.py`) using `httpx`, stdlib `ElementTree` DASH MPD parsing, and local `ffmpeg` muxing:
+    - **Video stories** (choosing 8-bit H.264 DASH+AAC when strictly higher resolution than progressive HD or when progressive is absent, otherwise progressive MP4, with fresh CDN re-extraction on download).
+    - **Reshared-Reel stories** (validating and canonicalizing the referenced Reel URL before delegating to `parse_facebook_video` with the pinned Story cookie while keeping `raw_url` as the Story canonical URL, falling back to the background photo only on `ContentUnavailableError` or `UnsupportedError`).
+    - **Photo stories** (full-resolution CDN photo download ranked by quality tier, filtering out cropped thumbnails, static assets, and non-CDN URLs).
+- **Still excluded:** Mixed photo/video feed posts and multi-video feed posts on non-Reel URLs are rejected as unsupported instead of returning one video from a mixed post. Feed photo-only posts, `story.php` feed posts, photo albums, profile-photo browsing, live broadcasts, private groups, and Marketplace remain excluded, and `gallery-dl` remains out of scope.

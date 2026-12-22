@@ -4,7 +4,7 @@ from typing import Literal, Self
 
 import httpx
 from parsehub import ParseHub, Platform
-from parsehub.errors import LoginRequiredError, ParseHubError
+from parsehub.errors import InvalidUrlError, LoginRequiredError, ParseHubError, UnsupportedError
 from parsehub.types import (
     AnyParseResult,
     ContentUnavailableError,
@@ -26,6 +26,8 @@ from .facebook_url import (
     resolve_facebook_url,
 )
 from .facebook_video import parse_facebook_video
+from .instagram_story import parse_instagram_story, validate_instagram_story_cookie
+from .instagram_url import canonicalize_instagram_story_url, is_instagram_story_url
 
 logger = logger.bind(name="ParseService")
 
@@ -141,6 +143,8 @@ class ParseService:
     def _classify_url(self, url: str) -> Platform | None:
         if is_facebook_url(url):
             return Platform.FACEBOOK
+        if is_instagram_story_url(url):
+            return Platform.INSTAGRAM
         platform = self.parser.get_platform(url)
         return None if platform is Platform.FACEBOOK else platform
 
@@ -166,6 +170,9 @@ class ParseService:
     def looks_like_facebook(self, text: str | None) -> bool:
         return self.classify(text) is Platform.FACEBOOK
 
+    def is_instagram_story(self, url: str | None) -> bool:
+        return is_instagram_story_url(url)
+
     def extract_candidate_urls(self, text: str | None, limit: int = 10) -> list[str]:
         """Extract deduplicated, supported Candidate URLs from Share text in order."""
         if not text:
@@ -185,6 +192,8 @@ class ParseService:
         logger.debug(f"开始解析 {candidate_url}")
         if p is Platform.FACEBOOK:
             return await self._parse_facebook(candidate_url)
+        if p is Platform.INSTAGRAM and is_instagram_story_url(candidate_url):
+            return await self._parse_instagram_story(candidate_url)
 
         max_retries = 3
         for attempt in range(1, max_retries + 1):
@@ -269,6 +278,40 @@ class ParseService:
                     raise
         raise
 
+    async def _parse_instagram_story(self, url: str) -> AnyParseResult:
+        canonical = canonicalize_instagram_story_url(url)
+        logger.debug(f"开始解析 Instagram Story: {canonical}")
+        max_retries = 3
+        for attempt in range(1, max_retries + 1):
+            cookie = pl_cfg.roll_cookie("instagram")
+            cookie_value = cookie.get_secret_value() if cookie else None
+            proxy = pl_cfg.roll_parser_proxy("instagram")
+            try:
+                result = await parse_instagram_story(canonical, cookie=cookie_value, proxy=proxy)
+                result.platform = Platform.INSTAGRAM
+                result.raw_url = canonical
+                if cookie_value:
+                    cookie_health.record_success(cookie_value, platform_id="instagram")
+                return result
+            except Exception as e:
+                logger.warning(
+                    redact_secrets(
+                        f"Instagram Story 解析失败, attempt={attempt}/{max_retries}, err={e}",
+                        [cookie_value] if cookie_value else [],
+                    )
+                )
+                if cookie_value and _used_cookie(e):
+                    cookie_health.record_failure("instagram", cookie_value, e, canonical)
+                elif not cookie_value and isinstance(e, LoginRequiredError):
+                    cookie_health.record_failed_url("instagram", canonical)
+                if (
+                    isinstance(e, (ContentUnavailableError, UnsupportedError, InvalidUrlError))
+                    or (not cookie_value and isinstance(e, LoginRequiredError))
+                    or attempt >= max_retries
+                ):
+                    raise
+        raise
+
     async def test_cookie(self, url: str, cookie: str, *, record_health: bool = True) -> None:
         """用指定 cookie 解析一次; record_health=False 时只做元数据校验, 不写 CookieHealth"""
         match = self._first_supported_candidate(url)
@@ -289,6 +332,18 @@ class ParseService:
                 raise
             if record_health:
                 cookie_health.record_success(cookie, platform_id="facebook")
+            return
+        if p is Platform.INSTAGRAM and is_instagram_story_url(candidate_url):
+            proxy = pl_cfg.roll_parser_proxy("instagram")
+            canonical = canonicalize_instagram_story_url(candidate_url)
+            try:
+                await validate_instagram_story_cookie(canonical, cookie=cookie, proxy=proxy)
+            except Exception as e:
+                if record_health and _used_cookie(e):
+                    cookie_health.record_failure("instagram", cookie, e, canonical, alert=False)
+                raise
+            if record_health:
+                cookie_health.record_success(cookie, platform_id="instagram")
             return
         try:
             pr = await self.parser.parse(candidate_url, cookie=cookie, proxy=pl_cfg.roll_parser_proxy(p.id))
@@ -324,14 +379,20 @@ class ParseService:
                     cookie_health.record_failed_url("facebook", candidate_url)
                 raise
 
+        if p is Platform.INSTAGRAM and is_instagram_story_url(candidate_url):
+            return canonicalize_instagram_story_url(candidate_url)
+
         max_retries = 3
         for attempt in range(1, max_retries + 1):
             try:
                 proxy = pl_cfg.roll_parser_proxy(p.id)
                 logger.debug(redact_secrets(f"使用配置: proxy={proxy}, attempt={attempt}/{max_retries}"))
                 raw_url = await self.parser.get_raw_url(candidate_url, proxy=proxy, clean_all=clean_all)
-                logger.debug(f"原始 URL: {raw_url}")
-                return str(raw_url)
+                raw_url_str = str(raw_url)
+                if p is Platform.INSTAGRAM and is_instagram_story_url(raw_url_str):
+                    raw_url_str = canonicalize_instagram_story_url(raw_url_str)
+                logger.debug(f"原始 URL: {raw_url_str}")
+                return raw_url_str
             except Exception as e:
                 logger.warning(redact_secrets(f"获取原始 URL 失败, attempt={attempt}/{max_retries}, err={e}"))
                 if attempt >= max_retries:

@@ -58,6 +58,7 @@ from services import (
     cache_scope_key,
 )
 from services.cache import parse_cache, persistent_cache
+from services.instagram_url import is_instagram_story_url, is_instagram_user_bucket_url
 from utils.helpers import is_private_chat_type, to_list, with_request_id
 from utils.rate_limit import ParseRateLimitExceeded, parse_rate_limit
 from utils.redaction import redact_error
@@ -253,7 +254,7 @@ async def handle_parse(req: ParseRequest) -> bool:
         await reporter.report_error(req.t_("获取原始链接"), e)
         return False
     resolve_s = time.perf_counter() - t_start
-    parse_input = raw_url if svc.is_facebook(raw_url) else req.url
+    parse_input = raw_url if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url)) else req.url
     scope_key = cache_scope_key(from_user.id, raw_url)
     return await _execute_parse(
         req,
@@ -304,7 +305,8 @@ async def _execute_parse(
     resolve_s: float = 0.0,
     allow_waiter_retry: bool = True,
 ) -> bool:
-    if options.use_caching and not req.bypass_cache:
+    allow_persistent_cache = not is_instagram_user_bucket_url(raw_url)
+    if allow_persistent_cache and options.use_caching and not req.bypass_cache:
         cached_status = await _try_send_cached(sender, req, raw_url, scope_key)
         if cached_status is not None:
             return cached_status
@@ -325,7 +327,7 @@ async def _execute_parse(
         if (result := await pipeline.run()) is None:
             if pipeline.waited:
                 logger.debug("Singleflight 等待完成, 重新检查缓存")
-                if options.use_caching and not req.bypass_cache:
+                if allow_persistent_cache and options.use_caching and not req.bypass_cache:
                     cached_status = await _try_send_cached(sender, req, raw_url, scope_key)
                     if cached_status is not None:
                         return cached_status
@@ -357,16 +359,17 @@ async def _execute_parse(
                     await sender.rich_message(
                         rich_message=InputRichMessage(markdown=caption),
                     )
-                    await persistent_cache.set(
-                        scope_key,
-                        raw_url,
-                        CacheEntry(
-                            parse_result=CacheParseResult(
-                                title=parse_result.title, content=parse_result.markdown_content
+                    if allow_persistent_cache:
+                        await persistent_cache.set(
+                            scope_key,
+                            raw_url,
+                            CacheEntry(
+                                parse_result=CacheParseResult(
+                                    title=parse_result.title, content=parse_result.markdown_content
+                                ),
+                                rich=True,
                             ),
-                            rich=True,
-                        ),
-                    )
+                        )
                     await reporter.dismiss()
                     return True
 
@@ -387,14 +390,15 @@ async def _execute_parse(
                 custom_content=req.custom_content,
             )
             await sender.text_with_preview_above(caption)
-            await persistent_cache.set(
-                scope_key,
-                raw_url,
-                CacheEntry(
-                    parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content),
-                    telegraph_url=ph_url,
-                ),
-            )
+            if allow_persistent_cache:
+                await persistent_cache.set(
+                    scope_key,
+                    raw_url,
+                    CacheEntry(
+                        parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content),
+                        telegraph_url=ph_url,
+                    ),
+                )
             await reporter.dismiss()
             return True
 
@@ -421,7 +425,8 @@ async def _execute_parse(
             cache_entry = CacheEntry(
                 parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content)
             )
-            await persistent_cache.set(scope_key, raw_url, cache_entry)
+            if allow_persistent_cache:
+                await persistent_cache.set(scope_key, raw_url, cache_entry)
             await reporter.dismiss()
             return True
 
@@ -454,7 +459,7 @@ async def _execute_parse(
                         format_label(req.t_("GIF 过多跳过上传, 请自行下载")),
                         reply_markup=build_gif_button(to_list(parse_result.media)),
                     )
-                elif media_list is not None:
+                elif media_list is not None and allow_persistent_cache:
                     await persistent_cache.set(
                         scope_key,
                         raw_url,
@@ -480,7 +485,7 @@ async def _execute_parse(
         try:
             media_cache_entry = await send_media(sender, parse_result, result.processed_list, caption, _t=req.t_)
             upload_s = time.perf_counter() - t_upload
-            if media_cache_entry:
+            if media_cache_entry and allow_persistent_cache:
                 await persistent_cache.set(scope_key, raw_url, media_cache_entry)
             await reporter.dismiss()
             total_s = resolve_s + result.parse_s + result.download_s + result.process_s + upload_s

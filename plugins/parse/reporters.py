@@ -14,6 +14,7 @@ from plugins.helpers import format_label
 from plugins.parse.sender import MessageSender
 from repo.settings import SettingsConfig
 from services import ParseService, SettingsService, StatusReporter
+from services.instagram_story import StoryItemLimitError
 from utils.helpers import is_private_chat_type, track_task
 from utils.redaction import redact_error
 
@@ -73,7 +74,12 @@ class MessageStatusReporter(StatusReporter):
             return
 
         t = format_label(self._t(f"{stage}错误:"))
-        text = self._t(f"{t} \n```\n{redact_error(error)}```")
+        err_text = (
+            self._t("Instagram Story 数量超过上限 (最多 30 项)，请发送单条 Story 链接")
+            if isinstance(error, StoryItemLimitError)
+            else redact_error(error)
+        )
+        text = f"{t} \n```\n{err_text}```"
         await self._edit_text(
             text,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
@@ -145,7 +151,12 @@ class InlineStatusReporter(StatusReporter):
             return
 
         t = format_label(self._t(f"{stage}错误:"))
-        text = self._t(f"{t} \n```\n{redact_error(error)}```")
+        err_text = (
+            self._t("Instagram Story 数量超过上限 (最多 30 项)，请发送单条 Story 链接")
+            if isinstance(error, StoryItemLimitError)
+            else redact_error(error)
+        )
+        text = f"{t} \n```\n{err_text}```"
         await self._edit_inline_text(
             inline_message_id=self._mid, text=text, link_preview_options=LinkPreviewOptions(is_disabled=True)
         )

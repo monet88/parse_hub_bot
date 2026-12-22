@@ -162,6 +162,7 @@ async def fetch_ssr_html(
     timeout: float = DEFAULT_SSR_TIMEOUT,
     is_login_url: Callable[[str], bool] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    allow_404: bool = False,
 ) -> SsrFetchResult:
     """Fetch an SSR HTML page with strict HTTPS allowlist, redirect validation, domain-bound cookies, and size cap."""
     current = validate_ssr_url(url, allowlist)
@@ -227,7 +228,7 @@ async def fetch_ssr_html(
                             f"需要登录 (HTTP {status_code})",
                             cookie=SecretCookie(cookie) if (cookie and cookie_sent) else None,
                         )
-                    if status_code >= 400:
+                    if status_code >= 400 and not (allow_404 and status_code == 404):
                         raise ParseError(f"SSR 请求失败 (HTTP {status_code})")
 
                     html_text = await read_capped_html(response, max_bytes=max_bytes)

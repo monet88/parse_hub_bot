@@ -56,6 +56,7 @@ from plugins.parse.reporters import InlineStatusReporter
 from repo.settings import SettingsConfig
 from services import ParseService, SettingsService, UserService, cache_scope_key
 from services.cache import CacheEntry, CacheMediaType, parse_cache, persistent_cache
+from services.instagram_url import is_instagram_story_url, is_instagram_user_bucket_url
 from services.media import fetch_thumb, resolve_media_info
 from services.pipeline import ParsePipeline
 from utils.helpers import to_list, with_request_id
@@ -139,7 +140,7 @@ async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
         async with get_session() as session:
             lang = await UserService(session).get_lang(inline_query.from_user.id)
             config = await SettingsService(session).get_config_by_user(inline_query.from_user.id)
-        if cached := await persistent_cache.get(scope_key):
+        if not is_instagram_user_bucket_url(raw_url) and (cached := await persistent_cache.get(scope_key)):
             logger.debug("inline: 缓存命中, 构建 cached 结果")
             results = build_cached_inline_results(cached, raw_url, lang, config)
             await inline_query.answer(results[:50], cache_time=60, is_personal=True)
@@ -147,7 +148,9 @@ async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
 
         parse_result = await parse_cache.get(scope_key)
         if parse_result is None:
-            parse_input = raw_url if svc.is_facebook(raw_url) else inline_query.query
+            parse_input = (
+                raw_url if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url)) else inline_query.query
+            )
             parse_result = await svc.parse(parse_input)
             await parse_cache.set(scope_key, parse_result)
 
@@ -201,7 +204,7 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
             raise
         logger.warning(f"inline 获取原始 URL 失败: {redact_error(e)}")
         return
-    parse_input = raw_url if svc.is_facebook(raw_url) else query
+    parse_input = raw_url if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url)) else query
     scope_key = cache_scope_key(chosen_result.from_user.id, raw_url)
 
     cached_result = await parse_cache.get(scope_key)

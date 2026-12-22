@@ -35,6 +35,8 @@ from core.shortcut_tokens import ShortcutTokenStore, shortcut_token_store
 from i18n import t_
 from log import logger
 from services.gallery_media import GalleryMediaError, GalleryMediaNormalizer, UnsupportedGalleryMediaError
+from services.instagram_story import StoryItemLimitError
+from services.instagram_url import is_instagram_story_url
 from services.parser import ParseService, classify_validation_error
 from services.pipeline import ParsePipeline, StatusReporter
 from services.shortcut_api import AUTHENTICATED_TOKEN_ID_KEY, ShortcutExtension
@@ -215,6 +217,8 @@ def _verify_dl_ticket(key: bytes, ticket: str, *, job_id: str, index: int, now: 
 def _map_error(exc: BaseException) -> tuple[int, str, str]:
     if isinstance(exc, _JobLimitError):
         return exc.status, exc.code, _sanitize_client_message(exc.message, fallback="Request exceeds job limits.")
+    if isinstance(exc, StoryItemLimitError):
+        return 413, "too_many_items", "Story or highlight exceeds the maximum of 30 items."
     if isinstance(exc, (UnsupportedError, UnsupportedGalleryMediaError)):
         return 422, "unsupported_media", "Unsupported media or post type."
     if isinstance(exc, LoginRequiredError):
@@ -807,7 +811,7 @@ class ShortcutJobManager:
                     candidate_url = job.pipeline_url
                     raw_url = await ps.get_raw_url(candidate_url)
                     is_fb = ps.is_facebook(candidate_url) or ps.is_facebook(raw_url)
-                    pipeline_url = raw_url if is_fb else candidate_url
+                    pipeline_url = raw_url if (is_fb or is_instagram_story_url(raw_url)) else candidate_url
 
                     dedupe_dirs: list[Path] = []
                     deduped = False

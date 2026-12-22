@@ -11,6 +11,7 @@ from core import bs
 from db import get_session
 from log import logger
 from repo.cache import CacheRepo
+from services.instagram_url import is_instagram_user_bucket_url
 from utils.redaction import redact_error
 
 
@@ -153,8 +154,15 @@ class PersistentCache:
     def _now() -> datetime:
         return datetime.now(UTC)
 
+    @staticmethod
+    def _is_uncacheable_url(scope_key: str, canonical_url: str | None = None) -> bool:
+        candidate = canonical_url if canonical_url is not None else (
+            scope_key.split(":", 1)[1] if ":" in scope_key else scope_key
+        )
+        return is_instagram_user_bucket_url(candidate)
+
     async def get(self, scope_key: str) -> CacheEntry | None:
-        if self._disable:
+        if self._disable or self._is_uncacheable_url(scope_key):
             return None
 
         key = self._make_key(scope_key)
@@ -177,7 +185,7 @@ class PersistentCache:
             return entry
 
     async def set(self, scope_key: str, canonical_url: str, entry: CacheEntry) -> None:
-        if self._disable:
+        if self._disable or self._is_uncacheable_url(scope_key, canonical_url):
             return
 
         key = self._make_key(scope_key)

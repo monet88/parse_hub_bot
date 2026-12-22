@@ -34,6 +34,7 @@ from plugins.parse.rich import (
 from repo.settings import SettingsConfig
 from services import ParseService, SettingsService, UserService, cache_scope_key
 from services.cache import CacheEntry, parse_cache, persistent_cache
+from services.instagram_url import is_instagram_story_url, is_instagram_user_bucket_url
 from services.pipeline import ParsePipeline, PipelineResult, StatusReporter
 from utils.helpers import to_list, with_request_id
 from utils.redaction import redact_error
@@ -201,10 +202,10 @@ async def _guest_parse(
 ) -> None:
     svc = ParseService()
     raw_url = await svc.get_raw_url(query)
-    parse_input = raw_url if svc.is_facebook(raw_url) else query
+    parse_input = raw_url if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url)) else query
     scope_key = cache_scope_key(user_id, raw_url)
 
-    if cached := await persistent_cache.get(scope_key):
+    if not is_instagram_user_bucket_url(raw_url) and (cached := await persistent_cache.get(scope_key)):
         logger.debug("guest: 缓存命中")
         if cached.media:
             caption = build_caption_by_str(

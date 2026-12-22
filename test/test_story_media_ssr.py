@@ -933,7 +933,7 @@ def test_empty_cookie_pool_seeds_last_failed_url_in_parse_service(monkeypatch: p
     ig_url = "https://www.instagram.com/stories/user/999/"
     with pytest.raises(LoginRequiredError):
         asyncio.run(svc.parse(ig_url))
-    assert health.last_failed_url("instagram") == ig_url
+    assert health.last_failed_url("instagram") == "https://www.instagram.com/stories/user/999"
 
 
 def test_get_raw_url_records_facebook_login_failure_only_when_cookie_was_used(

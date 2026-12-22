@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ENDPOINT = 'http://127.0.0.1:8787/cookie-sync';
 const LEGACY_SECRET = 'legacy-secret-token';
-const FB_HEADER = 'c_user=42; datr=d-1; fr=fr-1; xs=xs-1';
+const FB_HEADER = 'c_user=42; datr=d-1; xs=xs-1';
 const THREADS_HEADER = 'csrftoken=csrf-1; sessionid=sid-1';
 const IG_HEADER = 'ds_user_id=99; sessionid=99%3Aigsecret%3A1';
 
@@ -29,6 +29,8 @@ function fbCookies(overrides = {}) {
     makeCookie({ name: 'c_user', value: overrides.c_user ?? '42', domain: '.facebook.com' }),
     makeCookie({ name: 'xs', value: overrides.xs ?? 'xs-1', domain: '.facebook.com', httpOnly: true }),
     makeCookie({ name: 'fr', value: overrides.fr ?? 'fr-1', domain: '.facebook.com' }),
+    makeCookie({ name: 'ps_l', value: overrides.ps_l ?? 'fb-psl-1', domain: '.facebook.com' }),
+    makeCookie({ name: 'ps_n', value: overrides.ps_n ?? 'fb-psn-1', domain: '.facebook.com' }),
     makeCookie({ name: 'datr', value: 'd-1', domain: '.facebook.com' }),
     makeCookie({ name: 'wd', value: overrides.wd ?? 'wd-1', domain: '.facebook.com' }),
     makeCookie({ name: 'presence', value: overrides.presence ?? 'presence-1', domain: '.facebook.com' }),
@@ -390,7 +392,7 @@ test('startup posts each platform to the fixed loopback URL with JSON-only heade
   });
   const serializedBodies = JSON.stringify(fetchImpl.calls.map((call) => call.body));
   for (const excluded of [
-    'wd-1', 'presence-1', 'dpr-1', 'threads-ui',
+    'wd-1', 'presence-1', 'dpr-1', 'fr-1', 'fb-psl-1', 'fb-psn-1', 'threads-ui',
     'rur-1', 'ig-csrf-1', 'ig-wd-1', 'ig-dpr-1', 'ig-nrcb-1', 'ig-psl-1', 'ig-psn-1',
   ]) {
     assert.equal(serializedBodies.includes(excluded), false);
@@ -547,22 +549,22 @@ test('cookies.onChanged debounces relevant changes and ignores UI-only, subdomai
     assert.equal(callsByPlatform(fetchImpl, 'threads').length, 0);
 
     fetchImpl.calls.length = 0;
-    for (const name of ['wd', 'presence', 'dpr']) {
+    for (const name of ['wd', 'presence', 'dpr', 'fr', 'ps_l', 'ps_n']) {
       const uiCookie = shared.cookies.facebook.find((c) => c.name === name);
       uiCookie.value = `${name}-churn`;
       events.onChanged.emit(changeEvent({ ...uiCookie }));
     }
     t.mock.timers.tick(10000);
     await flushAsync();
-    assert.equal(fetchImpl.calls.length, 0, 'UI-only cookie changes must be ignored');
+    assert.equal(fetchImpl.calls.length, 0, 'UI-only and volatile Facebook cookie changes must be ignored');
 
     events.onChanged.emit(changeEvent(makeCookie({ name: 'xs', value: 'sub', domain: '.m.facebook.com' })));
     t.mock.timers.tick(10000);
     await flushAsync();
     assert.equal(fetchImpl.calls.length, 0, 'subdomain changes must be ignored');
 
-    events.onChanged.emit(changeEvent(makeCookie({ name: 'fr', value: 'subpath', path: '/login' })));
-    events.onChanged.emit(changeEvent(makeCookie({ name: 'fr', value: 'other-store', storeId: '1' })));
+    events.onChanged.emit(changeEvent(makeCookie({ name: 'xs', value: 'subpath', path: '/login' })));
+    events.onChanged.emit(changeEvent(makeCookie({ name: 'xs', value: 'other-store', storeId: '1' })));
     t.mock.timers.tick(10000);
     await flushAsync();
     assert.equal(fetchImpl.calls.length, 0, 'non-root path and non-default store changes must be ignored');
@@ -577,20 +579,20 @@ test('cookies.onChanged debounces relevant changes and ignores UI-only, subdomai
     assert.equal(callsByPlatform(fetchImpl, 'facebook').length, 0);
 
     fetchImpl.calls.length = 0;
-    const frCookie = shared.cookies.facebook.find((c) => c.name === 'fr');
-    frCookie.value = 'fr-A';
-    events.onChanged.emit(changeEvent({ ...frCookie }));
+    const fbXsCookie = shared.cookies.facebook.find((c) => c.name === 'xs');
+    fbXsCookie.value = 'xs-A';
+    events.onChanged.emit(changeEvent({ ...fbXsCookie }));
     t.mock.timers.tick(2000);
     await flushAsync();
-    frCookie.value = 'fr-B';
-    events.onChanged.emit(changeEvent({ ...frCookie }));
+    fbXsCookie.value = 'xs-B';
+    events.onChanged.emit(changeEvent({ ...fbXsCookie }));
     t.mock.timers.tick(3999);
     await flushAsync();
     assert.equal(fetchImpl.calls.length, 0, 'newer change must reset the debounce timer');
     t.mock.timers.tick(1);
     await flushAsync();
     assert.equal(fetchImpl.calls.length, 1);
-    assert.equal(callsByPlatform(fetchImpl, 'facebook')[0].body.cookies.includes('fr=fr-B'), true);
+    assert.equal(callsByPlatform(fetchImpl, 'facebook')[0].body.cookies.includes('xs=xs-B'), true);
   } finally {
     t.mock.timers.reset();
   }

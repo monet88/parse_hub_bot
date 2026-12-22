@@ -4,6 +4,15 @@ export const PLATFORMS = Object.freeze(['facebook', 'threads', 'instagram']);
 
 export const UI_ONLY_COOKIES = new Set(['wd', 'presence', 'dpr']);
 
+export const FACEBOOK_VOLATILE_COOKIES = new Set([
+  'wd',
+  'presence',
+  'dpr',
+  'fr',
+  'ps_l',
+  'ps_n',
+]);
+
 export const INSTAGRAM_VOLATILE_COOKIES = new Set([
   'rur',
   'csrftoken',
@@ -15,7 +24,7 @@ export const INSTAGRAM_VOLATILE_COOKIES = new Set([
 ]);
 
 export const PLATFORM_VOLATILE_COOKIES = Object.freeze({
-  facebook: UI_ONLY_COOKIES,
+  facebook: FACEBOOK_VOLATILE_COOKIES,
   threads: UI_ONLY_COOKIES,
   instagram: INSTAGRAM_VOLATILE_COOKIES,
 });

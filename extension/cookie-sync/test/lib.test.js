@@ -39,8 +39,11 @@ test('collects only root/www root-path default-store live cookies, excludes UI c
     cookie({ name: 'xs', value: 'xs-root', domain: '.facebook.com', httpOnly: true }),
     cookie({ name: 'c_user', value: '42', domain: '.facebook.com' }),
     cookie({ name: 'datr', value: 'd1', domain: '.facebook.com' }),
+    cookie({ name: 'sb', value: 'root-sb', domain: '.facebook.com' }),
+    cookie({ name: 'sb', value: 'www-sb', domain: 'www.facebook.com' }),
     cookie({ name: 'fr', value: 'root-fr', domain: '.facebook.com' }),
-    cookie({ name: 'fr', value: 'www-fr', domain: 'www.facebook.com' }),
+    cookie({ name: 'ps_l', value: 'fb-psl', domain: '.facebook.com' }),
+    cookie({ name: 'ps_n', value: 'fb-psn', domain: '.facebook.com' }),
     cookie({ name: 'wd', value: 'ui-wd', domain: '.facebook.com' }),
     cookie({ name: 'presence', value: 'ui-presence', domain: '.facebook.com' }),
     cookie({ name: 'dpr', value: 'ui-dpr', domain: 'www.facebook.com' }),
@@ -50,8 +53,8 @@ test('collects only root/www root-path default-store live cookies, excludes UI c
 
   const facebook = collectPlatformCookies('facebook', cookies, NOW);
   assert.equal(facebook.loggedIn, true);
-  assert.equal(facebook.header, 'c_user=42; datr=d1; fr=root-fr; xs=xs-root');
-  for (const leaked of ['wd', 'presence', 'dpr', 'sessionid', 'threads-session', 'www-fr']) {
+  assert.equal(facebook.header, 'c_user=42; datr=d1; sb=root-sb; xs=xs-root');
+  for (const leaked of ['wd', 'presence', 'dpr', 'root-fr', 'fb-psl', 'fb-psn', 'sessionid', 'threads-session', 'www-sb']) {
     assert.equal(facebook.header.includes(leaked), false, `facebook header leaked ${leaked}`);
   }
 
@@ -91,23 +94,23 @@ test('filters subdomains, subpaths, other stores, expired cookies; keeps session
 
 test('root domain always wins over www and raw leading-dot forms have a deterministic tie-break', () => {
   const rootDotOverWww = collectPlatformCookies('facebook', [
-    cookie({ name: 'fr', value: 'www-plain', domain: 'www.facebook.com' }),
-    cookie({ name: 'fr', value: 'www-dot', domain: '.www.facebook.com' }),
-    cookie({ name: 'fr', value: 'root-dot', domain: '.facebook.com' }),
+    cookie({ name: 'sb', value: 'www-plain', domain: 'www.facebook.com' }),
+    cookie({ name: 'sb', value: 'www-dot', domain: '.www.facebook.com' }),
+    cookie({ name: 'sb', value: 'root-dot', domain: '.facebook.com' }),
   ], NOW);
-  assert.equal(rootDotOverWww.header, 'fr=root-dot');
+  assert.equal(rootDotOverWww.header, 'sb=root-dot');
 
   const wwwForms = collectPlatformCookies('facebook', [
-    cookie({ name: 'fr', value: 'www-dot', domain: '.www.facebook.com' }),
-    cookie({ name: 'fr', value: 'www-plain', domain: 'www.facebook.com' }),
+    cookie({ name: 'sb', value: 'www-dot', domain: '.www.facebook.com' }),
+    cookie({ name: 'sb', value: 'www-plain', domain: 'www.facebook.com' }),
   ], NOW);
-  assert.equal(wwwForms.header, 'fr=www-plain');
+  assert.equal(wwwForms.header, 'sb=www-plain');
 
   const rootForms = collectPlatformCookies('facebook', [
-    cookie({ name: 'fr', value: 'root-dot', domain: '.facebook.com' }),
-    cookie({ name: 'fr', value: 'root-plain', domain: 'facebook.com' }),
+    cookie({ name: 'sb', value: 'root-dot', domain: '.facebook.com' }),
+    cookie({ name: 'sb', value: 'root-plain', domain: 'facebook.com' }),
   ], NOW);
-  assert.equal(rootForms.header, 'fr=root-plain');
+  assert.equal(rootForms.header, 'sb=root-plain');
 
   const threadsRootOverWww = collectPlatformCookies('threads', [
     cookie({ name: 'sessionid', value: 'www', domain: 'www.threads.com' }),
@@ -164,9 +167,9 @@ test('header order is deterministic code-unit order, not locale order', () => {
     cookie({ name: 'a', value: '3' }),
     cookie({ name: 'A', value: '2' }),
     cookie({ name: 'Z', value: '1' }),
-    cookie({ name: 'fr', value: '5' }),
+    cookie({ name: 'sb', value: '5' }),
   ], NOW);
-  assert.equal(header, 'A=2; Z=1; a=3; fr=5; xs=4');
+  assert.equal(header, 'A=2; Z=1; a=3; sb=5; xs=4');
 });
 
 test('UI-only and Instagram volatile non-session cookies never contribute to payload or logged-in state', () => {
@@ -175,7 +178,10 @@ test('UI-only and Instagram volatile non-session cookies never contribute to pay
     cookie({ name: 'presence', value: 'active' }),
     cookie({ name: 'dpr', value: '2' }),
   ];
-  assert.deepEqual(collectPlatformCookies('facebook', uiOnly, NOW), { header: '', loggedIn: false });
+  const fbVolatile = ['wd', 'presence', 'dpr', 'fr', 'ps_l', 'ps_n'].map((name) => (
+    cookie({ name, value: `${name}-val`, domain: '.facebook.com' })
+  ));
+  assert.deepEqual(collectPlatformCookies('facebook', fbVolatile, NOW), { header: '', loggedIn: false });
   assert.deepEqual(collectPlatformCookies('threads', uiOnly.map((c) => ({ ...c, domain: '.threads.com' })), NOW), { header: '', loggedIn: false });
 
   const igVolatile = ['rur', 'csrftoken', 'wd', 'dpr', 'ig_nrcb', 'ps_l', 'ps_n'].map((name) => (
@@ -226,7 +232,7 @@ test('platformForDomain and cookieChangePlatform match only root/www root-path d
   assert.equal(platformForDomain(''), null);
   assert.equal(platformForDomain(null), null);
 
-  for (const name of ['wd', 'presence', 'dpr']) {
+  for (const name of ['wd', 'presence', 'dpr', 'fr', 'ps_l', 'ps_n']) {
     assert.equal(cookieChangePlatform(cookie({ name })), null, `${name} change must be ignored`);
   }
   for (const name of ['rur', 'csrftoken', 'wd', 'dpr', 'ig_nrcb', 'ps_l', 'ps_n']) {

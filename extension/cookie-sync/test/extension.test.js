@@ -43,6 +43,8 @@ function threadsCookies(overrides = {}) {
     makeCookie({ name: 'sessionid', value: overrides.sessionid ?? 'sid-1', domain: '.threads.com', httpOnly: true }),
     makeCookie({ name: 'csrftoken', value: 'csrf-1', domain: '.threads.com' }),
     makeCookie({ name: 'wd', value: 'threads-ui', domain: '.threads.com' }),
+    makeCookie({ name: 'ps_l', value: 'threads-psl-1', domain: '.threads.com' }),
+    makeCookie({ name: 'ps_n', value: 'threads-psn-1', domain: '.threads.com' }),
   ];
 }
 
@@ -392,7 +394,8 @@ test('startup posts each platform to the fixed loopback URL with JSON-only heade
   });
   const serializedBodies = JSON.stringify(fetchImpl.calls.map((call) => call.body));
   for (const excluded of [
-    'wd-1', 'presence-1', 'dpr-1', 'fr-1', 'fb-psl-1', 'fb-psn-1', 'threads-ui',
+    'wd-1', 'presence-1', 'dpr-1', 'fr-1', 'fb-psl-1', 'fb-psn-1',
+    'threads-ui', 'threads-psl-1', 'threads-psn-1',
     'rur-1', 'ig-csrf-1', 'ig-wd-1', 'ig-dpr-1', 'ig-nrcb-1', 'ig-psl-1', 'ig-psn-1',
   ]) {
     assert.equal(serializedBodies.includes(excluded), false);

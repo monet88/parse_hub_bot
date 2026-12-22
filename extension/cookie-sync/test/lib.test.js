@@ -182,7 +182,10 @@ test('UI-only and Instagram volatile non-session cookies never contribute to pay
     cookie({ name, value: `${name}-val`, domain: '.facebook.com' })
   ));
   assert.deepEqual(collectPlatformCookies('facebook', fbVolatile, NOW), { header: '', loggedIn: false });
-  assert.deepEqual(collectPlatformCookies('threads', uiOnly.map((c) => ({ ...c, domain: '.threads.com' })), NOW), { header: '', loggedIn: false });
+  const threadsVolatile = ['wd', 'presence', 'dpr', 'ps_l', 'ps_n'].map((name) => (
+    cookie({ name, value: `${name}-val`, domain: '.threads.com' })
+  ));
+  assert.deepEqual(collectPlatformCookies('threads', threadsVolatile, NOW), { header: '', loggedIn: false });
 
   const igVolatile = ['rur', 'csrftoken', 'wd', 'dpr', 'ig_nrcb', 'ps_l', 'ps_n'].map((name) => (
     cookie({ name, value: `${name}-val`, domain: '.instagram.com' })
@@ -234,6 +237,13 @@ test('platformForDomain and cookieChangePlatform match only root/www root-path d
 
   for (const name of ['wd', 'presence', 'dpr', 'fr', 'ps_l', 'ps_n']) {
     assert.equal(cookieChangePlatform(cookie({ name })), null, `${name} change must be ignored`);
+  }
+  for (const name of ['wd', 'presence', 'dpr', 'ps_l', 'ps_n']) {
+    assert.equal(
+      cookieChangePlatform(cookie({ name, domain: '.threads.com' })),
+      null,
+      `threads ${name} change must be ignored`,
+    );
   }
   for (const name of ['rur', 'csrftoken', 'wd', 'dpr', 'ig_nrcb', 'ps_l', 'ps_n']) {
     assert.equal(

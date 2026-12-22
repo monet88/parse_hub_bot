@@ -13,6 +13,14 @@ export const FACEBOOK_VOLATILE_COOKIES = new Set([
   'ps_n',
 ]);
 
+export const THREADS_VOLATILE_COOKIES = new Set([
+  'wd',
+  'presence',
+  'dpr',
+  'ps_l',
+  'ps_n',
+]);
+
 export const INSTAGRAM_VOLATILE_COOKIES = new Set([
   'rur',
   'csrftoken',
@@ -25,7 +33,7 @@ export const INSTAGRAM_VOLATILE_COOKIES = new Set([
 
 export const PLATFORM_VOLATILE_COOKIES = Object.freeze({
   facebook: FACEBOOK_VOLATILE_COOKIES,
-  threads: UI_ONLY_COOKIES,
+  threads: THREADS_VOLATILE_COOKIES,
   instagram: INSTAGRAM_VOLATILE_COOKIES,
 });
 

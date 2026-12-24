@@ -152,6 +152,7 @@ class Bot(Client):
             await self.set_admin_menu()
             await self._start_cookie_sync()
             await self._start_shortcut_api()
+            logger.info("Bot ready")
         except BaseException:
             try:
                 await self._stop(call_super_stop=super_started, cleanup_downloads=False)

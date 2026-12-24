@@ -580,6 +580,7 @@ async def mux_dash_streams(
             await _run_ffmpeg_mux_once(
                 cmd, output_path=tmp_out, label=work_dir.name, timeout=timeout, wait_timeout=wait_timeout
             )
+            logger.info(f"[StoryMedia] DASH mux done: label={work_dir.name}, encoder=copy, audio_is_aac={audio_is_aac}")
         else:
             nvenc_cmd = build_ffmpeg_mux_cmd(
                 v_path,
@@ -593,11 +594,17 @@ async def mux_dash_streams(
                 await _run_ffmpeg_mux_once(
                     nvenc_cmd, output_path=tmp_out, label=work_dir.name, timeout=timeout, wait_timeout=wait_timeout
                 )
+                logger.info(
+                    f"[StoryMedia] DASH mux done: label={work_dir.name}, "
+                    f"encoder=hevc_nvenc, audio_is_aac={audio_is_aac}"
+                )
             except DownloadError as exc:
                 msg = str(exc)
                 if "timed out" in msg or "Failed to execute" in msg:
                     raise
-                logger.debug("Story hevc_nvenc mux failed, falling back to libx264 CPU")
+                logger.warning(
+                    f"[StoryMedia] hevc_nvenc mux failed for {work_dir.name}, falling back to libx264 CPU: {exc}"
+                )
                 _safe_unlink(tmp_out)
                 cpu_cmd = build_ffmpeg_mux_cmd(
                     v_path,
@@ -610,6 +617,7 @@ async def mux_dash_streams(
                 await _run_ffmpeg_mux_once(
                     cpu_cmd, output_path=tmp_out, label=work_dir.name, timeout=timeout, wait_timeout=wait_timeout
                 )
+                logger.info(f"[StoryMedia] DASH mux done: label={work_dir.name}, encoder=libx264, audio_is_aac=False")
 
         os.replace(tmp_out, dest)
         return dest

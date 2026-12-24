@@ -481,9 +481,14 @@ class MediaProcessingUnit:
         )
         try:
             self.logger("视频 codec 不兼容 iOS，尝试 hevc_nvenc 转码")
-            return await self._run_video_to_output(nvenc_cmd, out)
+            res = await self._run_video_to_output(nvenc_cmd, out)
+            logger.info(
+                f"[Media] Video transcode done: file={file_path.name}, encoder=hevc_nvenc, copy_audio={copy_audio}"
+            )
+            return res
         except RuntimeError as exc:
             self.logger(f"hevc_nvenc 不可用或失败，回退 libx264 CPU 转码: {exc}")
+            logger.warning(f"[Media] hevc_nvenc failed for {file_path.name}, falling back to libx264 CPU: {exc}")
             cpu_cmd = self._build_video_cmd(
                 file_path,
                 out,
@@ -492,7 +497,9 @@ class MediaProcessingUnit:
                 video_args=CPU_H264_VIDEO_ARGS,
                 copy_audio=False,
             )
-            return await self._run_video_to_output(cpu_cmd, out)
+            res = await self._run_video_to_output(cpu_cmd, out)
+            logger.info(f"[Media] Video transcode done: file={file_path.name}, encoder=libx264, copy_audio=False")
+            return res
 
     async def _normalize_video(self, file_path: Path, info: VideoProbeInfo) -> Path:
         out = self.output_dir / f"{file_path.stem}_{uuid.uuid4().hex[:8]}_compat.mp4"
@@ -508,9 +515,15 @@ class MediaProcessingUnit:
             )
             try:
                 self.logger("视频流兼容，执行无损封装/音频修正")
-                return await self._run_video_to_output(copy_cmd, out)
+                res = await self._run_video_to_output(copy_cmd, out)
+                logger.info(
+                    f"[Media] Video normalize done: file={file_path.name}, encoder=copy, "
+                    f"vcodec={info.vcodec}, acodec={info.acodec or 'none'}, copy_audio={info.audio_compat}"
+                )
+                return res
             except RuntimeError as exc:
                 self.logger(f"无损封装失败，回退转码: {exc}")
+                logger.warning(f"[Media] Stream copy failed for {file_path.name}, falling back to transcode: {exc}")
                 return await self._transcode_video(
                     file_path, out, v_map=info.v_map, a_map=info.a_map, copy_audio=False
                 )

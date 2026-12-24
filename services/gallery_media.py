@@ -255,10 +255,13 @@ class GalleryMediaNormalizer:
         )
         try:
             await self._run_video_cmd(nvenc_cmd, tmp, src_name=src.name)
+            logger.info(
+                f"[GalleryMedia] Video transcode done: file={src.name}, encoder=hevc_nvenc, copy_audio={copy_audio}"
+            )
         except GalleryMediaError as exc:
             if self._is_non_fallback_error(exc):
                 raise
-            logger.debug(f"hevc_nvenc failed for {src.name}, falling back to libx264 CPU")
+            logger.warning(f"[GalleryMedia] hevc_nvenc failed for {src.name}, falling back to libx264 CPU: {exc}")
             _safe_unlink(tmp)
             cpu_cmd = self._build_video_cmd(
                 src,
@@ -271,6 +274,7 @@ class GalleryMediaNormalizer:
                 use_nvenc=False,
             )
             await self._run_video_cmd(cpu_cmd, tmp, src_name=src.name)
+            logger.info(f"[GalleryMedia] Video transcode done: file={src.name}, encoder=libx264, copy_audio=False")
 
     @staticmethod
     def _build_video_cmd(

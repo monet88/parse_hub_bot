@@ -429,8 +429,13 @@ async def send_raw(
 
         if len(docs + gifs) == 1:
             all_docs = docs + gifs
+            single_markup = build_result_markup(result.parse_result.raw_url, _direct_media_url(result.parse_result))
             await sender.upload_document()
-            sent_msg = await sender.force_document(media_input(all_docs[0].media), caption=caption)
+            sent_msg = await sender.force_document(
+                media_input(all_docs[0].media),
+                caption=caption,
+                reply_markup=single_markup,
+            )
             if livephoto_videos and sent_msg:
                 await sender.reply_to(sent_msg).force_document(
                     media_input(livephoto_videos[0].media),
@@ -454,7 +459,9 @@ async def send_raw(
                     format_label(_t("GIF 下载链接")),
                     reply_markup=build_gif_button(to_list(result.parse_result.media)),
                 )
-            await sender.text_no_preview(caption)
+            await _send_caption_with_markup(
+                sender, caption, build_result_markup(result.parse_result.raw_url, None)
+            )
 
     except Exception as e:
         logger.error(f"Raw 模式上传失败: {redact_error(e)}")
@@ -496,7 +503,11 @@ async def send_zip(
     await reporter.report(_t("上 传 中..."))
     try:
         await sender.upload_document()
-        await sender.document(str(pack_path), caption=caption)
+        await sender.document(
+            str(pack_path),
+            caption=caption,
+            reply_markup=build_result_markup(result.parse_result.raw_url, None),
+        )
     except Exception as e:
         logger.error(f"上传失败: {redact_error(e)}")
         await reporter.report_error(_t("上传"), e)
@@ -544,7 +555,15 @@ async def send_media(
             media_list = await send_single(sender, photos_videos, animations, caption, reply_markup=reply_markup)
         else:
             logger.debug(f"多媒体模式发送: total={all_count}")
-            media_list = await send_multi(sender, photos_videos, animations, caption, media_refs, _t=_t)
+            media_list = await send_multi(
+                sender,
+                photos_videos,
+                animations,
+                caption,
+                media_refs,
+                _t=_t,
+                reply_markup=build_result_markup(parse_result.raw_url, None),
+            )
 
     if media_list is None:
         return None
@@ -595,6 +614,7 @@ async def send_cached(
         await sender.text_no_preview(caption)
         return
 
+    source_markup = build_result_markup(url, None)
     if sender.config.rich_media_mode and entry.rich_media:
         try:
             caption_blocks = rich_caption_blocks(
@@ -610,6 +630,7 @@ async def send_cached(
                 caption_blocks,
                 slideshow=sender.config.rich_slideshow,
                 _t=_t,
+                reply_markup=source_markup,
             )
             return
         except Exception as e:
@@ -620,7 +641,13 @@ async def send_cached(
             sender, entry.media[0], caption, video_cover=sender.config.video_cover, reply_markup=reply_markup
         )
     else:
-        await send_cached_multi(sender, entry.media, caption, video_cover=sender.config.video_cover)
+        await send_cached_multi(
+            sender,
+            entry.media,
+            caption,
+            video_cover=sender.config.video_cover,
+            reply_markup=source_markup,
+        )
 
 
 async def send_rich_media(
@@ -630,6 +657,7 @@ async def send_rich_media(
     *,
     slideshow: bool,
     _t: PreLocaleSelector | None = None,
+    reply_markup: Ikm | None = None,
 ) -> list[CacheMedia] | None:
     """图文/多媒体以富文本消息发送: 所有媒体进幻灯片/拼图(超出上限自动分条, 文档块除外),
     文档独立块和 caption 块附在最后一条。返回缓存媒体, 与返回块数不符时返回 None。"""
@@ -637,10 +665,14 @@ async def send_rich_media(
     standalone = [b for b in blocks if isinstance(b, InputRichBlockDocument)]
     slideshow_blocks = [b for b in blocks if not isinstance(b, InputRichBlockDocument)]
 
+    messages = list(rich_media_messages(blocks, caption_blocks, slideshow=slideshow, limit=RICH_MEDIA_LIMIT, _t=_t))
     media_list: list[CacheMedia] = []
-    for message in rich_media_messages(blocks, caption_blocks, slideshow=slideshow, limit=RICH_MEDIA_LIMIT, _t=_t):
+    for idx, message in enumerate(messages):
         await sender.upload_photo()
-        sent = await sender.rich_message(message)
+        sent = await sender.rich_message(
+            message,
+            reply_markup=reply_markup if idx == len(messages) - 1 else None,
+        )
         if sent:
             media_list.extend(cache_media_from_rich_message(sent))
 
@@ -853,6 +885,13 @@ def build_gif_button(media_refs: Sequence[AnyMediaRef | None]) -> Ikm:
     return Ikm(ikbs)
 
 
+async def _send_caption_with_markup(sender: MessageSender, caption: str, reply_markup: Ikm | None) -> None:
+    if caption.strip():
+        await sender.text_no_preview(caption, reply_markup=reply_markup)
+    elif reply_markup is not None:
+        await sender.text_no_preview(format_label("URL gốc"), reply_markup=reply_markup)
+
+
 async def send_multi(
     sender: MessageSender,
     photos_videos: list[InputMediaPhoto | InputMediaVideo],
@@ -861,6 +900,7 @@ async def send_multi(
     media_refs: Sequence[AnyMediaRef],
     *,
     _t: PreLocaleSelector,
+    reply_markup: Ikm | None = None,
 ) -> list[CacheMedia] | None:
     """发送多个媒体（动图逐条、图片视频分批），返回 CacheMedia 列表。"""
     media_list: list[CacheMedia] = []
@@ -872,16 +912,18 @@ async def send_multi(
             reply_markup=build_gif_button(media_refs),
         )
     else:
-        for ani in animations:
+        for ani_idx, ani in enumerate(animations):
             await sender.upload_photo()
-            caption_ = caption if ani == animations[-1] and not photos_videos else ""
+            is_last = ani_idx == len(animations) - 1 and not photos_videos
+            caption_ = caption if is_last else ""
+            markup_ = reply_markup if is_last else None
             try:
-                sent = await sender.animation(media_input(ani.media), caption=caption_)
+                sent = await sender.animation(media_input(ani.media), caption=caption_, reply_markup=markup_)
             except Exception as e:
                 logger.warning(f"上传失败 {redact_error(e)}, 使用兼容模式上传")
                 not_cache = True
                 await sender.upload_document()
-                await sender.force_document(media_input(ani.media), caption=caption_)
+                await sender.force_document(media_input(ani.media), caption=caption_, reply_markup=markup_)
             else:
                 if sent and sent.document:
                     media_list.append(CacheMedia(type=CacheMediaType.DOCUMENT, file_id=sent.document.file_id))
@@ -892,7 +934,7 @@ async def send_multi(
     sent_count = 0
     try:
         for batch_idx, batch in enumerate(pv_batches):
-            if batch_idx == len(pv_batches) - 1:
+            if batch_idx == len(pv_batches) - 1 and reply_markup is None:
                 batch[0].caption = caption
 
             await sender.upload_photo()
@@ -903,18 +945,21 @@ async def send_multi(
                     media_list.append(cm)
     except Exception as e:
         logger.warning(f"上传失败 {redact_error(e)}, 使用兼容模式上传")
+        not_cache = True
         remaining = photos_videos[sent_count:]
         input_documents: list[InputMediaDocument] = [
             InputMediaDocument(media=media_input(item.media)) for item in remaining
         ]
         doc_batches = list(batched(input_documents, 10))
         for doc_idx, document_batch in enumerate(doc_batches):
-            if doc_idx == len(doc_batches) - 1:
+            if doc_idx == len(doc_batches) - 1 and reply_markup is None:
                 document_batch[-1].caption = caption
 
             await sender.upload_document()
             await sender.media_group(list(document_batch))
-        return None
+
+    if pv_batches and reply_markup is not None:
+        await _send_caption_with_markup(sender, caption, reply_markup)
 
     return None if not_cache else media_list
 
@@ -951,7 +996,14 @@ async def send_cached_single(
             await sender.force_document(m.file_id, caption=caption, reply_markup=reply_markup)
 
 
-async def send_cached_multi(sender: MessageSender, media: list[CacheMedia], caption: str, *, video_cover: bool) -> None:
+async def send_cached_multi(
+    sender: MessageSender,
+    media: list[CacheMedia],
+    caption: str,
+    *,
+    video_cover: bool,
+    reply_markup: Ikm | None = None,
+) -> None:
     """从缓存发送多个媒体。"""
     animations = [m for m in media if m.type == CacheMediaType.ANIMATION]
     audios = [m for m in media if m.type == CacheMediaType.AUDIO]
@@ -960,18 +1012,28 @@ async def send_cached_multi(sender: MessageSender, media: list[CacheMedia], capt
     for ani_idx, ani in enumerate(animations):
         await sender.upload_photo()
         is_last = ani_idx == len(animations) - 1 and not audios and not others
-        await sender.animation(ani.file_id, caption=caption if is_last else "")
+        await sender.animation(
+            ani.file_id,
+            caption=caption if is_last else "",
+            reply_markup=reply_markup if is_last else None,
+        )
 
     for audio_idx, aud in enumerate(audios):
         await sender.upload_audio()
         is_last = audio_idx == len(audios) - 1 and not others
-        await sender.audio(aud.file_id, caption=caption if is_last else "")
+        await sender.audio(
+            aud.file_id,
+            caption=caption if is_last else "",
+            reply_markup=reply_markup if is_last else None,
+        )
 
     media_group = build_cached_media_group(others, video_cover=video_cover)
     batches = list(batched(media_group, 10))
     for batch_idx, batch in enumerate(batches):
-        if batch_idx == len(batches) - 1:
+        if batch_idx == len(batches) - 1 and reply_markup is None:
             batch[0].caption = caption
 
         await sender.upload_photo()
         await sender.media_group(list(batch))
+    if batches and reply_markup is not None:
+        await _send_caption_with_markup(sender, caption, reply_markup)

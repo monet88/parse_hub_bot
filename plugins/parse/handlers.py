@@ -41,6 +41,7 @@ from plugins.parse.rich import build_rich_media_blocks, is_rich_media_result, ri
 from plugins.parse.sender import (
     MessageSender,
     build_gif_button,
+    build_result_markup,
     send_cached,
     send_media,
     send_raw,
@@ -449,7 +450,12 @@ async def _execute_parse(
                     custom_content=req.custom_content,
                 )
                 media_list = await send_rich_media(
-                    sender, blocks, caption_blocks, slideshow=req.config.rich_slideshow, _t=req.t_
+                    sender,
+                    blocks,
+                    caption_blocks,
+                    slideshow=req.config.rich_slideshow,
+                    _t=req.t_,
+                    reply_markup=build_result_markup(raw_url, None),
                 )
             except Exception as e:
                 logger.warning(f"富文本媒体发送失败, 退回常规媒体发送: {redact_error(e)}")

@@ -14,12 +14,14 @@ from parsehub.types import ImageFile, ImageRef
 from services.facebook_photo_post import (
     FacebookPhotoPostMultimediaParseResult,
     FacebookPhotoPostPhotoParseResult,
+    FacebookVideoOnlyPostError,
     is_facebook_post_url,
     parse_facebook_photo_post,
 )
 from services.parser import ParseService
 
 _FAKE_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+_FIXTURE_DIR = Path(__file__).parent / "fixtures" / "facebook"
 
 
 def _make_ssr_html(*payloads: dict[str, object]) -> str:
@@ -27,6 +29,11 @@ def _make_ssr_html(*payloads: dict[str, object]) -> str:
         f'<script type="application/json">{json.dumps(p)}</script>' for p in payloads
     )
     return f"<html><body>{scripts}</body></html>"
+
+
+def _fixture_transport(name: str) -> httpx.MockTransport:
+    html = (_FIXTURE_DIR / name).read_text(encoding="utf-8")
+    return httpx.MockTransport(lambda req: httpx.Response(200, headers={"content-type": "text/html"}, text=html))
 
 
 def _story_with_photos(
@@ -78,36 +85,7 @@ def test_is_facebook_post_url_matches_only_feed_posts() -> None:
 def test_single_photo_post_parse_and_download(tmp_path: Path) -> None:
     url = "https://www.facebook.com/page/posts/pfbid0Single123"
     photo_url = "https://scontent.fna.fbcdn.net/v/t39/single_full.jpg"
-    html = _make_ssr_html(
-        {
-            "__typename": "Story",
-            "permalink_url": url,
-            "message": {"text": "Hello photo"},
-            "attachments": [
-                {
-                    "styles": {
-                        "attachment": {
-                            "url": url,
-                            "media": {
-                                "__typename": "Photo",
-                                "id": "9001",
-                                "is_playable": False,
-                                "image": {
-                                    "uri": "https://scontent.fna.fbcdn.net/v/t39/thumb.jpg",
-                                    "width": 400,
-                                    "height": 500,
-                                },
-                                "viewer_image": {"uri": photo_url, "width": 1080, "height": 1350},
-                            },
-                        }
-                    }
-                }
-            ],
-        }
-    )
-    ssr_transport = httpx.MockTransport(
-        lambda req: httpx.Response(200, headers={"content-type": "text/html"}, text=html)
-    )
+    ssr_transport = _fixture_transport("single_photo.html")
     cdn_transport = httpx.MockTransport(
         lambda req: httpx.Response(200, headers={"content-type": "image/jpeg"}, content=_FAKE_PNG)
     )
@@ -226,35 +204,133 @@ def test_multi_photo_album_orders_dedups_and_ignores_neighbor_story(tmp_path: Pa
     assert [f.path.name for f in dl.media] == ["post_00.jpg", "post_01.jpg", "post_02.jpg"]
 
 
-def test_mixed_photo_and_video_post_raises_unsupported() -> None:
-    url = "https://www.facebook.com/page/posts/pfbid02Mixed123"
-    html = _make_ssr_html(
-        _story_with_photos(
-            permalink=url,
-            photos=[
-                {
-                    "__typename": "Photo",
-                    "id": "1",
-                    "is_playable": False,
-                    "viewer_image": {
-                        "uri": "https://scontent.fna.fbcdn.net/v/t39/a.jpg",
-                        "width": 1000,
-                        "height": 1000,
-                    },
-                },
-                {
-                    "__typename": "Video",
-                    "id": "2",
-                    "is_playable": True,
-                },
-            ],
+def test_legacy_album_fixture_extracts_photos() -> None:
+    url = "https://www.facebook.com/page/posts/pfbid0LegacyAlbum"
+    res = asyncio.run(
+        parse_facebook_photo_post(
+            url,
+            cookie="c_user=1; xs=tok",
+            ssr_transport=_fixture_transport("legacy_album.html"),
         )
     )
-    ssr_transport = httpx.MockTransport(
-        lambda req: httpx.Response(200, headers={"content-type": "text/html"}, text=html)
+    assert isinstance(res, FacebookPhotoPostMultimediaParseResult)
+    assert res.content == "Legacy album"
+    assert [m.url for m in res.media if isinstance(m, ImageRef)] == [
+        "https://scontent.fna.fbcdn.net/v/t39/legacy_p1.jpg",
+        "https://scontent.fna.fbcdn.net/v/t39/legacy_p2.jpg",
+    ]
+
+
+def test_layout_specific_album_containers_extract_dedupe_and_download(tmp_path: Path) -> None:
+    url = "https://www.facebook.com/page/posts/pfbid02FrameAlbum"
+    urls = [f"https://scontent.fna.fbcdn.net/v/t39/frame_p{i}.jpg" for i in range(1, 5)]
+    ssr_transport = _fixture_transport("frame_layout_album.html")
+    cdn_transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, headers={"content-type": "image/jpeg"}, content=_FAKE_PNG)
     )
-    with pytest.raises(UnsupportedError):
-        asyncio.run(parse_facebook_photo_post(url, cookie="c_user=1; xs=tok", ssr_transport=ssr_transport))
+
+    res = asyncio.run(
+        parse_facebook_photo_post(
+            url,
+            cookie="c_user=1; xs=tok",
+            ssr_transport=ssr_transport,
+            cdn_transport=cdn_transport,
+        )
+    )
+    assert isinstance(res, FacebookPhotoPostMultimediaParseResult)
+    assert res.content == "Frame layout album"
+    assert [m.url for m in res.media if isinstance(m, ImageRef)] == urls
+
+    dl = asyncio.run(res.download(path=str(tmp_path)))
+    assert [f.path.name for f in dl.media if isinstance(f, ImageFile)] == [
+        "post_00.jpg",
+        "post_01.jpg",
+        "post_02.jpg",
+        "post_03.jpg",
+    ]
+
+
+def test_mixed_photo_and_video_post_raises_unsupported() -> None:
+    url = "https://www.facebook.com/page/posts/pfbid02Mixed123"
+    with pytest.raises(UnsupportedError) as exc_info:
+        asyncio.run(
+            parse_facebook_photo_post(
+                url,
+                cookie="c_user=1; xs=tok",
+                ssr_transport=_fixture_transport("mixed_post.html"),
+            )
+        )
+    assert not isinstance(exc_info.value, FacebookVideoOnlyPostError)
+
+
+def test_video_only_post_raises_video_only_signal() -> None:
+    url = "https://www.facebook.com/page/posts/pfbid02VideoOnly123"
+    with pytest.raises(FacebookVideoOnlyPostError) as exc_info:
+        asyncio.run(
+            parse_facebook_photo_post(
+                url,
+                cookie="c_user=1; xs=tok",
+                ssr_transport=_fixture_transport("video_only_post.html"),
+            )
+        )
+    assert exc_info.value.video_url == "https://www.facebook.com/watch/?v=8001"
+
+
+def test_video_only_story_wrapper_extracts_reel_url_and_keeps_multi_video_ambiguous() -> None:
+    story_url = "https://www.facebook.com/story.php?id=61597191621820&story_fbid=122107014855573054"
+    reel_story: dict[str, object] = {
+        "__typename": "Story",
+        "post_id": "122107014855573054",
+        "permalink_url": "https://www.facebook.com/reel/2003201313994224/",
+        "attachments": [
+            {
+                "media": {"__typename": "Video", "id": "2003201313994224"},
+                "styles": {
+                    "attachment": {
+                        "url": "https://www.facebook.com/reel/2003201313994224/",
+                        "media": {
+                            "__typename": "Video",
+                            "id": "2003201313994224",
+                            "url": "https://www.facebook.com/reel/2003201313994224/",
+                            "permalink_url": "https://www.facebook.com/reel/2003201313994224/",
+                        },
+                    }
+                },
+            }
+        ],
+    }
+    reel_transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, headers={"content-type": "text/html"}, text=_make_ssr_html(reel_story))
+    )
+    with pytest.raises(FacebookVideoOnlyPostError) as reel_exc:
+        asyncio.run(parse_facebook_photo_post(story_url, cookie="c_user=1; xs=tok", ssr_transport=reel_transport))
+    assert reel_exc.value.video_url == "https://www.facebook.com/reel/2003201313994224"
+
+    multi_video_story: dict[str, object] = {
+        "__typename": "Story",
+        "post_id": "122107014855573054",
+        "permalink_url": story_url,
+        "attachments": [
+            {
+                "styles": {
+                    "attachment": {
+                        "all_subattachments": {
+                            "nodes": [
+                                {"media": {"__typename": "Video", "id": "101", "is_playable": True}},
+                                {"media": {"__typename": "Video", "id": "102", "is_playable": True}},
+                            ]
+                        }
+                    }
+                }
+            }
+        ],
+    }
+    multi_transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, headers={"content-type": "text/html"}, text=_make_ssr_html(multi_video_story))
+    )
+    with pytest.raises(FacebookVideoOnlyPostError) as multi_exc:
+        asyncio.run(parse_facebook_photo_post(story_url, cookie="c_user=1; xs=tok", ssr_transport=multi_transport))
+    assert multi_exc.value.video_url is None
 
 
 def test_login_redirect_and_missing_post_raise_expected_errors() -> None:
@@ -282,7 +358,7 @@ def test_login_redirect_and_missing_post_raise_expected_errors() -> None:
         asyncio.run(parse_facebook_photo_post(url, cookie="c_user=1; xs=tok", ssr_transport=empty_transport))
 
 
-def test_parser_share_p_falls_back_to_photo_post_on_no_video_formats() -> None:
+def test_parser_prefers_photo_post_over_unrelated_ytdlp_video() -> None:
     share_url = "https://www.facebook.com/share/p/1DqZXCdQmP/"
     canonical = "https://www.facebook.com/LoanLamcloset/posts/pfbid02Nv7ZS4ZguweisMYsGH6td87gLcb3wj3ZNfy4iYjVm7KUGyXvvGRMJCYiXHMYaeRal"
     fake_photo_res = FacebookPhotoPostPhotoParseResult(
@@ -307,12 +383,42 @@ def test_parser_share_p_falls_back_to_photo_post_on_no_video_formats() -> None:
     with (
         patch("services.parser.resolve_facebook_url", new=AsyncMock(return_value=canonical)),
         patch(
+            "services.parser.parse_facebook_photo_post",
+            new=AsyncMock(return_value=fake_photo_res),
+        ) as mock_photo,
+        patch(
             "services.parser.parse_facebook_video",
-            new=AsyncMock(side_effect=UnsupportedError("ERROR: [facebook] pfbid02: No video formats found!")),
-        ),
-        patch("services.parser.parse_facebook_photo_post", new=AsyncMock(return_value=fake_photo_res)) as mock_photo,
+            new=AsyncMock(side_effect=AssertionError("photo posts must not fall through to yt-dlp")),
+        ) as mock_video,
         patch("services.parser.pl_cfg", fake_cfg),
     ):
         result = asyncio.run(ps._parse_facebook(share_url))
     assert result is fake_photo_res
     mock_photo.assert_awaited_once()
+    mock_video.assert_not_awaited()
+
+
+def test_parser_uses_video_adapter_for_video_only_post() -> None:
+    from types import SimpleNamespace
+
+    share_url = "https://www.facebook.com/share/r/1CUCRZ2SL2/"
+    canonical = "https://www.facebook.com/story.php?id=61597191621820&story_fbid=122107014855573054"
+    reel_url = "https://www.facebook.com/reel/2003201313994224"
+    fake_video_res = SimpleNamespace()
+    ps = ParseService()
+    fake_cfg = SimpleNamespace(roll_cookie=lambda _p: None, roll_parser_proxy=lambda _p: None)
+    with (
+        patch("services.parser.resolve_facebook_url", new=AsyncMock(return_value=canonical)),
+        patch(
+            "services.parser.parse_facebook_photo_post",
+            new=AsyncMock(side_effect=FacebookVideoOnlyPostError("Facebook 帖子仅包含视频", video_url=reel_url)),
+        ) as mock_photo,
+        patch("services.parser.parse_facebook_video", new=AsyncMock(return_value=fake_video_res)) as mock_video,
+        patch("services.parser.pl_cfg", fake_cfg),
+    ):
+        result = asyncio.run(ps._parse_facebook(share_url))
+    assert result is fake_video_res
+    assert result.platform is Platform.FACEBOOK
+    assert result.raw_url == canonical
+    mock_photo.assert_awaited_once()
+    mock_video.assert_awaited_once_with(reel_url, cookie=None, proxy=None)

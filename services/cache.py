@@ -20,6 +20,16 @@ def cache_scope_key(user_id: int, canonical_url: str) -> str:
     return f"{user_id}:{canonical_url}"
 
 
+# Bump when a parser change alters the media kind, media count, or CacheEntry payload
+# contract. Old rows then miss automatically instead of resurfacing stale media after deploy.
+CACHE_FORMAT_VERSION = 2
+
+
+def cache_row_key(scope_key: str) -> str:
+    """Hash a scoped cache key under the current parser cache format version."""
+    return hashlib.sha256(f"v{CACHE_FORMAT_VERSION}:{scope_key}".encode()).hexdigest()
+
+
 class TTLCache:
     def __init__(self, ttl: float = 300, cleanup_interval: float = 60, maxsize: int = 0):
         self._ttl = ttl
@@ -148,7 +158,7 @@ class PersistentCache:
 
     @staticmethod
     def _make_key(url: str) -> str:
-        return hashlib.sha256(url.encode("utf-8")).hexdigest()
+        return cache_row_key(url)
 
     @staticmethod
     def _now() -> datetime:

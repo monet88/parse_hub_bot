@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,6 +39,7 @@ from services.facebook_url import (
     _is_login_or_checkpoint_url,
     canonicalize_facebook_url,
     extract_html_facebook_target,
+    is_facebook_story_url,
 )
 from services.facebook_video import CookieInput, _cookie_text
 from services.gallery_media import _rmtree_shielded
@@ -63,6 +64,14 @@ _POST_ID_BOUNDARY_TEMPLATE = r"(?<![A-Za-z0-9]){token}(?![A-Za-z0-9])"
 class _ExtractedPostPhoto:
     media_id: str | None
     photo: _PhotoCandidate
+
+
+class FacebookVideoOnlyPostError(UnsupportedError):
+    """Facebook feed post carries video only; the video adapter must handle it."""
+
+    def __init__(self, message: str = "Facebook 帖子仅包含视频", *, video_url: str | None = None) -> None:
+        super().__init__(message)
+        self.video_url = video_url
 
 
 def _to_secret(cookie: str | SecretStr | None) -> SecretStr | None:
@@ -134,6 +143,19 @@ def _story_matches_post(node: dict[str, Any], target_ids: set[str], id_patterns:
     return False
 
 
+def _iter_subattachment_media(attachment: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Yield photo media from every layout-specific subattachment container."""
+    for key, container in attachment.items():
+        if not key.endswith("_subattachments") or not isinstance(container, dict):
+            continue
+        nodes = container.get("nodes")
+        if not isinstance(nodes, list):
+            continue
+        for item in nodes:
+            if isinstance(item, dict) and isinstance(item.get("media"), dict):
+                yield item["media"]
+
+
 def _media_photo_score(node: dict[str, Any]) -> int:
     score = 0
     for att in node.get("attachments") or []:
@@ -141,13 +163,7 @@ def _media_photo_score(node: dict[str, Any]) -> int:
             continue
         style_att = (att.get("styles") or {}).get("attachment") if isinstance(att.get("styles"), dict) else None
         if isinstance(style_att, dict):
-            sub = style_att.get("all_subattachments")
-            if isinstance(sub, dict) and isinstance(sub.get("nodes"), list):
-                score += sum(
-                    1
-                    for item in sub["nodes"]
-                    if isinstance(item, dict) and isinstance(item.get("media"), dict)
-                )
+            score += sum(1 for _ in _iter_subattachment_media(style_att))
             if isinstance(style_att.get("media"), dict):
                 score += 1
         if isinstance(att.get("media"), dict):
@@ -181,6 +197,18 @@ def _is_video_media(media: dict[str, Any]) -> bool:
     return bool(media.get("playable_url") or media.get("playable_url_quality_hd") or media.get("video_versions"))
 
 
+def _canonical_direct_video_url(raw_url: Any) -> str | None:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    try:
+        canonical = canonicalize_facebook_url(raw_url)
+    except Exception:
+        return None
+    if is_facebook_post_url(canonical) or is_facebook_story_url(canonical):
+        return None
+    return canonical
+
+
 def _best_media_photo(media: dict[str, Any]) -> _PhotoCandidate | None:
     candidates: list[_PhotoCandidate] = []
     for key, tier in _IMAGE_TIER_BY_KEY.items():
@@ -197,12 +225,28 @@ def _extract_post_photos(story_node: dict[str, Any]) -> list[_ExtractedPostPhoto
     results: list[_ExtractedPostPhoto] = []
     seen_ids: set[str] = set()
     seen_urls: set[str] = set()
+    video_ids: set[str] = set()
+    video_urls: list[str] = []
+    anonymous_videos = 0
 
-    def _add_media(media: Any) -> None:
+    def _add_media(media: Any, container: dict[str, Any] | None = None) -> None:
+        nonlocal anonymous_videos
         if not isinstance(media, dict):
             return
         if _is_video_media(media):
-            raise UnsupportedError("Facebook 混合图文/视频帖子暂不支持")
+            raw_vid = media.get("id") or media.get("video_id")
+            if isinstance(raw_vid, (str, int)) and not isinstance(raw_vid, bool) and str(raw_vid):
+                video_ids.add(str(raw_vid))
+            else:
+                anonymous_videos += 1
+            for obj in (media, container, story_node):
+                if not isinstance(obj, dict):
+                    continue
+                for key in ("permalink_url", "url", "wwwURL"):
+                    if direct := _canonical_direct_video_url(obj.get(key)):
+                        if direct not in video_urls:
+                            video_urls.append(direct)
+            return
         if media.get("__typename") not in (None, "Photo"):
             return
         photo = _best_media_photo(media)
@@ -227,18 +271,30 @@ def _extract_post_photos(story_node: dict[str, Any]) -> list[_ExtractedPostPhoto
             continue
         style_att = (att.get("styles") or {}).get("attachment") if isinstance(att.get("styles"), dict) else None
         if isinstance(style_att, dict):
-            sub = style_att.get("all_subattachments")
-            if isinstance(sub, dict) and isinstance(sub.get("nodes"), list):
-                # shortcut: SSR embeds only the first 5 photos in all_subattachments;
-                # paginate via /photo/?fbid=...&set=<mediaset_token> if >5-photo albums are needed.
-                for item in sub["nodes"]:
-                    if isinstance(item, dict):
-                        _add_media(item.get("media"))
+            # shortcut: SSR embeds only the first 5 photos across the album layout
+            # containers (all_subattachments / *_sublayout* / two..five_photos_subattachments);
+            # paginate via /photo/?fbid=...&set=<mediaset_token> if >5-photo albums are needed.
+            for media in _iter_subattachment_media(style_att):
+                _add_media(media, style_att)
             if isinstance(style_att.get("media"), dict):
-                _add_media(style_att["media"])
+                _add_media(style_att["media"], style_att)
         if isinstance(att.get("media"), dict):
-            _add_media(att["media"])
+            _add_media(att["media"], style_att if isinstance(style_att, dict) else att)
 
+    if video_ids or anonymous_videos:
+        if results:
+            raise UnsupportedError("Facebook 混合图文/视频帖子暂不支持")
+        video_url: str | None = None
+        if len(video_ids) == 1 and anonymous_videos == 0:
+            vid = next(iter(video_ids))
+            video_url = (
+                video_urls[0]
+                if video_urls
+                else (f"https://www.facebook.com/watch/?v={vid}" if vid.isdigit() else None)
+            )
+        elif not video_ids and len(video_urls) == 1:
+            video_url = video_urls[0]
+        raise FacebookVideoOnlyPostError("Facebook 帖子仅包含视频", video_url=video_url)
     if not results:
         raise ContentUnavailableError("Facebook 帖子不包含可下载的图片")
     return results

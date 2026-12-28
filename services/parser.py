@@ -18,7 +18,11 @@ from utils.parsehub_speed import configure_parsehub_speed
 from utils.redaction import redact_error, redact_secrets
 
 from .cookie_health import cookie_health
-from .facebook_photo_post import is_facebook_post_url, parse_facebook_photo_post
+from .facebook_photo_post import (
+    FacebookVideoOnlyPostError,
+    is_facebook_post_url,
+    parse_facebook_photo_post,
+)
 from .facebook_story import parse_facebook_story
 from .facebook_story import probe_facebook_session as _probe_facebook_session
 from .facebook_url import (
@@ -249,6 +253,24 @@ class ParseService:
                     raise
         raise
 
+    async def _parse_facebook_canonical(
+        self,
+        canonical: str,
+        *,
+        cookie: str | None,
+        proxy: str | None,
+    ) -> AnyParseResult:
+        if is_facebook_story_url(canonical):
+            return await parse_facebook_story(canonical, cookie=cookie, proxy=proxy)
+        if is_facebook_post_url(canonical):
+            try:
+                return await parse_facebook_photo_post(canonical, cookie=cookie, proxy=proxy)
+            except FacebookVideoOnlyPostError as video_only:
+                # yt-dlp can surface unrelated feed videos for photo posts and drops formats on
+                # some story.php wrappers; prefer the SSR Story's direct reel/video URL when unique.
+                return await parse_facebook_video(video_only.video_url or canonical, cookie=cookie, proxy=proxy)
+        return await parse_facebook_video(canonical, cookie=cookie, proxy=proxy)
+
     async def _parse_facebook(self, url: str) -> AnyParseResult:
         logger.debug(f"开始解析 Facebook: {url}")
         max_retries = 3
@@ -261,19 +283,7 @@ class ParseService:
                     canonical = await resolve_facebook_url(url, cookie=cookie_value, proxy=proxy)
                 else:
                     canonical = canonicalize_facebook_url(url)
-                result: AnyParseResult
-                if is_facebook_story_url(canonical):
-                    result = await parse_facebook_story(canonical, cookie=cookie_value, proxy=proxy)
-                else:
-                    try:
-                        result = await parse_facebook_video(canonical, cookie=cookie_value, proxy=proxy)
-                    except UnsupportedError as video_err:
-                        if (
-                            not is_facebook_post_url(canonical)
-                            or "no video formats found" not in str(video_err).lower()
-                        ):
-                            raise
-                        result = await parse_facebook_photo_post(canonical, cookie=cookie_value, proxy=proxy)
+                result = await self._parse_facebook_canonical(canonical, cookie=cookie_value, proxy=proxy)
                 result.platform = Platform.FACEBOOK
                 result.raw_url = canonical
                 return result
@@ -338,10 +348,7 @@ class ParseService:
             proxy = pl_cfg.roll_parser_proxy("facebook")
             try:
                 canonical = await resolve_facebook_url(candidate_url, cookie=cookie, proxy=proxy)
-                if is_facebook_story_url(canonical):
-                    await parse_facebook_story(canonical, cookie=cookie, proxy=proxy)
-                else:
-                    await parse_facebook_video(canonical, cookie=cookie, proxy=proxy)
+                await self._parse_facebook_canonical(canonical, cookie=cookie, proxy=proxy)
             except Exception as e:
                 if record_health:
                     cookie_health.record_failure("facebook", cookie, e, candidate_url, alert=False)

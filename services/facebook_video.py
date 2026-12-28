@@ -1,3 +1,10 @@
+"""yt-dlp-backed Facebook video and Reel adapter.
+
+Use this only for video/Reel URLs or feed posts whose own SSR Story has video
+attachments. yt-dlp can return an unrelated feed video for a photo album post,
+so feed-post callers classify the post first (see docs/adr/0005-video-first-facebook-scope.md).
+"""
+
 import asyncio
 import os
 import re

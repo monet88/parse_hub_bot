@@ -9,7 +9,7 @@ import pytest
 from plugins.parse.context import ParseOptions
 from repo.settings import ParseMode
 from services import CacheEntry, CacheParseResult, ParsePipeline, cache_scope_key
-from services.cache import PersistentCache, TTLCache
+from services.cache import PersistentCache, TTLCache, cache_row_key
 from services.facebook_video import FacebookVideoParseResult
 from services.pipeline import _inflight
 
@@ -86,8 +86,8 @@ def test_persistent_cache_hashes_scope_key_and_stores_unscoped_url(monkeypatch: 
     asyncio.run(cache.set(scope_u1, url, entry))
     asyncio.run(cache.set(scope_u2, url, entry))
 
-    key_u1 = hashlib.sha256(scope_u1.encode()).hexdigest()
-    key_u2 = hashlib.sha256(scope_u2.encode()).hexdigest()
+    key_u1 = cache_row_key(scope_u1)
+    key_u2 = cache_row_key(scope_u2)
     assert set(FakeRepo.rows) == {key_u1, key_u2}
     assert FakeRepo.rows[key_u1].url == url
     assert FakeRepo.rows[key_u2].url == url
@@ -105,7 +105,23 @@ def test_persistent_cache_hashes_scope_key_and_stores_unscoped_url(monkeypatch: 
     assert key_u1 not in FakeRepo.rows
 
 
-def test_legacy_unscoped_cache_row_never_matches_namespaced_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unversioned_scoped_cache_row_never_matches_versioned_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = setup_persistent_cache(monkeypatch)
+    url = "https://www.facebook.com/reel/123"
+    scope = cache_scope_key(10, url)
+    entry = CacheEntry(parse_result=CacheParseResult(title="Old video", content="row"))
+    legacy_key = hashlib.sha256(scope.encode()).hexdigest()
+    FakeRepo.rows[legacy_key] = SimpleNamespace(
+        key=legacy_key,
+        url=url,
+        entry_json=entry.model_dump(mode="json"),
+        accessed_at=datetime.now(UTC),
+    )
+    assert cache_row_key(scope) != legacy_key
+    assert asyncio.run(cache.get(scope)) is None
+
+
+def test_legacy_unscoped_cache_row_never_matches_versioned_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = setup_persistent_cache(monkeypatch)
     url = "https://www.facebook.com/watch/?v=123"
     entry = CacheEntry(parse_result=CacheParseResult(title="Old", content="row"))
@@ -117,7 +133,7 @@ def test_legacy_unscoped_cache_row_never_matches_namespaced_lookup(monkeypatch: 
         accessed_at=datetime.now(UTC),
     )
     assert asyncio.run(cache.get(cache_scope_key(10, url))) is None
-    assert asyncio.run(cache.get(url)) == entry
+    assert asyncio.run(cache.get(url)) is None
 
 
 def test_only_preview_message_mode_enables_singleflight() -> None:

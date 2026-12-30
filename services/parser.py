@@ -261,12 +261,33 @@ class ParseService:
                     raise
         raise
 
+    async def _parse_facebook_video_with_fallback(
+        self,
+        url: str,
+        *,
+        cookie: str | None,
+        proxy: str | None,
+        allow_cookieless_fallback: bool,
+    ) -> AnyParseResult:
+        try:
+            return await parse_facebook_video(url, cookie=cookie, proxy=proxy)
+        except UnsupportedError as exc:
+            # Facebook serves a newer Relay schema to some logged-in sessions that omits
+            # legacy video fields yt-dlp expects; retry cookieless once for public videos.
+            if not cookie or not allow_cookieless_fallback:
+                raise
+            try:
+                return await parse_facebook_video(url, cookie=None, proxy=proxy)
+            except Exception:
+                raise exc from None
+
     async def _parse_facebook_canonical(
         self,
         canonical: str,
         *,
         cookie: str | None,
         proxy: str | None,
+        allow_cookieless_fallback: bool = True,
     ) -> AnyParseResult:
         if is_facebook_story_url(canonical):
             return await parse_facebook_story(canonical, cookie=cookie, proxy=proxy)
@@ -276,8 +297,18 @@ class ParseService:
             except FacebookVideoOnlyPostError as video_only:
                 # yt-dlp can surface unrelated feed videos for photo posts and drops formats on
                 # some story.php wrappers; prefer the SSR Story's direct reel/video URL when unique.
-                return await parse_facebook_video(video_only.video_url or canonical, cookie=cookie, proxy=proxy)
-        return await parse_facebook_video(canonical, cookie=cookie, proxy=proxy)
+                return await self._parse_facebook_video_with_fallback(
+                    video_only.video_url or canonical,
+                    cookie=cookie,
+                    proxy=proxy,
+                    allow_cookieless_fallback=allow_cookieless_fallback,
+                )
+        return await self._parse_facebook_video_with_fallback(
+            canonical,
+            cookie=cookie,
+            proxy=proxy,
+            allow_cookieless_fallback=allow_cookieless_fallback,
+        )
 
     async def _parse_facebook(self, url: str) -> AnyParseResult:
         logger.debug(f"开始解析 Facebook: {url}")
@@ -356,7 +387,12 @@ class ParseService:
             proxy = pl_cfg.roll_parser_proxy("facebook")
             try:
                 canonical = await resolve_facebook_url(candidate_url, cookie=cookie, proxy=proxy)
-                await self._parse_facebook_canonical(canonical, cookie=cookie, proxy=proxy)
+                await self._parse_facebook_canonical(
+                    canonical,
+                    cookie=cookie,
+                    proxy=proxy,
+                    allow_cookieless_fallback=False,
+                )
             except Exception as e:
                 if record_health:
                     cookie_health.record_failure("facebook", cookie, e, candidate_url, alert=False)

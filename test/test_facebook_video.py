@@ -893,6 +893,41 @@ def test_build_ydl_opts_sets_empty_proxy_to_ignore_ambient_env() -> None:
     assert opts["socket_timeout"] == SOCKET_TIMEOUT
 
 
+def test_parse_facebook_retries_cookieless_on_logged_in_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+
+    from services.parser import ParseService
+
+    reel_url = "https://www.facebook.com/reel/1486275906816897"
+    calls: list[str | None] = []
+    fake_res = SimpleNamespace()
+
+    async def fake_parse_video(url: str, *, cookie: str | None = None, proxy: str | None = None) -> Any:
+        calls.append(cookie)
+        if cookie is not None:
+            raise UnsupportedError("ERROR: [facebook] 1486275906816897: No video found")
+        return fake_res
+
+    svc = ParseService()
+    monkeypatch.setattr("services.parser.parse_facebook_video", fake_parse_video)
+    monkeypatch.setattr(
+        "services.parser.pl_cfg",
+        SimpleNamespace(roll_cookie=lambda _p: SecretStr(COOKIE), roll_parser_proxy=lambda _p: None),
+    )
+
+    result = asyncio.run(svc._parse_facebook(reel_url))
+    assert result is fake_res
+    assert calls == [COOKIE, None]
+
+    # Cookie validation must not fall back to cookieless extraction.
+    calls.clear()
+    with pytest.raises(UnsupportedError):
+        asyncio.run(svc.test_cookie(reel_url, COOKIE, record_health=False))
+    assert calls == [COOKIE]
+
+
 def test_pipeline_forwards_downloader_proxy_and_prefers_result_platform(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

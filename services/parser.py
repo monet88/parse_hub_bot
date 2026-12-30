@@ -40,6 +40,7 @@ from .instagram_story import (
 from .instagram_story import probe_instagram_session as _probe_instagram_session
 from .instagram_url import canonicalize_instagram_story_url, is_instagram_story_url
 from .threads_session import probe_threads_session as _probe_threads_session
+from .tiktok_fallback import parse_tiktok_fallback
 
 logger = logger.bind(name="ParseService")
 
@@ -211,8 +212,8 @@ class ParseService:
         for attempt in range(1, max_retries + 1):
             cookie = pl_cfg.roll_cookie(p.id)
             cookie_value = cookie.get_secret_value() if cookie else None
+            proxy = pl_cfg.roll_parser_proxy(p.id)
             try:
-                proxy = pl_cfg.roll_parser_proxy(p.id)
                 logger.debug(
                     redact_secrets(
                         f"使用配置: proxy={proxy}, cookie={'configured' if cookie_value else 'none'}, "
@@ -245,6 +246,13 @@ class ParseService:
                     cookie_health.record_failure(p.id, cookie_value, e, candidate_url)
                 elif not cookie_value and isinstance(e, LoginRequiredError):
                     cookie_health.record_failed_url(p.id, candidate_url)
+                if p is Platform.TIKTOK and isinstance(e, ContentUnavailableError):
+                    try:
+                        return await parse_tiktok_fallback(candidate_url, proxy=proxy)
+                    except Exception as fallback_err:
+                        logger.warning(
+                            f"TikTok 备用解析失败: {redact_error(fallback_err, [cookie_value] if cookie_value else ())}"
+                        )
                 if (
                     isinstance(e, (ContentUnavailableError, UnsupportedError, InvalidUrlError))
                     or (not cookie_value and isinstance(e, LoginRequiredError))

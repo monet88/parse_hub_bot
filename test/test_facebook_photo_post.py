@@ -333,6 +333,26 @@ def test_video_only_story_wrapper_extracts_reel_url_and_keeps_multi_video_ambigu
     assert multi_exc.value.video_url is None
 
 
+def test_story_redirect_to_reel_raises_video_only_with_reel_url() -> None:
+    story_url = "https://www.facebook.com/story.php?id=61580091831881&story_fbid=122152906953003061"
+    reel_url = "https://www.facebook.com/reel/1720493526383579/"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/story.php":
+            return httpx.Response(302, headers={"location": reel_url})
+        return httpx.Response(200, headers={"content-type": "text/html"}, text="<html><body>reel</body></html>")
+
+    with pytest.raises(FacebookVideoOnlyPostError) as exc_info:
+        asyncio.run(
+            parse_facebook_photo_post(
+                story_url,
+                cookie="c_user=1; xs=tok",
+                ssr_transport=httpx.MockTransport(handler),
+            )
+        )
+    assert exc_info.value.video_url == "https://www.facebook.com/reel/1720493526383579"
+
+
 def test_login_redirect_and_missing_post_raise_expected_errors() -> None:
     url = "https://www.facebook.com/page/posts/pfbid02Auth123"
     login_transport = httpx.MockTransport(

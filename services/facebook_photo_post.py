@@ -337,6 +337,10 @@ async def _fetch_post_photos(
             "Facebook 需要登录",
             cookie=SecretCookie(cookie) if (cookie and ssr.cookie_sent) else None,
         )
+    if direct_video := _canonical_direct_video_url(ssr.url):
+        raise FacebookVideoOnlyPostError("Facebook 帖子仅包含视频", video_url=direct_video)
+    if html_target and (direct_video := _canonical_direct_video_url(urljoin(ssr.url, html_target))):
+        raise FacebookVideoOnlyPostError("Facebook 帖子仅包含视频", video_url=direct_video)
 
     payloads = extract_script_json_payloads(ssr.html, required_keys=_POST_CONTAINER_KEYS)
     story_node = _find_target_post_node(payloads, canonical_url=canonical_url)

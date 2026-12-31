@@ -18,7 +18,8 @@ Safe cherry-pick/merge workflow and fork invariants for pulling changes from `z-
 
 ## Local checks and live E2E
 
-- Run `uv run python scripts/check.py` for ruff, mypy, pytest, extension node tests, and compose contract validation.
+- Runtime deployment: `parse_bot` runs locally in Windows Docker Desktop with named `data`/`logs` volumes (not on a VPS); host `data/` can lag behind live CookieSync, so reproduce live URL bugs inside the container (`docker exec parse_bot python ...`). If Docker Desktop is stopped, start it detached with `explorer.exe "C:\Program Files\Docker\Docker\Docker Desktop.exe"` (check recovery logs in `%LOCALAPPDATA%\parse-hub-bot\watchdog.log` from Scheduled Task `ParseHubBot-Watchdog`).
+- Run `uv run python scripts/check.py` for `uv.lock`, fork branding, ruff, mypy, pytest, extension node tests, and compose contract validation.
 - Never print plain `docker compose config` output when `.env` holds live secrets; use `uv run python scripts/check_compose.py` (redacted) or `docker compose config --quiet`.
 - Cookie sync manual Chrome checklist: `docs/testing/cookie-sync-manual-e2e.md`. `scripts/cookie_sync_smoke.py` uses isolated temporary data by default; `--live` snapshots `data/config/platform_config.yaml` first and prints the backup path.
 - iOS Shortcut builder & guides: edit `scripts/build_ios_shortcut.py` (HubSign release workflow in `.github/workflows/ios-shortcut.yml`), keep `docs/guides/ios-shortcut-setup.md` and `docs/guides/ios-shortcut-setup.vi.md` in sync, and run `uv run python scripts/shortcut_smoke.py` for live endpoint smoke checks without printing secrets.

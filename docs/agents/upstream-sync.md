@@ -24,6 +24,5 @@ Resolve conflicts by preserving these fork contracts:
 
 ## Required Verification Before Merging to `main`
 
-- Run `uv run python scripts/check.py` (ruff, mypy, pytest, extension tests, and Compose contract).
-- Confirm zero leftover references to `MisakaSisters`, `ParseHubot`, or `z-mio/parse_hub_bot` in `plugins/` and `i18n/`.
+- Run `uv run python scripts/check.py` (enforces `uv.lock`, fork branding in `plugins/` & `i18n/`, ruff, mypy, pytest, extension tests, and Compose contract).
 - Run `ponytail-review` on the branch diff before merging or pushing to `origin/main`.

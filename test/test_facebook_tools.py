@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from db.base import Base
 from db.models.cache import Cache
 from scripts.cache_clear import clear_cache_entries
+from scripts.check import find_upstream_branding_leaks
 from scripts.facebook_live_smoke import format_summary, summarize_result
 from services.cache import (
     CacheEntry,
@@ -147,3 +148,13 @@ def test_clear_cache_entries_for_one_user_keeps_other_users(tmp_path: Path, monk
     assert cleared["matched"] == 2 and cleared["deleted"] == 2
     assert _count_rows(session_factory) == 1
     asyncio.run(engine.dispose())
+
+
+def test_find_upstream_branding_leaks_flags_banned_tokens(tmp_path: Path) -> None:
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "i18n").mkdir()
+    (tmp_path / "plugins" / "ok.py").write_text("url = 'https://github.com/monet88/parse_hub_bot'\n", encoding="utf-8")
+    (tmp_path / "i18n" / "bad.yaml").write_text("help: 'Contact @ParseHubot or MisakaSisters'\n", encoding="utf-8")
+    hits = find_upstream_branding_leaks(tmp_path)
+    assert len(hits) == 2
+    assert all("i18n/bad.yaml:1:" in hit and "monet88/parse_hub_bot" in hit for hit in hits)

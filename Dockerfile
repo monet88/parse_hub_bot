@@ -7,18 +7,14 @@ WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
 
-COPY pyproject.toml uv.lock ./
-
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc python3-dev \
     && rm -rf /var/lib/apt/lists/*
 
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --no-install-project --frozen
+COPY pyproject.toml uv.lock ./
 
-COPY . .
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen
+    uv sync --no-install-project --no-dev --frozen
 
 FROM python:3.12-slim AS runtime
 
@@ -36,7 +32,8 @@ ENV PATH="/app/.venv/bin:$DENO_INSTALL/bin:$PATH"
 ENV LD_PRELOAD=libjemalloc.so.2
 
 WORKDIR /app
-COPY --from=build /app /app
+COPY --from=build /app/.venv /app/.venv
+COPY . .
 
 
 CMD ["python", "bot.py"]

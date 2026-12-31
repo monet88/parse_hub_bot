@@ -98,8 +98,12 @@ async def debug_facebook(url: str, *, attempts: int = 3) -> dict[str, Any]:
     svc = ParseService()
     probes: list[dict[str, Any]] = []
     parsed: list[dict[str, Any]] = []
+    no_cookie_probe: dict[str, Any] | None = None
     for _ in range(attempts):
-        probes.append(await probe_ytdlp(canonical, cookie=cookie, proxy=proxy))
+        probe = await probe_ytdlp(canonical, cookie=cookie, proxy=proxy)
+        probes.append(probe)
+        if cookie and not probe.get("ok") and no_cookie_probe is None:
+            no_cookie_probe = await probe_ytdlp(canonical, cookie=None, proxy=proxy)
         try:
             result = await svc.parse(url)
             parsed.append(summarize_result(result))
@@ -111,6 +115,7 @@ async def debug_facebook(url: str, *, attempts: int = 3) -> dict[str, Any]:
         "ssr": ssr,
         "cache": cache_entries,
         "ytdlp": probes,
+        "ytdlp_no_cookie": no_cookie_probe,
         "parse": parsed,
     }
 
@@ -148,6 +153,16 @@ def print_report(report: dict[str, Any]) -> None:
         else:
             media = ",".join(entry["media_types"]) or "none"
             print(f"  key={entry['key_prefix']} media={media}")
+    no_cookie = report.get("ytdlp_no_cookie")
+    if isinstance(no_cookie, dict):
+        if no_cookie.get("ok"):
+            print(
+                f"yt-dlp (no_cookie): video id={no_cookie['id']} uploader={no_cookie['uploader']} "
+                f"duration={no_cookie['duration']} {no_cookie['width']}x{no_cookie['height']} "
+                f"extractor={no_cookie['extractor']}"
+            )
+        else:
+            print(f"yt-dlp (no_cookie): ERROR {no_cookie['error']}")
     total = len(report["parse"])
     for index, (probe, parsed) in enumerate(zip(report["ytdlp"], report["parse"], strict=True), start=1):
         if probe.get("ok"):

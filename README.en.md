@@ -28,7 +28,7 @@ English
 
 ## 📌 About
 
-`monet88/parse_hub_bot` is a private, self-hosted fork of [Parse_Hub_Bot](https://github.com/z-mio/Parse_Hub_Bot) built on [ParseHub](https://github.com/z-mio/ParseHub). It is tailored for single-owner and small allowlisted-team deployments, adding fail-closed user access control (`ALLOWED_USER_IDS` + live `/admin` allowlist management), a dedicated Facebook video/Reels `yt-dlp` adapter, `/help` command menu with a private-chat admin guide, full English and Vietnamese UI (including `/admin`), and zero-config local Chrome cookie sync for Facebook and Threads.
+`monet88/parse_hub_bot` is a private, self-hosted fork of [Parse_Hub_Bot](https://github.com/z-mio/Parse_Hub_Bot) built on [ParseHub](https://github.com/z-mio/ParseHub). It is tailored for single-owner and small allowlisted-team deployments, adding fail-closed user access control (`ALLOWED_USER_IDS` + live `/admin` allowlist management), a dedicated Facebook video/Reels `yt-dlp` adapter, `/help` command menu with a private-chat admin guide, full English and Vietnamese UI (including `/admin`), and zero-config local Chrome cookie sync for Facebook, Threads, and Instagram.
 
 ## ✨ Features
 
@@ -42,7 +42,7 @@ English
   admins (in private chat) step-by-step instructions to add/remove allowed users; full English (`en-us`, default) and
   Vietnamese (`vi-vn`) translations including `/admin`
 - 🔄 **Zero-config local Chrome cookie sync** — Unpacked MV3 extension (`extension/cookie-sync/`) syncs logged-in
-  Facebook and Threads session cookies to the bot's local `127.0.0.1:8787` endpoint after metadata-only validation
+  Facebook, Threads, and Instagram (Stories/Highlights) session cookies to the bot's local `127.0.0.1:8787` endpoint after metadata-only validation
 - 📱 **iOS Shortcut HTTP download API** — Token-gated HTTP endpoint (`127.0.0.1:8788`, exposed via Tailscale Funnel) to save photos and videos directly into iOS Photos; see the [iOS Shortcut setup guide](docs/guides/ios-shortcut-setup.md)
 - ⚡ **Inline & guest modes** — Parse a link from any chat via `@BotUsername <link>` (all inline answers set
   `is_personal=True`; enable `/setinline` and `/setinlinefeedback` in `@BotFather`) or mention `@BotUsername`
@@ -53,7 +53,7 @@ English
 - 📦 **Multiple delivery modes** — Online preview (`/jx`), original file (`/raw`), packaged download (`/zip`), cache
   bypass (`/jxjx`)
 - 🐳 **Docker deployment** — Local `docker compose up -d --build` (with `restart: unless-stopped`, persistent `data`
-  and `logs` volumes, and loopback-only cookie sync) or GHCR image ready to use out of the box
+  and `logs` volumes, and loopback-only cookie sync), VPS deployment via the [VPS deployment guide](docs/guides/vps-deployment.md), or GHCR image ready to use out of the box
 
 ## 📦 Supported Platforms
 
@@ -207,7 +207,7 @@ Direct connection (no proxy)
 
 ### 🔄 Cookie Sync (Chrome extension)
 
-Facebook and Threads cookies can be kept in sync with the repository's unpacked Chrome MV3 extension in `extension/cookie-sync/`. The extension reads session cookies from your logged-in Chrome profile and submits them to the bot's local loopback endpoint; after validation succeeds, only that platform's cookie pool in `data/config/platform_config.yaml` is replaced. It supports only `facebook` and `threads`; the endpoint is enabled automatically when the bot starts, with no token, port, or extension settings to configure — just load the extension once. Once a platform has a stored cookie and the bot fails on a content link because of that cookie (a login/authentication failure on Facebook, or a cookie-attributed parse failure on Threads), validation automatically prefers that last failed URL, including a recorded Facebook short/share link when its resolution fails. A fresh install with no stored cookie, or a restart before any cookie-attributed failure exists, still needs a seed cookie via `/admin` or the optional validation URLs below when a changed cookie must be validated proactively.
+Facebook, Threads, and Instagram (Stories/Highlights) cookies can be kept in sync with the repository's unpacked Chrome MV3 extension in `extension/cookie-sync/`. The extension reads session cookies from your logged-in Chrome profile and submits them to the bot's local loopback endpoint; after validation succeeds, only that platform's cookie pool in `data/config/platform_config.yaml` is replaced. The endpoint is enabled automatically when the bot starts, with no token, port, or extension settings to configure — just load the extension once. Once a platform has a stored cookie and the bot fails on a content link because of that cookie (a login/authentication failure on Facebook, a cookie-attributed parse failure on Threads, or a cookie-attributed Story/Highlight failure on Instagram), validation automatically prefers that last failed URL, including a recorded Facebook short/share link when its resolution fails. On a fresh install or after a restart before any failed URL exists, all three platforms fall back automatically to authenticated viewer checks (and optional `COOKIE_SYNC_TEST_URLS` below remains supported).
 
 #### Usage
 
@@ -225,7 +225,7 @@ Facebook and Threads cookies can be kept in sync with the repository's unpacked 
 
 #### Optional validation URLs
 
-`COOKIE_SYNC_TEST_URLS` can stay empty during normal recovery: once the bot has recorded a cookie-attributed failure for a platform (a login/authentication failure on Facebook, or a cookie-attributed parse failure on Threads), validation automatically prefers that platform's last failed URL. On a fresh start or after a restart before any failed URL exists, a changed cookie needs at least one configured validation URL for that platform to sync proactively; otherwise **Sync now** returns a sanitized unavailable/not-configured result and leaves the existing cookie untouched. To configure it, set a JSON object mapping platform IDs to URLs in `.env` (e.g. `'{"facebook":"https://www.facebook.com/...","threads":"https://www.threads.com/@user/post/..."}'`); unset or blank means `{}`. URLs must point to real content that requires login (public pages cannot validate a cookie), and Threads URLs must be full `https://www.threads.com/...` or `https://threads.com/...` URLs — `threads.net` and scheme-less `threads.com/...` are not accepted.
+`COOKIE_SYNC_TEST_URLS` can stay empty during normal operation: once the bot has recorded a cookie-attributed failure for a platform, validation automatically prefers that platform's last failed URL, and cold starts fall back to authenticated viewer checks. To validate against specific content URLs instead, set a JSON object mapping platform IDs to URLs in `.env` (e.g. `'{"facebook":"https://www.facebook.com/...","threads":"https://www.threads.com/@user/post/...","instagram":"https://www.instagram.com/stories/..."}'`); unset or blank means `{}`. URLs must point to real content that requires login, Threads URLs must be full `https://www.threads.com/...` or `https://threads.com/...` URLs (`threads.net` and scheme-less `threads.com/...` are not accepted), and Instagram URLs must be Story or Highlight links.
 
 #### Validation, fallback, and limits
 

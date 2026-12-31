@@ -28,7 +28,7 @@ Tiếng Việt |
 
 ## 📌 Giới thiệu (About)
 
-`monet88/parse_hub_bot` là nhánh fork tự host, dùng riêng từ [Parse_Hub_Bot](https://github.com/z-mio/Parse_Hub_Bot) xây dựng trên thư viện lõi [ParseHub](https://github.com/z-mio/ParseHub). Dự án được tùy biến cho nhu cầu cá nhân hoặc nhóm nhỏ có danh sách cho phép, bổ sung kiểm soát truy cập mặc định từ chối (`ALLOWED_USER_IDS` + quản lý danh sách người dùng trực tiếp qua `/admin`), bộ tải Facebook video/Reels độc lập dùng `yt-dlp`, lệnh `/help` kèm hướng dẫn quản trị trong chat riêng, bản dịch đầy đủ tiếng Anh & tiếng Việt (bao gồm `/admin`), và tiện ích Chrome đồng bộ cookie nội bộ không cần cấu hình cho Facebook và Threads.
+`monet88/parse_hub_bot` là nhánh fork tự host, dùng riêng từ [Parse_Hub_Bot](https://github.com/z-mio/Parse_Hub_Bot) xây dựng trên thư viện lõi [ParseHub](https://github.com/z-mio/ParseHub). Dự án được tùy biến cho nhu cầu cá nhân hoặc nhóm nhỏ có danh sách cho phép, bổ sung kiểm soát truy cập mặc định từ chối (`ALLOWED_USER_IDS` + quản lý danh sách người dùng trực tiếp qua `/admin`), bộ tải Facebook video/Reels độc lập dùng `yt-dlp`, lệnh `/help` kèm hướng dẫn quản trị trong chat riêng, bản dịch đầy đủ tiếng Anh & tiếng Việt (bao gồm `/admin`), và tiện ích Chrome đồng bộ cookie nội bộ không cần cấu hình cho Facebook, Threads và Instagram.
 
 ## ✨ Tính năng nổi bật
 
@@ -42,7 +42,7 @@ Tiếng Việt |
   thêm/xóa người dùng cho quản trị viên trong chat riêng; hỗ trợ đầy đủ tiếng Anh (`en-us`, mặc định) và tiếng Việt
   (`vi-vn`) cho toàn bộ giao diện kể cả `/admin`
 - 🔄 **Đồng bộ cookie Chrome nội bộ (không cần cấu hình)** — Tiện ích Chrome MV3 (`extension/cookie-sync/`) tự đồng bộ
-  cookie phiên đăng nhập Facebook và Threads tới cổng nội bộ `127.0.0.1:8787` sau khi xác thực metadata
+  cookie phiên đăng nhập Facebook, Threads và Instagram (Story/Highlight) tới cổng nội bộ `127.0.0.1:8787` sau khi xác thực metadata
 - 📱 **API tải xuống cho iOS Shortcut** — Cổng HTTP xác thực bằng token (`127.0.0.1:8788`, kết nối ngoài qua Tailscale Funnel) giúp lưu ảnh/video trực tiếp vào iOS Photos; xem [hướng dẫn cài đặt iOS Shortcut](docs/guides/ios-shortcut-setup.vi.md)
 - ⚡ **Chế độ nội tuyến (inline) & khách (guest)** — Gõ `@BotUsername <liên kết>` trong bất kỳ đoạn chat nào (mọi kết
   quả nội tuyến đặt `is_personal=True`; cần bật `/setinline` và `/setinlinefeedback` tại `@BotFather`) hoặc nhắc
@@ -52,7 +52,7 @@ Tiếng Việt |
   `Tải chất lượng cao nhất` (có kiểm tra hạn link trực tiếp) và `URL gốc`
 - 📦 **Nhiều chế độ tải** — Xem trực tiếp (`/jx`), tệp gốc không nén (`/raw`), đóng gói ZIP (`/zip`), bỏ qua cache (`/jxjx`)
 - 🐳 **Triển khai bằng Docker** — Chạy gọn với `docker compose up -d --build` (`restart: unless-stopped`, volume riêng
-  cho `data`/`logs`, cookie sync chỉ mở trên `127.0.0.1`) hoặc kéo image GHCR chạy ngay
+  cho `data`/`logs`, cookie sync chỉ mở trên `127.0.0.1`), chạy trên VPS theo [hướng dẫn triển khai VPS](docs/guides/vps-deployment.md) hoặc kéo image GHCR chạy ngay
 
 ## 📦 Các nền tảng hỗ trợ
 
@@ -206,16 +206,17 @@ Kết nối trực tiếp (không dùng proxy)
 
 ### 🔄 Đồng bộ Cookie bằng tiện ích Chrome
 
-Cookie của **Facebook** và **Threads** có thể đồng bộ tự động bằng tiện ích Chrome MV3 chưa đóng gói tại thư mục
+Cookie của **Facebook**, **Threads** và **Instagram** (Story/Highlight) có thể đồng bộ tự động bằng tiện ích Chrome MV3 chưa đóng gói tại thư mục
 `extension/cookie-sync/`. Tiện ích đọc cookie phiên từ hồ sơ Chrome đã đăng nhập của bạn rồi gửi tới cổng nội bộ của
 bot; chỉ khi xác thực thành công, bot mới cập nhật lại nhóm cookie của nền tảng tương ứng trong
 `data/config/platform_config.yaml`. Cổng đồng bộ tự bật khi bot chạy, không cần token, không cần cấu hình cổng hay tùy
 chỉnh gì trên tiện ích — chỉ cần nạp tiện ích một lần.
 
-Khi một nền tảng đã có cookie nhưng gặp lỗi do hết hạn phiên (lỗi yêu cầu đăng nhập/xác thực trên Facebook, hoặc lỗi
-phân tích khi có cookie trên Threads), bot tự ưu tiên dùng lại đúng link lỗi gần nhất để xác thực cookie mới (bao gồm
-link rút gọn/chia sẻ Facebook). Với lần cài mới chưa có cookie hoặc sau khi khởi động lại chưa phát sinh link lỗi, hãy
-nạp cookie ban đầu qua `/admin` hoặc đặt `COOKIE_SYNC_TEST_URLS` tùy chọn bên dưới nếu muốn chủ động xác thực ngay.
+Khi một nền tảng đã có cookie nhưng gặp lỗi do hết hạn phiên (lỗi yêu cầu đăng nhập/xác thực trên Facebook, lỗi
+phân tích khi có cookie trên Threads, hoặc lỗi Story/Highlight trên Instagram), bot tự ưu tiên dùng lại đúng link lỗi
+gần nhất để xác thực cookie mới (bao gồm link rút gọn/chia sẻ Facebook). Khi mới cài hoặc mới khởi động lại chưa có
+link lỗi, cả ba nền tảng đều tự fallback sang kiểm tra phiên đăng nhập chuẩn (có thể đặt thêm `COOKIE_SYNC_TEST_URLS`
+tùy chọn bên dưới nếu muốn ép kiểm tra bằng một link nội dung cụ thể).
 
 #### Cách dùng
 
@@ -233,7 +234,7 @@ nạp cookie ban đầu qua `/admin` hoặc đặt `COOKIE_SYNC_TEST_URLS` tùy 
 
 #### Tùy chọn: Link xác thực (`COOKIE_SYNC_TEST_URLS`)
 
-Trong quá trình sử dụng bình thường có thể để trống `COOKIE_SYNC_TEST_URLS`: ngay khi bot ghi nhận một lần lỗi do cookie, lượt xác thực sẽ tự dùng lại link lỗi gần nhất đó. Nếu muốn ép đồng bộ chủ động khi mới cài hoặc mới khởi động lại chưa có link lỗi, hãy cấu hình JSON ánh xạ `platform_id -> URL` trong `.env` (ví dụ `'{"facebook":"https://www.facebook.com/...","threads":"https://www.threads.com/@user/post/..."}'`). URL phải trỏ tới nội dung thật cần đăng nhập; với Threads phải dùng đầy đủ `https://www.threads.com/...` hoặc `https://threads.com/...` (không nhận `threads.net` hoặc thiếu `https://`).
+Trong quá trình sử dụng bình thường có thể để trống `COOKIE_SYNC_TEST_URLS`: ngay khi bot ghi nhận một lần lỗi do cookie, lượt xác thực sẽ tự dùng lại link lỗi gần nhất đó, còn lúc mới cài hoặc mới khởi động lại thì tự kiểm tra trực tiếp phiên đăng nhập. Nếu muốn ép xác thực bằng một link nội dung cụ thể, hãy cấu hình JSON ánh xạ `platform_id -> URL` trong `.env` (ví dụ `'{"facebook":"https://www.facebook.com/...","threads":"https://www.threads.com/@user/post/...","instagram":"https://www.instagram.com/stories/..."}'`). URL phải trỏ tới nội dung thật cần đăng nhập; với Threads phải dùng đầy đủ `https://www.threads.com/...` hoặc `https://threads.com/...` (không nhận `threads.net` hoặc thiếu `https://`), còn Instagram chỉ nhận link Story hoặc Highlight.
 
 #### Cơ chế xác thực, dự phòng & giới hạn
 

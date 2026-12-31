@@ -1,0 +1,36 @@
+name: parse_hub_bot
+
+services:
+  bot:
+    container_name: parse_bot
+    build: .
+    image: parse_hub_bot:local
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    command: ["python", "bot.py", "--cookie-sync-bind-all", "--shortcut-bind-all"]
+    ports:
+      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:8788:8788"
+    volumes:
+      - data:/app/data
+      - logs:/app/logs
+    cpus: "1.0"
+    mem_limit: 1500m
+    memswap_limit: 2g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8788/health', timeout=2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  data:
+  logs:

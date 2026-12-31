@@ -64,31 +64,66 @@ def validate_compose(data: Any) -> list[str]:
     return errors
 
 
-def main() -> int:
+def validate_vps_compose(data: Any) -> list[str]:
+    errors = validate_compose(data)
+    if not isinstance(data, dict):
+        return errors
+    services = data.get("services")
+    service = services.get("bot") if isinstance(services, dict) else None
+    if not isinstance(service, dict):
+        return errors
+    if service.get("tmpfs"):
+        errors.append("VPS compose must not mount tmpfs on /app/downloads")
+    deploy = service.get("deploy")
+    resources = deploy.get("resources") if isinstance(deploy, dict) else None
+    reservations = resources.get("reservations") if isinstance(resources, dict) else None
+    devices = reservations.get("devices") if isinstance(reservations, dict) else None
+    if devices:
+        errors.append("VPS compose must not reserve GPU devices")
+    limits = resources.get("limits") if isinstance(resources, dict) else None
+    has_cpu = service.get("cpus") is not None or (isinstance(limits, dict) and limits.get("cpus") is not None)
+    has_mem = service.get("mem_limit") is not None or (isinstance(limits, dict) and limits.get("memory") is not None)
+    if not has_cpu or not has_mem:
+        errors.append("VPS compose must set explicit CPU and memory limits")
+    return errors
+
+
+def _load_compose_json(filename: str) -> tuple[Any | None, str | None]:
     try:
         proc = subprocess.run(
-            ["docker", "compose", "-f", "docker-compose.yaml", "config", "--format", "json"],
+            ["docker", "compose", "-f", filename, "config", "--format", "json"],
             cwd=ROOT,
             capture_output=True,
             text=True,
         )
     except FileNotFoundError:
-        print("check_compose: docker compose not found")
-        return 1
+        return None, f"check_compose: docker compose not found ({filename})"
     if proc.returncode != 0:
-        print("check_compose: docker compose config failed")
-        return 1
+        return None, f"check_compose: docker compose config failed ({filename})"
     try:
-        data = json.loads(proc.stdout)
+        return json.loads(proc.stdout), None
     except json.JSONDecodeError:
-        print("check_compose: docker compose returned invalid JSON")
-        return 1
-    errors = validate_compose(data)
-    if errors:
-        for error in errors:
-            print(f"check_compose: {error}")
-        return 1
-    print("check_compose: OK (host 127.0.0.1:8787 & 127.0.0.1:8788, bind-all command, named data/logs volumes)")
+        return None, f"check_compose: docker compose returned invalid JSON ({filename})"
+
+
+def main() -> int:
+    for filename, validator in (
+        ("docker-compose.yaml", validate_compose),
+        ("docker-compose.vps.yaml", validate_vps_compose),
+    ):
+        data, load_err = _load_compose_json(filename)
+        if load_err is not None:
+            print(load_err)
+            return 1
+        errors = validator(data)
+        if errors:
+            for error in errors:
+                print(f"check_compose ({filename}): {error}")
+            return 1
+    print(
+        "check_compose: OK (host 127.0.0.1:8787 & 127.0.0.1:8788, "
+        "bind-all command, named data/logs volumes, VPS limits)"
+    )
     return 0
 
 

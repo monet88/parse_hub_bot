@@ -11,6 +11,12 @@
 - **Loopback-only ports:** `127.0.0.1:8787:8787` (Cookie Sync) and `127.0.0.1:8788:8788` (Shortcut API / `/health`).
 - **Single-poller rule:** Keep the local Windows `parse_bot` container (`restart=no`) and Scheduled Task `ParseHubBot-Watchdog` disabled while the VPS bot is active to avoid `BOT_TOKEN` polling conflicts.
 
+## iOS Shortcut HTTPS Ingress (`cloudflared`)
+
+- **Tunnel routing:** Expose only `127.0.0.1:8788` through the host's `cloudflared` ingress (`/etc/cloudflared/config.yml`) under a dedicated subdomain (`https://<shortcut-domain>` -> `http://127.0.0.1:8788`). Never route `127.0.0.1:8787` (`/cookie-sync`) through `cloudflared`.
+- **Trusted client IP:** Set `SHORTCUT_TRUST_CF_HEADER=true` in `/opt/parse-hub-bot/.env` and recreate `parse_bot` so rate limiting reads `CF-Connecting-IP`.
+- **Validate before reload:** Run `/usr/bin/cloudflared tunnel --config /etc/cloudflared/config.yml ingress validate` before `systemctl restart pancake-cloudflared`, then verify end-to-end with `uv run python scripts/shortcut_smoke.py --base-url https://<shortcut-domain> --url <URL>`.
+
 ## Proactive Cookie Watchdog & Renewal
 
 - **12-hour expiry check:** `parse-bot-cookie-check.timer` triggers `/opt/parse-hub-bot/scripts/vps_cookie_watchdog.py` (symlinked at `/usr/local/bin/parse-cookie-check`) every 12 hours, tracking alert state in `/opt/parse-hub-bot/.cookie_watchdog_state.json`.

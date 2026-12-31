@@ -1,11 +1,12 @@
 import asyncio
+import dataclasses
 import re
 import time
 from collections.abc import Awaitable
 from pathlib import Path
 
-from parsehub.types import AniRef, RichTextParseResult
-from pyrogram import Client, filters
+from parsehub.types import AniRef, LivePhotoFile, MusicFile, RichTextParseResult, VideoFile
+from pyrogram import Client, enums, filters
 from pyrogram.errors import (
     DocumentInvalid,
     FileIdInvalid,
@@ -40,6 +41,7 @@ from plugins.parse.reporters import MessageStatusReporter, disable_progress_on_r
 from plugins.parse.rich import build_rich_media_blocks, is_rich_media_result, rich_caption_blocks
 from plugins.parse.sender import (
     MessageSender,
+    _direct_media_url,
     build_gif_button,
     build_result_markup,
     send_cached,
@@ -60,6 +62,7 @@ from services import (
 )
 from services.cache import parse_cache, persistent_cache
 from services.instagram_url import is_instagram_story_url, is_instagram_user_bucket_url
+from services.media import ProcessedMedia
 from utils.helpers import is_private_chat_type, to_list, with_request_id
 from utils.rate_limit import ParseRateLimitExceeded, parse_rate_limit
 from utils.redaction import redact_error
@@ -191,7 +194,25 @@ async def _delete_share_msg(msg: Message) -> None:
 
 
 async def _handle_parse_batch(reqs: list[ParseRequest], msg: Message, *, delete_on_success: bool) -> None:
-    results = await asyncio.gather(*(_handle_parse_request(req) for req in reqs), return_exceptions=True)
+    shared_reporter: MessageStatusReporter | None = None
+    if reqs and isinstance(reqs[0], ParseRequest):
+        first = reqs[0]
+        shared_reporter = MessageStatusReporter(
+            first.cli,
+            first.msg,
+            t=first.t_,
+            config=first.config,
+            on_forbidden=disable_progress_on_report_forbidden,
+        )
+        await shared_reporter.start_ack()
+        reqs = [dataclasses.replace(req, reporter=shared_reporter) for req in reqs]
+
+    try:
+        results = await asyncio.gather(*(_handle_parse_request(req) for req in reqs), return_exceptions=True)
+    finally:
+        if shared_reporter is not None:
+            await shared_reporter.dismiss()
+
     for result in results:
         if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
             logger.error(f"后台解析任务异常: {redact_error(result)}")
@@ -239,34 +260,48 @@ async def handle_parse(req: ParseRequest) -> bool:
         logger.debug("bypass_cache=True 绕过缓存")
 
     svc = ParseService()
-    reporter = MessageStatusReporter(
-        req.cli,
-        req.msg,
-        t=req.t_,
-        config=req.config,
-        on_forbidden=disable_progress_on_report_forbidden,
-        is_facebook=svc.is_facebook(req.url),
-    )
+    owns_reporter = req.reporter is None
+    if req.reporter is not None:
+        reporter = req.reporter.derive(is_facebook=svc.is_facebook(req.url), raw_url=req.url)
+    else:
+        reporter = MessageStatusReporter(
+            req.cli,
+            req.msg,
+            t=req.t_,
+            config=req.config,
+            on_forbidden=disable_progress_on_report_forbidden,
+            is_facebook=svc.is_facebook(req.url),
+            raw_url=req.url,
+        )
+        await reporter.start_ack()
+
     sender = MessageSender(req.cli, req.msg, req.config)
-    t_start = time.perf_counter()
     try:
-        raw_url = await svc.get_raw_url(req.url)
-    except Exception as e:
-        await reporter.report_error(req.t_("获取原始链接"), e)
-        return False
-    resolve_s = time.perf_counter() - t_start
-    parse_input = raw_url if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url)) else req.url
-    scope_key = cache_scope_key(from_user.id, raw_url)
-    return await _execute_parse(
-        req,
-        options=options,
-        reporter=reporter,
-        sender=sender,
-        raw_url=raw_url,
-        parse_input=parse_input,
-        scope_key=scope_key,
-        resolve_s=resolve_s,
-    )
+        t_start = time.perf_counter()
+        try:
+            raw_url = await svc.get_raw_url(req.url)
+        except Exception as e:
+            await reporter.report_error(req.t_("获取原始链接"), e, raw_url=req.url)
+            return False
+        resolve_s = time.perf_counter() - t_start
+        reporter.set_raw_url(raw_url)
+        if svc.is_facebook(raw_url):
+            reporter.set_is_facebook(True)
+        parse_input = raw_url if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url)) else req.url
+        scope_key = cache_scope_key(from_user.id, raw_url)
+        return await _execute_parse(
+            req,
+            options=options,
+            reporter=reporter,
+            sender=sender,
+            raw_url=raw_url,
+            parse_input=parse_input,
+            scope_key=scope_key,
+            resolve_s=resolve_s,
+        )
+    finally:
+        if owns_reporter:
+            await reporter.dismiss()
 
 
 async def _try_send_cached(
@@ -274,11 +309,13 @@ async def _try_send_cached(
     req: ParseRequest,
     raw_url: str,
     scope_key: str,
+    reporter: MessageStatusReporter,
 ) -> bool | None:
     """Return True on cache hit sent, False on permission failure, None on miss/evicted broken cache."""
     if not (cached := await persistent_cache.get(scope_key)):
         return None
     logger.debug("file_id 缓存命中, 直接发送")
+    await reporter.dismiss()
     try:
         await send_cached(sender, cached, raw_url, custom_content=req.custom_content, _t=req.t_)
     except Forbidden as e:
@@ -292,6 +329,14 @@ async def _try_send_cached(
         logger.error(f"从缓存发送失败: {redact_error(e)}")
         return False
     return True
+
+
+def _choose_upload_action(processed_list: list[ProcessedMedia]) -> enums.ChatAction:
+    if len(processed_list) == 1 and isinstance(processed_list[0].source, MusicFile):
+        return enums.ChatAction.UPLOAD_AUDIO
+    if any(isinstance(item.source, (VideoFile, LivePhotoFile)) for item in processed_list):
+        return enums.ChatAction.UPLOAD_VIDEO
+    return enums.ChatAction.UPLOAD_PHOTO
 
 
 async def _execute_parse(
@@ -308,7 +353,7 @@ async def _execute_parse(
 ) -> bool:
     allow_persistent_cache = not is_instagram_user_bucket_url(raw_url)
     if allow_persistent_cache and options.use_caching and not req.bypass_cache:
-        cached_status = await _try_send_cached(sender, req, raw_url, scope_key)
+        cached_status = await _try_send_cached(sender, req, raw_url, scope_key, reporter)
         if cached_status is not None:
             return cached_status
 
@@ -329,7 +374,7 @@ async def _execute_parse(
             if pipeline.waited:
                 logger.debug("Singleflight 等待完成, 重新检查缓存")
                 if allow_persistent_cache and options.use_caching and not req.bypass_cache:
-                    cached_status = await _try_send_cached(sender, req, raw_url, scope_key)
+                    cached_status = await _try_send_cached(sender, req, raw_url, scope_key, reporter)
                     if cached_status is not None:
                         return cached_status
                 if allow_waiter_retry:
@@ -354,6 +399,7 @@ async def _execute_parse(
         if isinstance(parse_result, RichTextParseResult):
             # 富文本发送
             if req.config.rich_mode:
+                await reporter.dismiss()
                 await sender.typing()
                 caption = build_caption(parse_result, config=req.config, custom_content=req.custom_content, rich=True)
                 if req.chat_id:
@@ -376,13 +422,14 @@ async def _execute_parse(
 
             # Telegraph 发送
             logger.debug(f"富文本类型, 创建 Telegraph 页面: title={parse_result.title}")
-            await sender.typing()
             try:
                 ph_url = await create_richtext_telegraph(req.cli, parse_result)
             except Exception as e:
                 logger.error(redact_error(e))
-                await reporter.report_error(req.t_("创建 Telegraph 页面"), e)
+                await reporter.report_error(req.t_("创建 Telegraph 页面"), e, raw_url=raw_url)
                 return False
+            await reporter.dismiss()
+            await sender.typing()
             logger.debug(f"Telegraph 页面创建完成: {ph_url}")
             caption = build_caption(
                 parse_result,
@@ -414,13 +461,14 @@ async def _execute_parse(
             and gif_only
             and len(to_list(parse_result.media)) > GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD
         ):
+            await reporter.dismiss()
             await sender.typing()
             await sender.text_no_preview(caption, reply_markup=build_gif_button(to_list(parse_result.media)))
-            await reporter.dismiss()
             return True
 
         if not result.processed_list:
             logger.debug("无媒体文件, 仅发送文本")
+            await reporter.dismiss()
             await sender.typing()
             await sender.text_no_preview(caption)
             cache_entry = CacheEntry(
@@ -428,7 +476,6 @@ async def _execute_parse(
             )
             if allow_persistent_cache:
                 await persistent_cache.set(scope_key, raw_url, cache_entry)
-            await reporter.dismiss()
             return True
 
         if req.mode == ParseMode.RAW:
@@ -449,14 +496,15 @@ async def _execute_parse(
                     req.config,
                     custom_content=req.custom_content,
                 )
-                media_list = await send_rich_media(
-                    sender,
-                    blocks,
-                    caption_blocks,
-                    slideshow=req.config.rich_slideshow,
-                    _t=req.t_,
-                    reply_markup=build_result_markup(raw_url, None),
-                )
+                async with reporter.upload_action(enums.ChatAction.UPLOAD_PHOTO):
+                    media_list = await send_rich_media(
+                        sender,
+                        blocks,
+                        caption_blocks,
+                        slideshow=req.config.rich_slideshow,
+                        _t=req.t_,
+                        reply_markup=build_result_markup(raw_url, None),
+                    )
             except Exception as e:
                 logger.warning(f"富文本媒体发送失败, 退回常规媒体发送: {redact_error(e)}")
             else:
@@ -479,7 +527,6 @@ async def _execute_parse(
                 return True
 
         logger.debug(f"开始上传媒体: media_count={len(result.processed_list)}")
-        await reporter.report(req.t_("上 传 中..."))
         total_bytes = 0
         for item in result.processed_list:
             for fp in item.output_paths or [item.source.path]:
@@ -488,12 +535,13 @@ async def _execute_parse(
                 except OSError:
                     pass
         t_upload = time.perf_counter()
+        upload_action = _choose_upload_action(result.processed_list)
         try:
-            media_cache_entry = await send_media(sender, parse_result, result.processed_list, caption, _t=req.t_)
+            async with reporter.upload_action(upload_action):
+                media_cache_entry = await send_media(sender, parse_result, result.processed_list, caption, _t=req.t_)
             upload_s = time.perf_counter() - t_upload
             if media_cache_entry and allow_persistent_cache:
                 await persistent_cache.set(scope_key, raw_url, media_cache_entry)
-            await reporter.dismiss()
             total_s = resolve_s + result.parse_s + result.download_s + result.process_s + upload_s
             logger.info(
                 f"解析完成: platform={getattr(parse_result.platform, 'id', '?')}, "
@@ -505,5 +553,7 @@ async def _execute_parse(
             return True
         except Exception as e:
             logger.error(f"上传失败, 以上为错误信息: {redact_error(e)}")
-            await reporter.report_error(req.t_("上传"), e)
+            direct_url = _direct_media_url(parse_result)
+            if not await reporter.report_upload_fallback(raw_url=raw_url, direct_url=direct_url):
+                await reporter.report_error(req.t_("上传"), e, raw_url=raw_url)
             return False

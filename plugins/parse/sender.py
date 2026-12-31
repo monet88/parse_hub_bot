@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import os
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -22,7 +23,16 @@ from parsehub.types import (
     VideoFile,
 )
 from pyrogram import Client, enums
-from pyrogram.errors import FloodWait, Forbidden, SlowmodeWait, WebpageCurlFailed, WebpageMediaEmpty
+from pyrogram.errors import (
+    FilePartsInvalid,
+    FilePartTooBig,
+    FloodWait,
+    Forbidden,
+    SlowmodeWait,
+    WebdocumentSizeTooBig,
+    WebpageCurlFailed,
+    WebpageMediaEmpty,
+)
 from pyrogram.types import (
     InlineKeyboardButton as Ikb,
 )
@@ -133,7 +143,15 @@ class MessageSender:
         raise RuntimeError("消息发送失败")
 
     async def chat_action(self, action: enums.ChatAction) -> None:
-        await self.msg.reply_chat_action(action)
+        if getattr(getattr(self.msg, "chat", None), "type", None) == enums.ChatType.CHANNEL:
+            return
+        reply_action = getattr(self.msg, "reply_chat_action", None)
+        if not callable(reply_action):
+            return
+        try:
+            await reply_action(action)
+        except Exception:
+            pass
 
     async def typing(self) -> None:
         await self.chat_action(enums.ChatAction.TYPING)
@@ -372,11 +390,11 @@ class MessageSender:
             ),
         )
 
-    async def media_group(self, media: list[ReplyMediaGroupItem]) -> list[Message]:
+    async def media_group(self, media: Sequence[ReplyMediaGroupItem]) -> list[Message]:
         return await self._send_and_schedule_delete(
             partial(
                 self.msg.reply_media_group if self.config.reply_msg else self.msg.answer_media_group,
-                media=cast(Any, media),
+                media=cast(Any, list(media)),
             )
         )
 
@@ -408,7 +426,11 @@ async def send_raw(
 ) -> bool:
     """Raw 模式：将文件以原始文档形式上传。"""
     logger.debug("Raw 模式, 直接上传文件")
-    await reporter.report(_t("上 传 中..."))
+    upload_cm = (
+        reporter.upload_action(enums.ChatAction.UPLOAD_DOCUMENT)
+        if hasattr(reporter, "upload_action")
+        else contextlib.nullcontext()
+    )
     try:
         caption = build_caption(result.parse_result, config=sender.config, custom_content=custom_content)
         docs: list[InputMediaDocument] = []
@@ -427,44 +449,56 @@ async def send_raw(
             else:
                 docs.append(doc)
 
-        if len(docs + gifs) == 1:
-            all_docs = docs + gifs
-            single_markup = build_result_markup(result.parse_result.raw_url, _direct_media_url(result.parse_result))
-            await sender.upload_document()
-            sent_msg = await sender.force_document(
-                media_input(all_docs[0].media),
-                caption=caption,
-                reply_markup=single_markup,
-            )
-            if livephoto_videos and sent_msg:
-                await sender.reply_to(sent_msg).force_document(
-                    media_input(livephoto_videos[0].media),
-                    use_reply_policy=False,
+        async with upload_cm:
+            if len(docs + gifs) == 1:
+                all_docs = docs + gifs
+                single_markup = build_result_markup(result.parse_result.raw_url, _direct_media_url(result.parse_result))
+                sent_msg = await sender.force_document(
+                    media_input(all_docs[0].media),
+                    caption=caption,
+                    reply_markup=single_markup,
                 )
-        else:
-            msgs: list[Message] = []
-            for batch in batched(docs, 10):
-                await sender.upload_document()
-                mg = await sender.media_group(list(batch))
-                msgs.extend(mg)
-            if livephoto_videos:
-                for idx, media_doc in livephoto_videos.items():
-                    await sender.upload_document()
-                    await sender.reply_to(msgs[idx]).force_document(
-                        media_input(media_doc.media),
+                if livephoto_videos and sent_msg:
+                    await sender.reply_to(sent_msg).force_document(
+                        media_input(livephoto_videos[0].media),
                         use_reply_policy=False,
                     )
-            if gifs:
-                await sender.text(
-                    format_label(_t("GIF 下载链接")),
-                    reply_markup=build_gif_button(to_list(result.parse_result.media)),
-                )
-            await _send_caption_with_markup(
-                sender, caption, build_result_markup(result.parse_result.raw_url, None)
-            )
+            else:
+                msgs: list[Message] = []
+                doc_batches = list(batched(docs, 10))
+                caption_attached = not caption.strip()
+                for batch_idx, batch in enumerate(doc_batches):
+                    batch_list = list(batch)
+                    if batch_idx == len(doc_batches) - 1:
+                        caption_attached = _attach_media_group_caption(
+                            batch_list, caption, is_document_group=True
+                        )
+                    mg = await sender.media_group(batch_list)
+                    msgs.extend(mg)
+                if livephoto_videos:
+                    for idx, media_doc in livephoto_videos.items():
+                        await sender.reply_to(msgs[idx]).force_document(
+                            media_input(media_doc.media),
+                            use_reply_policy=False,
+                        )
+                if gifs:
+                    await sender.text(
+                        format_label(_t("GIF 下载链接")),
+                        reply_markup=build_gif_button(to_list(result.parse_result.media)),
+                    )
+                if not caption_attached and caption.strip():
+                    await sender.text_no_preview(caption)
 
     except Exception as e:
         logger.error(f"Raw 模式上传失败: {redact_error(e)}")
+        report_fallback = getattr(reporter, "report_upload_fallback", None)
+        if callable(report_fallback):
+            handled = await report_fallback(
+                raw_url=result.parse_result.raw_url,
+                direct_url=_direct_media_url(result.parse_result),
+            )
+            if handled:
+                return False
         await reporter.report_error(_t("上传"), e)
         return False
     else:
@@ -500,14 +534,18 @@ async def send_zip(
     finally:
         result.cleanup()
 
-    await reporter.report(_t("上 传 中..."))
+    upload_cm = (
+        reporter.upload_action(enums.ChatAction.UPLOAD_DOCUMENT)
+        if hasattr(reporter, "upload_action")
+        else contextlib.nullcontext()
+    )
     try:
-        await sender.upload_document()
-        await sender.document(
-            str(pack_path),
-            caption=caption,
-            reply_markup=build_result_markup(result.parse_result.raw_url, None),
-        )
+        async with upload_cm:
+            await sender.document(
+                str(pack_path),
+                caption=caption,
+                reply_markup=build_result_markup(result.parse_result.raw_url, None),
+            )
     except Exception as e:
         logger.error(f"上传失败: {redact_error(e)}")
         await reporter.report_error(_t("上传"), e)
@@ -746,6 +784,41 @@ def build_input_media(
     return photos_videos, animations
 
 
+MEDIA_GROUP_CAPTION_LIMIT = 1024
+
+_SIZE_LIMIT_ERROR_MARKERS = (
+    "bigger than",
+    "too large",
+    "too big",
+    "entity_too_large",
+    "file_part_too_big",
+    "file_parts_invalid",
+    "file size exceeds",
+)
+
+
+def is_upload_size_limit_error(exc: BaseException) -> bool:
+    if isinstance(exc, (FilePartTooBig, FilePartsInvalid, WebdocumentSizeTooBig)):
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _SIZE_LIMIT_ERROR_MARKERS)
+
+
+def _attach_media_group_caption(
+    batch: Sequence[Any],
+    caption: str,
+    *,
+    is_document_group: bool = False,
+) -> bool:
+    if not caption.strip():
+        return True
+    if not batch or len(caption.encode("utf-16-le")) // 2 > MEDIA_GROUP_CAPTION_LIMIT:
+        return False
+    target = batch[-1] if is_document_group else batch[0]
+    target.caption = caption
+    return True
+
+
 async def send_single(
     sender: MessageSender,
     photos_videos: list[InputMediaPhoto | InputMediaVideo],
@@ -761,16 +834,13 @@ async def send_single(
     try:
         sent: Message | None = None
         if animations:
-            await sender.upload_photo()
             sent = await sender.animation(media_input(animations[0].media), caption=caption, reply_markup=reply_markup)
         else:
             single = photos_videos[0]
             match single:
                 case InputMediaPhoto():
-                    await sender.upload_photo()
                     sent = await sender.photo(media_input(single.media), caption=caption, reply_markup=reply_markup)
                 case InputMediaVideo():
-                    await sender.upload_video()
                     sent = await sender.streaming_video_with_cover_fallback(
                         media_input(single.media),
                         caption=caption,
@@ -784,6 +854,8 @@ async def send_single(
         if sent and (cm := cache_media_from_message(sent)):
             media_list.append(cm)
     except Exception as e:
+        if is_upload_size_limit_error(e):
+            raise
         logger.warning(f"上传失败 {redact_error(e)}, 使用兼容模式上传")
         await sender.upload_document()
         await sender.force_document(media_input(all_media[0].media), caption=caption, reply_markup=reply_markup)
@@ -810,7 +882,6 @@ async def send_music(
     )
 
     try:
-        await sender.upload_audio()
         sent = await sender.audio(
             file_path,
             caption=caption,
@@ -820,6 +891,8 @@ async def send_music(
             reply_markup=reply_markup,
         )
     except Exception as e:
+        if is_upload_size_limit_error(e):
+            raise
         logger.warning(f"上传失败 {redact_error(e)}, 使用兼容模式上传")
         await sender.upload_document()
         await sender.force_document(file_path, caption=caption, reply_markup=reply_markup)
@@ -885,13 +958,6 @@ def build_gif_button(media_refs: Sequence[AnyMediaRef | None]) -> Ikm:
     return Ikm(ikbs)
 
 
-async def _send_caption_with_markup(sender: MessageSender, caption: str, reply_markup: Ikm | None) -> None:
-    if caption.strip():
-        await sender.text_no_preview(caption, reply_markup=reply_markup)
-    elif reply_markup is not None:
-        await sender.text_no_preview(format_label("URL gốc"), reply_markup=reply_markup)
-
-
 async def send_multi(
     sender: MessageSender,
     photos_videos: list[InputMediaPhoto | InputMediaVideo],
@@ -913,7 +979,6 @@ async def send_multi(
         )
     else:
         for ani_idx, ani in enumerate(animations):
-            await sender.upload_photo()
             is_last = ani_idx == len(animations) - 1 and not photos_videos
             caption_ = caption if is_last else ""
             markup_ = reply_markup if is_last else None
@@ -932,13 +997,14 @@ async def send_multi(
 
     pv_batches = list(batched(photos_videos, 10))
     sent_count = 0
+    caption_attached = not caption.strip()
     try:
         for batch_idx, batch in enumerate(pv_batches):
-            if batch_idx == len(pv_batches) - 1 and reply_markup is None:
-                batch[0].caption = caption
+            batch_list = list(batch)
+            if batch_idx == len(pv_batches) - 1:
+                caption_attached = _attach_media_group_caption(batch_list, caption, is_document_group=False)
 
-            await sender.upload_photo()
-            sent_msgs = await sender.media_group(list(batch))
+            sent_msgs = await sender.media_group(batch_list)
             sent_count += len(batch)
             for m in sent_msgs:
                 if cm := cache_media_from_message(m):
@@ -952,14 +1018,15 @@ async def send_multi(
         ]
         doc_batches = list(batched(input_documents, 10))
         for doc_idx, document_batch in enumerate(doc_batches):
-            if doc_idx == len(doc_batches) - 1 and reply_markup is None:
-                document_batch[-1].caption = caption
+            doc_list = list(document_batch)
+            if doc_idx == len(doc_batches) - 1:
+                caption_attached = _attach_media_group_caption(doc_list, caption, is_document_group=True)
 
             await sender.upload_document()
-            await sender.media_group(list(document_batch))
+            await sender.media_group(doc_list)
 
-    if pv_batches and reply_markup is not None:
-        await _send_caption_with_markup(sender, caption, reply_markup)
+    if pv_batches and not caption_attached and caption.strip():
+        await sender.text_no_preview(caption)
 
     return None if not_cache else media_list
 
@@ -1029,11 +1096,16 @@ async def send_cached_multi(
 
     media_group = build_cached_media_group(others, video_cover=video_cover)
     batches = list(batched(media_group, 10))
+    caption_attached = not caption.strip()
     for batch_idx, batch in enumerate(batches):
-        if batch_idx == len(batches) - 1 and reply_markup is None:
-            batch[0].caption = caption
+        batch_list = list(batch)
+        if batch_idx == len(batches) - 1:
+            is_doc_group = all(isinstance(item, InputMediaDocument) for item in batch_list)
+            caption_attached = _attach_media_group_caption(
+                batch_list, caption, is_document_group=is_doc_group
+            )
 
         await sender.upload_photo()
-        await sender.media_group(list(batch))
-    if batches and reply_markup is not None:
-        await _send_caption_with_markup(sender, caption, reply_markup)
+        await sender.media_group(batch_list)
+    if batches and not caption_attached and caption.strip():
+        await sender.text_no_preview(caption)

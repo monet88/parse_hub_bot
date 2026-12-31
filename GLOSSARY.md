@@ -104,6 +104,10 @@ _Avoid_: original mode, file mode
 The per-user isolation boundary for cached results across message, inline, and guest flows, identified by Telegram user and **Canonical URL**. A cached result can be replayed only inside the **Team member**'s own scope. In-flight deduplication, where enabled (currently the message preview flow), uses the same scope.
 _Avoid_: global cache, shared cache key
 
+**Direct media URL**:
+An ephemeral, platform-signed media asset URL — separate from its **Canonical URL** — offered to a **Team member** for direct highest-quality browser download and as an upload-failure fallback until it expires.
+_Avoid_: CDN link, download link, raw URL
+
 ### Shortcut access and delivery
 
 **Shortcut caller**:

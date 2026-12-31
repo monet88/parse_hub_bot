@@ -99,32 +99,68 @@ def _fake_reporter() -> Any:
 _FAKE_T: Any = lambda text: text  # noqa: E731
 
 
-def test_send_multi_and_cached_multi_attach_source_button_after_album() -> None:
+def test_send_multi_and_cached_multi_use_clean_album_contract() -> None:
     raw_url = "https://www.facebook.com/page/posts/pfbid0Album123"
     markup = build_result_markup(raw_url, None)
     assert markup is not None
 
+    # Caption <= 1024 attaches directly onto the album with no follow-up text bubble.
     sender = _fake_sender()
     photos: list[Any] = [InputMediaPhoto(media="p1.jpg"), InputMediaPhoto(media="p2.jpg")]
     refs = [ImageRef(url="https://cdn.example/1.jpg"), ImageRef(url="https://cdn.example/2.jpg")]
     asyncio.run(send_multi(sender, photos, [], "Album caption", refs, _t=_FAKE_T, reply_markup=markup))
-    assert photos[0].caption == ""
+    assert photos[0].caption == "Album caption"
     sender.media_group.assert_awaited_once()
-    sender.text_no_preview.assert_awaited_once_with("Album caption", reply_markup=markup)
+    sender.text_no_preview.assert_not_awaited()
 
+    # Empty caption sends a plain album with no orphan URL gốc bubble.
     empty_sender = _fake_sender()
     empty_photos: list[Any] = [InputMediaPhoto(media="p1.jpg"), InputMediaPhoto(media="p2.jpg")]
     asyncio.run(send_multi(empty_sender, empty_photos, [], "", refs, _t=_FAKE_T, reply_markup=markup))
-    empty_sender.text_no_preview.assert_awaited_once_with("<b>▎URL gốc</b>", reply_markup=markup)
+    assert empty_photos[0].caption == ""
+    empty_sender.media_group.assert_awaited_once()
+    empty_sender.text_no_preview.assert_not_awaited()
 
-    cached_sender = _fake_sender()
+    # Caption > 1024 falls back to a separate follow-up text message.
+    long_caption = "A" * 1025
+    long_sender = _fake_sender()
+    long_photos: list[Any] = [InputMediaPhoto(media="p1.jpg"), InputMediaPhoto(media="p2.jpg")]
+    asyncio.run(send_multi(long_sender, long_photos, [], long_caption, refs, _t=_FAKE_T, reply_markup=markup))
+    assert long_photos[0].caption == ""
+    long_sender.media_group.assert_awaited_once()
+    long_sender.text_no_preview.assert_awaited_once_with(long_caption)
+
+    # Emoji-heavy caption > 1024 UTF-16 code units (513 emojis = 1026 UTF-16 units) also falls back.
+    emoji_caption = "😀" * 513
+    emoji_sender = _fake_sender()
+    emoji_photos: list[Any] = [InputMediaPhoto(media="p1.jpg"), InputMediaPhoto(media="p2.jpg")]
+    asyncio.run(send_multi(emoji_sender, emoji_photos, [], emoji_caption, refs, _t=_FAKE_T, reply_markup=markup))
+    assert emoji_photos[0].caption == ""
+    emoji_sender.media_group.assert_awaited_once()
+    emoji_sender.text_no_preview.assert_awaited_once_with(emoji_caption)
+
+    # Cached multi-media follows the exact same clean-album contract.
     cached_media = [
         CacheMedia(type=CacheMediaType.PHOTO, file_id="f1"),
         CacheMedia(type=CacheMediaType.PHOTO, file_id="f2"),
     ]
+    cached_sender = _fake_sender()
     asyncio.run(send_cached_multi(cached_sender, cached_media, "Cached album", video_cover=False, reply_markup=markup))
     cached_sender.media_group.assert_awaited_once()
-    cached_sender.text_no_preview.assert_awaited_once_with("Cached album", reply_markup=markup)
+    assert cached_sender.media_group.await_args.args[0][0].caption == "Cached album"
+    cached_sender.text_no_preview.assert_not_awaited()
+
+    cached_empty = _fake_sender()
+    asyncio.run(send_cached_multi(cached_empty, cached_media, "", video_cover=False, reply_markup=markup))
+    cached_empty.media_group.assert_awaited_once()
+    assert cached_empty.media_group.await_args.args[0][0].caption == ""
+    cached_empty.text_no_preview.assert_not_awaited()
+
+    cached_long = _fake_sender()
+    asyncio.run(send_cached_multi(cached_long, cached_media, long_caption, video_cover=False, reply_markup=markup))
+    cached_long.media_group.assert_awaited_once()
+    assert cached_long.media_group.await_args.args[0][0].caption == ""
+    cached_long.text_no_preview.assert_awaited_once_with(long_caption)
 
 
 def test_send_raw_and_send_zip_attach_source_button(tmp_path: Path) -> None:
@@ -148,7 +184,7 @@ def test_send_raw_and_send_zip_attach_source_button(tmp_path: Path) -> None:
     single_kwargs = single_sender.force_document.await_args.kwargs
     assert [(b.text, b.url) for b in single_kwargs["reply_markup"].inline_keyboard[0]] == [("URL gốc", raw_url)]
 
-    # Multi raw photos attach markup to the caption message after media_group.
+    # Multi raw photos with default hidden caption send a plain media_group with no orphan bubble.
     multi_pr = ImageParseResult(
         title="Album",
         photo=[ImageRef(url="https://cdn.example/1.jpg"), ImageRef(url="https://cdn.example/2.jpg")],
@@ -166,8 +202,27 @@ def test_send_raw_and_send_zip_attach_source_button(tmp_path: Path) -> None:
     multi_sender = _fake_sender()
     assert asyncio.run(send_raw(multi_sender, multi_result, _fake_reporter(), _t=_FAKE_T)) is True
     multi_sender.media_group.assert_awaited_once()
-    multi_kwargs = multi_sender.text_no_preview.await_args.kwargs
-    assert [(b.text, b.url) for b in multi_kwargs["reply_markup"].inline_keyboard[0]] == [("URL gốc", raw_url)]
+    multi_sender.text_no_preview.assert_not_awaited()
+
+    # Multi raw photos with <=1024 caption attach it to the last document item.
+    cap_sender = _fake_sender()
+    cap_sender.config = SettingsConfig(hide_title=False)
+    assert asyncio.run(send_raw(cap_sender, multi_result, _fake_reporter(), _t=_FAKE_T)) is True
+    cap_sender.media_group.assert_awaited_once()
+    sent_docs = cap_sender.media_group.await_args.args[0]
+    assert sent_docs[-1].caption == "**Album**"
+    cap_sender.text_no_preview.assert_not_awaited()
+
+    # Multi raw photos with >1024 custom caption fall back to text_no_preview.
+    long_custom = "B" * 1025
+    long_raw_sender = _fake_sender()
+    ok = asyncio.run(
+        send_raw(long_raw_sender, multi_result, _fake_reporter(), _t=_FAKE_T, custom_content=long_custom)
+    )
+    assert ok is True
+    long_raw_sender.media_group.assert_awaited_once()
+    assert long_raw_sender.media_group.await_args.args[0][-1].caption == ""
+    long_raw_sender.text_no_preview.assert_awaited_once_with(f"\n\n{long_custom}")
 
     # Zip archive attaches markup directly to the document message.
     zip_dir = tmp_path / "pack"

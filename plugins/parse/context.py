@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from pyrogram import Client
     from pyrogram.types import Message
 
+    from plugins.parse.reporters import MessageStatusReporter
+
 
 GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD = 5
 
@@ -26,6 +28,7 @@ class ParseRequest:
     bypass_cache: bool = False
     delete_share_url_msg: bool = False
     custom_content: str = ""
+    reporter: MessageStatusReporter | None = None
 
     @property
     def chat_id(self) -> int | None:

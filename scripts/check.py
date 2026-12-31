@@ -44,6 +44,7 @@ def main() -> int:
         ("pytest", [sys.executable, "-m", "pytest", "-q"], None),
         ("extension node tests", [node, "--test"], ROOT / "extension" / "cookie-sync"),
         ("compose contract", [sys.executable, str(ROOT / "scripts" / "check_compose.py")], None),
+        ("i18n parity", [sys.executable, str(ROOT / "scripts" / "check_i18n.py")], None),
     ]
     for name, cmd, cwd in steps:
         if not run(name, cmd, cwd=cwd):

@@ -36,6 +36,7 @@ from services import ParseService, SettingsService, UserService, cache_scope_key
 from services.cache import CacheEntry, parse_cache, persistent_cache
 from services.instagram_url import is_instagram_story_url, is_instagram_user_bucket_url
 from services.pipeline import ParsePipeline, PipelineResult, StatusReporter
+from services.shopee_video import is_shopee_url
 from utils.helpers import to_list, with_request_id
 from utils.redaction import redact_error
 
@@ -53,6 +54,11 @@ class _GuestReporter(StatusReporter):
 
     async def dismiss(self) -> None:
         pass
+
+
+def _looks_like_shopee(svc: ParseService, text: str | None) -> bool:
+    fn = getattr(svc, "looks_like_shopee", None)
+    return bool(fn(text)) if callable(fn) else False
 
 
 @Client.on_guest_message()
@@ -78,10 +84,15 @@ async def call_guest_parse(cli: Client, message: Message) -> None:
     svc = ParseService()
     query = _resolve_query(cli, message)
     if query is not None:
-        message_is_facebook = svc.looks_like_facebook(query)
+        message_is_facebook = svc.looks_like_facebook(query) or _looks_like_shopee(svc, query)
     else:
-        message_is_facebook = svc.looks_like_facebook(_message_text(message)) or svc.looks_like_facebook(
-            _message_text(getattr(message, "reply_to_message", None))
+        own_text = _message_text(message)
+        reply_text = _message_text(getattr(message, "reply_to_message", None))
+        message_is_facebook = (
+            svc.looks_like_facebook(own_text)
+            or svc.looks_like_facebook(reply_text)
+            or _looks_like_shopee(svc, own_text)
+            or _looks_like_shopee(svc, reply_text)
         )
     logger.info(f"收到游客解析请求: query={query}, from_user={from_user}")
     if query is None:
@@ -202,7 +213,9 @@ async def _guest_parse(
 ) -> None:
     svc = ParseService()
     raw_url = await svc.get_raw_url(query)
-    parse_input = raw_url if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url)) else query
+    parse_input = (
+        raw_url if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url) or is_shopee_url(raw_url)) else query
+    )
     scope_key = cache_scope_key(user_id, raw_url)
 
     if not is_instagram_user_bucket_url(raw_url) and (cached := await persistent_cache.get(scope_key)):

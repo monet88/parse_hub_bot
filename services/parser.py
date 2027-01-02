@@ -13,6 +13,7 @@ from parsehub.types import (
 from parsehub.utils.helpers import SecretCookie
 
 from core import pl_cfg
+from core.platforms import SHOPEE, AnyPlatform
 from log import logger
 from utils.parsehub_speed import configure_parsehub_speed
 from utils.redaction import redact_error, redact_secrets
@@ -39,6 +40,7 @@ from .instagram_story import (
 )
 from .instagram_story import probe_instagram_session as _probe_instagram_session
 from .instagram_url import canonicalize_instagram_story_url, is_instagram_story_url
+from .shopee_video import is_shopee_url, parse_shopee_video, resolve_shopee_url
 from .threads_session import probe_threads_session as _probe_threads_session
 from .tiktok_fallback import parse_tiktok_fallback
 
@@ -142,26 +144,28 @@ class ParseService:
             cls._instance = instance
         return cls._instance
 
-    def get_platform(self, url: str) -> Platform:
+    def get_platform(self, url: str) -> AnyPlatform:
         p = self.classify(url)
         if not p:
             raise ValueError("不支持的平台")
         return p
 
-    def classify(self, text: str | None) -> Platform | None:
+    def classify(self, text: str | None) -> AnyPlatform | None:
         """Static, network-free platform classification for a Candidate URL or Share text."""
         match = self._first_supported_candidate(text)
         return match[0] if match else None
 
-    def _classify_url(self, url: str) -> Platform | None:
+    def _classify_url(self, url: str) -> AnyPlatform | None:
         if is_facebook_url(url):
             return Platform.FACEBOOK
         if is_instagram_story_url(url):
             return Platform.INSTAGRAM
+        if is_shopee_url(url):
+            return SHOPEE
         platform = self.parser.get_platform(url)
         return None if platform is Platform.FACEBOOK else platform
 
-    def _bare_identifier_candidate(self, text: str) -> tuple[Platform, str] | None:
+    def _bare_identifier_candidate(self, text: str) -> tuple[AnyPlatform, str] | None:
         """Preserve non-URL ParseHub identifiers such as bare Bilibili BV codes."""
         candidate = text.strip()
         if not candidate or any(ch.isspace() or ch in "/.:" for ch in candidate):
@@ -169,7 +173,7 @@ class ParseService:
         platform = self._classify_url(candidate)
         return (platform, candidate) if platform is not None else None
 
-    def _first_supported_candidate(self, text: str | None) -> tuple[Platform, str] | None:
+    def _first_supported_candidate(self, text: str | None) -> tuple[AnyPlatform, str] | None:
         if not text:
             return None
         for url in extract_url_candidates(text):
@@ -182,6 +186,9 @@ class ParseService:
 
     def looks_like_facebook(self, text: str | None) -> bool:
         return self.classify(text) is Platform.FACEBOOK
+
+    def looks_like_shopee(self, text: str | None) -> bool:
+        return self.classify(text) == SHOPEE
 
     def is_instagram_story(self, url: str | None) -> bool:
         return is_instagram_story_url(url)
@@ -207,6 +214,8 @@ class ParseService:
             return await self._parse_facebook(candidate_url)
         if p is Platform.INSTAGRAM and is_instagram_story_url(candidate_url):
             return await self._parse_instagram_story(candidate_url)
+        if p == SHOPEE:
+            return await self._parse_shopee(candidate_url)
 
         max_retries = 3
         for attempt in range(1, max_retries + 1):
@@ -377,6 +386,34 @@ class ParseService:
                     raise
         raise
 
+    async def _parse_shopee(self, url: str) -> AnyParseResult:
+        logger.debug(f"开始解析 Shopee Video: {url}")
+        max_retries = 3
+        for attempt in range(1, max_retries + 1):
+            cookie = pl_cfg.roll_cookie("shopee")
+            cookie_value = cookie.get_secret_value() if cookie else None
+            proxy = pl_cfg.roll_parser_proxy("shopee")
+            try:
+                return await parse_shopee_video(url, cookie=cookie_value, proxy=proxy)
+            except Exception as e:
+                logger.warning(
+                    redact_secrets(
+                        f"Shopee 解析失败, attempt={attempt}/{max_retries}, err={e}",
+                        [cookie_value] if cookie_value else [],
+                    )
+                )
+                if cookie_value and _used_cookie(e):
+                    cookie_health.record_failure("shopee", cookie_value, e, url)
+                elif not cookie_value and isinstance(e, LoginRequiredError):
+                    cookie_health.record_failed_url("shopee", url)
+                if (
+                    isinstance(e, (ContentUnavailableError, UnsupportedError, InvalidUrlError))
+                    or (not cookie_value and isinstance(e, LoginRequiredError))
+                    or attempt >= max_retries
+                ):
+                    raise
+        raise
+
     async def test_cookie(self, url: str, cookie: str, *, record_health: bool = True) -> None:
         """用指定 cookie 解析一次; record_health=False 时只做元数据校验, 不写 CookieHealth"""
         match = self._first_supported_candidate(url)
@@ -411,6 +448,18 @@ class ParseService:
                 raise
             if record_health:
                 cookie_health.record_success(cookie, platform_id="instagram")
+            return
+        if p == SHOPEE:
+            proxy = pl_cfg.roll_parser_proxy("shopee")
+            try:
+                canonical = await resolve_shopee_url(candidate_url, cookie=cookie, proxy=proxy)
+                await parse_shopee_video(canonical, cookie=cookie, proxy=proxy)
+            except Exception as e:
+                if record_health and _used_cookie(e):
+                    cookie_health.record_failure("shopee", cookie, e, candidate_url, alert=False)
+                raise
+            if record_health:
+                cookie_health.record_success(cookie, platform_id="shopee")
             return
         try:
             pr = await self.parser.parse(candidate_url, cookie=cookie, proxy=pl_cfg.roll_parser_proxy(p.id))
@@ -469,6 +518,32 @@ class ParseService:
 
         if p is Platform.INSTAGRAM and is_instagram_story_url(candidate_url):
             return canonicalize_instagram_story_url(candidate_url)
+
+        if p == SHOPEE:
+            max_retries = 3
+            for attempt in range(1, max_retries + 1):
+                cookie = pl_cfg.roll_cookie("shopee")
+                cookie_value = cookie.get_secret_value() if cookie else None
+                try:
+                    return await resolve_shopee_url(
+                        candidate_url,
+                        cookie=cookie_value,
+                        proxy=pl_cfg.roll_parser_proxy("shopee"),
+                    )
+                except (ContentUnavailableError, UnsupportedError, InvalidUrlError):
+                    raise
+                except Exception as e:
+                    logger.warning(
+                        redact_secrets(
+                            f"获取 Shopee 原始 URL 失败, attempt={attempt}/{max_retries}, err={e}",
+                            [cookie_value] if cookie_value else [],
+                        )
+                    )
+                    if cookie_value and _used_cookie(e):
+                        cookie_health.record_failure("shopee", cookie_value, e, candidate_url)
+                    if attempt >= max_retries:
+                        raise
+            raise
 
         max_retries = 3
         for attempt in range(1, max_retries + 1):

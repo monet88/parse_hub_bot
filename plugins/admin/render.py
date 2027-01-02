@@ -3,7 +3,6 @@ import time
 from itertools import batched
 
 from easy_ai18n import PreLocaleSelector
-from parsehub.types import Platform as PPlatform
 from pydantic import AnyUrl
 from pyrogram.enums import ButtonStyle
 from pyrogram.types import (
@@ -27,6 +26,7 @@ from pyrogram.types import (
 from core import PlatformsConfig, bs, pl_cfg
 from core.access import access_cfg, effective_allowed_user_ids
 from core.platform_config import Platform, url_str
+from core.platforms import all_platforms
 from core.shortcut_tokens import shortcut_token_store
 from plugins.helpers import _r
 from services import CookieAlert, cookie_health
@@ -41,7 +41,7 @@ SHORTCUT_TOKENS = "stokens"
 KINDS = ("p", "d")
 MODES = ("direct", "global", "own")
 
-_PLATFORMS = {p.id: p for p in PPlatform}
+_PLATFORMS = {p.id: p for p in all_platforms()}
 
 CHECK_OFF, CHECK_ON = "▢", "▣"
 COOKIES = "c"
@@ -512,7 +512,7 @@ def build_add_platform(_t: PreLocaleSelector) -> InputRichMessage:
         _heading(f"＋ {_t('添加平台')}"),
         _italic(_t("选择要单独配置的平台")),
     ]
-    unconfigured = [p for p in PPlatform if p.id not in pl_cfg.platforms]
+    unconfigured = [p for p in all_platforms() if p.id not in pl_cfg.platforms]
     blocks.extend(
         InputRichBlockButtons(buttons=[_button(p.display_name, cb("open", p.id)) for p in row])
         for row in batched(unconfigured, 3)

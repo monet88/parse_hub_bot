@@ -63,6 +63,7 @@ from services import (
 from services.cache import parse_cache, persistent_cache
 from services.instagram_url import is_instagram_story_url, is_instagram_user_bucket_url
 from services.media import ProcessedMedia
+from services.shopee_video import is_shopee_url
 from utils.helpers import is_private_chat_type, to_list, with_request_id
 from utils.rate_limit import ParseRateLimitExceeded, parse_rate_limit
 from utils.redaction import redact_error
@@ -262,7 +263,7 @@ async def handle_parse(req: ParseRequest) -> bool:
     svc = ParseService()
     owns_reporter = req.reporter is None
     if req.reporter is not None:
-        reporter = req.reporter.derive(is_facebook=svc.is_facebook(req.url), raw_url=req.url)
+        reporter = req.reporter.derive(is_facebook=svc.is_facebook(req.url) or is_shopee_url(req.url), raw_url=req.url)
     else:
         reporter = MessageStatusReporter(
             req.cli,
@@ -270,7 +271,7 @@ async def handle_parse(req: ParseRequest) -> bool:
             t=req.t_,
             config=req.config,
             on_forbidden=disable_progress_on_report_forbidden,
-            is_facebook=svc.is_facebook(req.url),
+            is_facebook=svc.is_facebook(req.url) or is_shopee_url(req.url),
             raw_url=req.url,
         )
         await reporter.start_ack()
@@ -285,9 +286,13 @@ async def handle_parse(req: ParseRequest) -> bool:
             return False
         resolve_s = time.perf_counter() - t_start
         reporter.set_raw_url(raw_url)
-        if svc.is_facebook(raw_url):
+        if svc.is_facebook(raw_url) or is_shopee_url(raw_url):
             reporter.set_is_facebook(True)
-        parse_input = raw_url if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url)) else req.url
+        parse_input = (
+            raw_url
+            if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url) or is_shopee_url(raw_url))
+            else req.url
+        )
         scope_key = cache_scope_key(from_user.id, raw_url)
         return await _execute_parse(
             req,

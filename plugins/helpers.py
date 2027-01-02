@@ -4,7 +4,7 @@ import asyncio
 import itertools
 import re
 from html.parser import HTMLParser
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 from easy_ai18n import LocaleContent
@@ -28,6 +28,7 @@ from pyrogram.types import (
     RichTextUrl,
 )
 
+from core.platforms import BOT_PLATFORM_HELP_ENTRIES, AnyPlatform
 from i18n import t_
 from log import logger
 from repo.settings import SettingsConfig
@@ -81,11 +82,15 @@ def _r(value: object) -> RichText:
     return cast("RichText", value)
 
 
+def _all_help_platforms() -> list[dict[str, Any]]:
+    return [*ParseHub().get_platforms(), *BOT_PLATFORM_HELP_ENTRIES]
+
+
 def _platform_table(lang: str) -> InputRichBlockTable:
     def _cell(text: str, *, is_header: bool = False) -> RichBlockTableCell:
         return RichBlockTableCell(text=_r(text), is_header=is_header, align="left")
 
-    platforms = sorted(ParseHub().get_platforms(), key=lambda i: i["name"], reverse=True)
+    platforms = sorted(_all_help_platforms(), key=lambda i: i["name"], reverse=True)
     header = [_cell(t_("平台")[lang], is_header=True), _cell(t_("支持类型")[lang], is_header=True)] * 2
     rows: list[list[RichBlockTableCell]] = []
     for pair in itertools.batched(platforms, 2):
@@ -400,7 +405,7 @@ async def create_telegraph_page(html_content: str, cli: Client, parse_result: An
     return pages[0].url
 
 
-def replace_url(platform: Platform | None, v: str) -> str:
+def replace_url(platform: AnyPlatform | None, v: str) -> str:
     match platform:
         case Platform.WEIXIN:
             v = v.replace("mmbiz.qpic.cn", "qpic.cn.in/mmbiz.qpic.cn")
@@ -422,7 +427,7 @@ async def create_richtext_telegraph(cli: Client, parse_result: RichTextParseResu
 
 def get_supported_platforms() -> str:
     text: list[str] = []
-    for i in ParseHub().get_platforms():
+    for i in _all_help_platforms():
         text.append(f"**{i['name']}** __({'__, __'.join(i['supported_types'])})__")
     text.sort(reverse=True)
     return "\n".join(text)

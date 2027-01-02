@@ -39,6 +39,7 @@ from services.instagram_story import StoryItemLimitError
 from services.instagram_url import is_instagram_story_url
 from services.parser import ParseService, classify_validation_error
 from services.pipeline import ParsePipeline, StatusReporter
+from services.shopee_video import is_shopee_url
 from services.shortcut_api import AUTHENTICATED_TOKEN_ID_KEY, ShortcutExtension
 from utils.helpers import to_list
 from utils.redaction import redact_error, redact_secrets
@@ -811,7 +812,11 @@ class ShortcutJobManager:
                     candidate_url = job.pipeline_url
                     raw_url = await ps.get_raw_url(candidate_url)
                     is_fb = ps.is_facebook(candidate_url) or ps.is_facebook(raw_url)
-                    pipeline_url = raw_url if (is_fb or is_instagram_story_url(raw_url)) else candidate_url
+                    pipeline_url = (
+                        raw_url
+                        if (is_fb or is_instagram_story_url(raw_url) or is_shopee_url(raw_url))
+                        else candidate_url
+                    )
 
                     dedupe_dirs: list[Path] = []
                     deduped = False

@@ -63,7 +63,7 @@ _Avoid_: cookie bot, browser bot
 ### Media requests
 
 **Supported platform**:
-One of the media sources the bot accepts: TikTok, Douyin, Xiaohongshu, Facebook, Instagram, and Threads.
+One of the media sources the bot accepts: TikTok, Douyin, Xiaohongshu, Facebook, Instagram, Threads, and Shopee Video.
 _Avoid_: provider, service
 
 **Parse request**:

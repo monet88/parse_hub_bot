@@ -1,7 +1,6 @@
 from itertools import batched
 
 from easy_ai18n import PreLocaleSelector
-from parsehub.types import Platform
 from pyrogram.enums import ButtonStyle
 from pyrogram.types import (
     InputMediaPhoto,
@@ -26,6 +25,7 @@ from pyrogram.types import (
     RichTextItalic,
 )
 
+from core.platforms import all_platforms
 from plugins.helpers import COMMANDS, _r
 from plugins.settings.models import (
     BOOL_SWITCH_MAP,
@@ -71,7 +71,7 @@ def build_cfg_rich_message(
 
     title = _r(f"⚙️ {build_cfg_title(_t, vm.target_label, page)}")
     if page == CfgPage.PLATFORM:
-        platforms = list(Platform)
+        platforms = all_platforms()
         disabled_platforms = set(vm.config.disabled_platforms)
         cells = [
             cell
@@ -238,7 +238,7 @@ def _right_cell(_t: PreLocaleSelector, vm: SettingsViewModel, code: str, expande
             )
         return _r(content)
     if code == EXPAND_PLATFORM:
-        platforms = list(Platform)
+        platforms = all_platforms()
         disabled_platforms = set(vm.config.disabled_platforms)
         enabled_count = sum(platform.id not in disabled_platforms for platform in platforms)
         return RichTextButton(

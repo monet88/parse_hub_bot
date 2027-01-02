@@ -130,7 +130,8 @@ class MessageStatusReporter(StatusReporter):
         if self._is_facebook is not None:
             return self._is_facebook
         text = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
-        return ParseService().looks_like_facebook(text)
+        svc = ParseService()
+        return svc.looks_like_facebook(text) or svc.looks_like_shopee(text)
 
     async def _send_chat_action(self, action: ChatAction) -> None:
         if _is_channel_chat(self._user_msg):

@@ -1,11 +1,11 @@
 from itertools import batched
 
 from easy_ai18n import PreLocaleSelector
-from parsehub.types import Platform
 from pyrogram.enums import ButtonStyle
 from pyrogram.types import InlineKeyboardButton as Ikb
 from pyrogram.types import InlineKeyboardMarkup as Ikm
 
+from core.platforms import all_platforms
 from plugins.settings.models import BOOL_SWITCHES, CfgAction, CfgCQData, CfgPage, SettingsViewModel
 from plugins.settings.render import cfg_page_label, reply_bool_style
 from plugins.settings.target import cfg_callback_data
@@ -95,7 +95,7 @@ def build_cfg_platform_markup(_t: PreLocaleSelector, vm: SettingsViewModel) -> I
             callback_data=cfg_callback_data(CfgAction.TOGGLE_PLATFORM, p.id, vm.target),
             style=ButtonStyle.DANGER if p.id in vm.config.disabled_platforms else ButtonStyle.SUCCESS,
         )
-        for p in list(Platform)
+        for p in all_platforms()
     ]
     rows = [list(row) for row in batched(ikbs, 2)]
     rows.append(

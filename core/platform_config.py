@@ -3,7 +3,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-from parsehub.types import Platform as PPlatform
 from pydantic import AnyUrl, BaseModel, ConfigDict, SecretStr, ValidationError, field_serializer
 from yaml import YAMLError, safe_dump, safe_load
 from yaml.error import MarkedYAMLError
@@ -14,6 +13,7 @@ from utils.helpers import mask_secret
 from utils.redaction import redact_secrets
 
 from .config import bs
+from .platforms import all_platforms
 
 logger = logger.bind(name="PlatformConfig")
 
@@ -243,7 +243,7 @@ class PlatformsConfig(BaseModel):
         if raw_platforms is not None:
             if not isinstance(raw_platforms, dict):
                 raise PlatformConfigError("platform_config.yaml 的 platforms 必须是键值对")
-            pid_list = [p.id for p in PPlatform]
+            pid_list = [p.id for p in all_platforms()]
             for name, pdata in raw_platforms.items():
                 if name not in pid_list:
                     raise PlatformConfigError(f"平台 [{name}] 不存在, 支持的平台id: {pid_list}")

@@ -59,6 +59,7 @@ from services.cache import CacheEntry, CacheMediaType, parse_cache, persistent_c
 from services.instagram_url import is_instagram_story_url, is_instagram_user_bucket_url
 from services.media import fetch_thumb, resolve_media_info
 from services.pipeline import ParsePipeline
+from services.shopee_video import is_shopee_url
 from utils.helpers import to_list, with_request_id
 from utils.redaction import redact_error
 
@@ -106,6 +107,11 @@ LINK_ICON_WIDTH = 72
 LINK_ICON_HEIGHT = 72
 
 
+def _looks_like_shopee(svc: ParseService, text: str | None) -> bool:
+    fn = getattr(svc, "looks_like_shopee", None)
+    return bool(fn(text)) if callable(fn) else False
+
+
 @Client.on_inline_query(~platform_filter(False))
 async def inline_parse_tip(_: Client, inline_query: InlineQuery) -> None:
     if not getattr(inline_query, "from_user", None) or not is_parse_allowed(inline_query.from_user.id):
@@ -133,7 +139,7 @@ async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
         return
     logger.info(f"收到内联解析请求: query={inline_query.query}, from_user={inline_query.from_user.id}")
     svc = ParseService()
-    is_facebook = svc.looks_like_facebook(inline_query.query)
+    is_facebook = svc.looks_like_facebook(inline_query.query) or _looks_like_shopee(svc, inline_query.query)
     try:
         raw_url = await svc.get_raw_url(inline_query.query)
         scope_key = cache_scope_key(inline_query.from_user.id, raw_url)
@@ -149,7 +155,9 @@ async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
         parse_result = await parse_cache.get(scope_key)
         if parse_result is None:
             parse_input = (
-                raw_url if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url)) else inline_query.query
+                raw_url
+                if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url) or is_shopee_url(raw_url))
+                else inline_query.query
             )
             parse_result = await svc.parse(parse_input)
             await parse_cache.set(scope_key, parse_result)
@@ -193,7 +201,7 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
     query = chosen_result.query
     logger.debug(f"inline 下载触发: media_index={media_index}, query={query}")
     svc = ParseService()
-    is_facebook = svc.looks_like_facebook(query)
+    is_facebook = svc.looks_like_facebook(query) or _looks_like_shopee(svc, query)
     try:
         raw_url = await svc.get_raw_url(query)
     except ParseHubError as e:
@@ -204,7 +212,9 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
             raise
         logger.warning(f"inline 获取原始 URL 失败: {redact_error(e)}")
         return
-    parse_input = raw_url if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url)) else query
+    parse_input = (
+        raw_url if (svc.is_facebook(raw_url) or is_instagram_story_url(raw_url) or is_shopee_url(raw_url)) else query
+    )
     scope_key = cache_scope_key(chosen_result.from_user.id, raw_url)
 
     cached_result = await parse_cache.get(scope_key)

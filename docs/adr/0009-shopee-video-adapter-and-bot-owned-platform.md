@@ -1,0 +1,15 @@
+# Shopee Video adapter and bot-owned platform descriptor
+
+`parsehub>=2.4.15` ships a closed `Platform` enum that omits Shopee Video, and adding Shopee as a first-class **Supported platform** without forking `parsehub` requires a bot-owned descriptor (`core/platforms.py`, `SHOPEE = BotPlatform("shopee", "Shopee Video")`) exposed through `all_platforms()` across `platform_config.yaml`, `/start`, `/help`, `/cfg`, and `/admin`. Because Shopee share links (`vn.shp.ee`, `s.shopee.vn`) are shared with product and shop pages, we also extend the bot-level resolver/canonicalizer scope beyond ADR-0003's Facebook-only boundary strictly for Shopee Vietnam hosts (`vn.shp.ee`, `s.shopee.vn`, `sv.shopee.vn`, `shopee.vn`, `www.shopee.vn`), resolving short links to canonical `https://sv.shopee.vn/share-video/<postId>` with all tracking query parameters stripped while rejecting non-video redirects with `UnsupportedError` and keeping passive group chats silent. The adapter parses the SSR `#__NEXT_DATA__` `mediaInfo` payload and concurrently probes clean CDN variants on `*.vod.susercontent.com` (`<mediaId>.mp4`, `<mediaId>.default.mp4`, etc.), prioritizing the largest clean variant over `watermarkVideoUrl` (and omitting `watermarkVideoUrl` from `backup_urls` when clean hits exist), reusing the existing lossless HEVC `hvc1` stream-copy pipeline in `MediaProcessingUnit` and `GalleryMediaNormalizer`, and falling back to the watermarked file as-is when no clean variant exists.
+
+## Considered Options
+
+- **Patch or fork `parsehub` to add `Platform.SHOPEE`**: rejected because maintaining a forked dependency solely for one closed enum member complicates upstream sync and pinned single-container upgrades, while a tiny `BotPlatform` descriptor satisfies every runtime call site (`.id`, `.display_name`, `str()`).
+- **Bundle OpenCV and numpy for CPU watermark inpainting**: rejected because adding heavy native imaging dependencies and ~28 s/clip CPU inpainting conflicts with ADR-0006's lean pinned runtime stack; falling back to the watermarked file only when CDN clean variants return 404 keeps the container small and responsive.
+- **Force CPU H.264 transcoding for HEVC originals**: rejected because 1080p HEVC originals already play cleanly on iOS/Telegram once stream-copied with `-tag:v hvc1 -movflags +faststart`, preserving original quality with near-zero latency.
+
+## Consequences
+
+- `ParseService`, `platform_config.yaml`, `/cfg`, `/admin`, `/start`, and `/help` enumerate `all_platforms()` rather than `list(parsehub.types.Platform)`.
+- Shopee Video stays outside **Cookie-requiring platform** and the **Cookie sync extension**; optional cookies configured in `platform_config.yaml` are sent only to Shopee page hosts (`sv.shopee.vn`, `shopee.vn`, `www.shopee.vn`), never to shorteners (`vn.shp.ee`, `s.shopee.vn`) or CDN hosts (`*.susercontent.com`).
+- When a Shopee share link redirects to a non-video page (e.g., product or shop URL), the resolver closes the stream immediately without reading the body and raises `UnsupportedError`, which stays silent in passive group chats just like Facebook.
